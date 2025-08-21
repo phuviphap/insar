@@ -4423,13 +4423,13 @@ class StaMPSStep:
             else:
                 options['lowfilt_flag'] = 'y'
 
-        # self._uw_grid_wrapped(ph_w, xy, options)
-        # del ph_w
-        # self._uw_interp()
-        # self._uw_sb_unwrap_space_time(day, ifgday_ix, bperp, options)
+        self._uw_grid_wrapped(ph_w, xy, options)
+        del ph_w
+        self._uw_interp()
+        self._uw_sb_unwrap_space_time(day, ifgday_ix, bperp, options)
         self._uw_stat_costs(options['unwrap_method'], options['variance'], None)
-        # ph_uw, msd = self._uw_unwrap_from_grid(xy, options['grid_size'])
-        # return ph_uw, msd
+        ph_uw, msd = self._uw_unwrap_from_grid(xy, options['grid_size'])
+        return ph_uw, msd
     
     def _ps_unwrap(self):
         print("   -> Unwrapping...")
@@ -4580,54 +4580,54 @@ class StaMPSStep:
             options['ph_uw_predef'] = options['ph_uw_predef'][:, unwrap_ifg_index]
 
         # Perform unwrapping
-        # ph_uw_some, msd_some = self._uw_3d(ph_w[:, unwrap_ifg_index], ps['xy'], day,
-        #                                     ifgday_ix[unwrap_ifg_index, :],
-        #                                     ps['bperp'][:, unwrap_ifg_index][0], options)
-
-        self._uw_3d(ph_w[:, unwrap_ifg_index], ps['xy'], day,
+        ph_uw_some, msd_some = self._uw_3d(ph_w[:, unwrap_ifg_index], ps['xy'], day,
                                             ifgday_ix[unwrap_ifg_index, :],
                                             ps['bperp'][:, unwrap_ifg_index][0], options)
-        # # Initialize output arrays
-        # ph_uw = np.zeros((ps['n_ps'][0][0], ps['n_ifg'][0][0]), dtype=np.float32)
-        # msd = np.zeros((ps['n_ifg'][0][0], 1), dtype=np.float32)
-        # ph_uw[:, unwrap_ifg_index] = ph_uw_some
-        # if 'msd_some' in locals():
-        #     msd[unwrap_ifg_index] = msd_some
 
-        # # Add back SCLA and master AOE if subtracted
-        # if self.scla_subtracted_sw and small_baseline_flag != 'y':
-        #     print('      -> Adding back SCLA and master AOE...')
-        #     scla = sio.loadmat(os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'{sclaname}.mat'))
-        #     with np.errstate(divide='ignore', invalid='ignore'):
-        #         ph_uw = ph_uw + (np.tile(scla['K_ps_uw'], (ps['n_ifg'][0][0], 1)).T * bperp_mat)
-        #         ph_uw = ph_uw + np.tile(scla['C_ps_uw'], (ps['n_ifg'][0][0], 1)).T
-        #     if self.ramp_subtracted_sw:
-        #         ph_uw = ph_uw + scla['ph_ramp']
+        # self._uw_3d(ph_w[:, unwrap_ifg_index], ps['xy'], day,
+        #                                     ifgday_ix[unwrap_ifg_index, :],
+        #                                     ps['bperp'][:, unwrap_ifg_index][0], options)
+        # Initialize output arrays
+        ph_uw = np.zeros((ps['n_ps'][0][0], ps['n_ifg'][0][0]), dtype=np.float32)
+        msd = np.zeros((ps['n_ifg'][0][0], 1), dtype=np.float32)
+        ph_uw[:, unwrap_ifg_index] = ph_uw_some
+        if 'msd_some' in locals():
+            msd[unwrap_ifg_index] = msd_some
 
-        # # Add back APS if subtracted
-        # if os.path.exists(os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'{apsname}.mat')) and subtr_tropo == 'y':
-        #     print('      -> Adding back slave APS...')
-        #     aps = sio.loadmat(os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'{apsname}.mat'))
-        #     aps_corr = self._ps_plot_tca(aps, aps_name)[0]
-        #     ph_uw = ph_uw + aps_corr
+        # Add back SCLA and master AOE if subtracted
+        if self.scla_subtracted_sw and small_baseline_flag != 'y':
+            print('      -> Adding back SCLA and master AOE...')
+            scla = sio.loadmat(os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'{sclaname}.mat'))
+            with np.errstate(divide='ignore', invalid='ignore'):
+                ph_uw = ph_uw + (np.tile(scla['K_ps_uw'], (ps['n_ifg'][0][0], 1)).T * bperp_mat)
+                ph_uw = ph_uw + np.tile(scla['C_ps_uw'], (ps['n_ifg'][0][0], 1)).T
+            if self.ramp_subtracted_sw:
+                ph_uw = ph_uw + scla['ph_ramp']
 
-        # # Handle patch phase
-        # if unwrap_patch_phase == 'y':
-        #     pm = sio.loadmat(os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'{pmname}.mat'))
-        #     ph_w = pm['ph_patch'] / np.abs(pm['ph_patch'])
-        #     del pm
-        #     if small_baseline_flag != 'y':
-        #         ph_w = np.hstack([ph_w[:, :ps['master_ix'][0][0]],
-        #                         np.zeros((ps['n_ps'][0][0], 1)),
-        #                         ph_w[:, ps['master_ix'][0][0]:]])
-        #     rc = sio.loadmat(os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'{rcname}.mat'))
-        #     ph_uw = ph_uw + np.angle(rc['ph_rc'] * np.conj(ph_w))
+        # Add back APS if subtracted
+        if os.path.exists(os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'{apsname}.mat')) and subtr_tropo == 'y':
+            print('      -> Adding back slave APS...')
+            aps = sio.loadmat(os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'{apsname}.mat'))
+            aps_corr = self._ps_plot_tca(aps, aps_name)[0]
+            ph_uw = ph_uw + aps_corr
 
-        # # Set non-unwrapped interferograms to zero
-        # ph_uw[:, np.setdiff1d(np.arange(ps['n_ifg'][0][0]), unwrap_ifg_index)] = 0
+        # Handle patch phase
+        if unwrap_patch_phase == 'y':
+            pm = sio.loadmat(os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'{pmname}.mat'))
+            ph_w = pm['ph_patch'] / np.abs(pm['ph_patch'])
+            del pm
+            if small_baseline_flag != 'y':
+                ph_w = np.hstack([ph_w[:, :ps['master_ix'][0][0]],
+                                np.zeros((ps['n_ps'][0][0], 1)),
+                                ph_w[:, ps['master_ix'][0][0]:]])
+            rc = sio.loadmat(os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'{rcname}.mat'))
+            ph_uw = ph_uw + np.angle(rc['ph_rc'] * np.conj(ph_w))
 
-        # # Save results
-        # sio.savemat(os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, phuwname), {'ph_uw': ph_uw, 'msd': msd})
+        # Set non-unwrapped interferograms to zero
+        ph_uw[:, np.setdiff1d(np.arange(ps['n_ifg'][0][0]), unwrap_ifg_index)] = 0
+
+        # Save results
+        sio.savemat(os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, phuwname), {'ph_uw': ph_uw, 'msd': msd})
 
     def _aps_parms(self):
         """Set APS parameters to default values if not already set"""
