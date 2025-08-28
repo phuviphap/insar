@@ -112,39 +112,48 @@ class StaMPSStep:
         with open(os.path.join(self.config["processing_parameters"]["current_result"], 'width.txt'), 'r') as f:
             width = int(f.read())
 
-        with open(os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, 'mean_amp.flt'), 'rb') as f:
-            data = f.read()
-            data = np.frombuffer(data, dtype=np.float32)
-            data = data.reshape(len, width)
+        try:
+            with open(os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, 'mean_amp.flt'), 'rb') as f:
+                data = f.read()
+                data = np.frombuffer(data[:len*width*4], dtype=np.float32)
+                data = data.reshape(len, width)
+                plot = True
+        except FileNotFoundError:
+            plot = False
 
-        point_num = []
-        x = []
-        y = []
-        with open(os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, 'pscands.1.ij'), 'r') as f:
-            idx = [line.split('\n')[0] for line in f.readlines()]
-            for i in idx:
-                point_num.append(int(i.split(' ')[0]))
-                x.append(int(i.split(' ')[1]))
-                y.append(int(i.split(' ')[2]))
-            idx = np.column_stack((point_num, x, y))
-            
+        if plot:
+            point_num = []
+            x = []
+            y = []
+            with open(os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, 'pscands.1.ij'), 'r') as f:
+                idx = [line.split('\n')[0] for line in f.readlines()]
+                for i in idx:
+                    point_num.append(int(i.split(' ')[0]))
+                    x.append(int(i.split(' ')[1]))
+                    y.append(int(i.split(' ')[2]))
+                idx = np.column_stack((point_num, x, y))
+                
+            try:
+                with open(os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, 'pscands.1.ll'), 'rb') as f:
+                    lonlat = f.read()
+                    lonlat = np.frombuffer(lonlat, dtype='>f4')
+                    lonlat = lonlat.reshape(-1, 2)
+            except:
+                with open(os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, 'pscands.1.ll'), 'r') as f:
+                    lonlat = np.loadtxt(f, dtype=np.float32).reshape(-1, 2)
 
-        with open(os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, 'pscands.1.ll'), 'rb') as f:
-            lonlat = f.read()
-            lonlat = np.frombuffer(lonlat, dtype='>f4')
-            lonlat = lonlat.reshape(-1, 2)
+            plt.figure(figsize=(10,6))
+            with np.errstate(divide='ignore', invalid='ignore'):
+                amp_values = np.log(data[idx[:,1], idx[:,2]])
+            plt.scatter(lonlat[:,0], lonlat[:,1], c=amp_values, 
+                    cmap='gray', s=1)
 
-        plt.figure(figsize=(10,6))
-        amp_values = data[idx[:,1], idx[:,2]]
-        plt.scatter(lonlat[:,0], lonlat[:,1], c=np.log(amp_values), 
-                cmap='gray', s=1)
-
-        plt.colorbar(label='Log Amplitude')
-        plt.title('Mean Amplitude at PS Candidate Points')
-        plt.xlabel('Longitude')
-        plt.ylabel('Latitude')
-        plt.savefig(os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, '0_mean_amp.png'))
-        plt.close()
+            plt.colorbar(label='Log Amplitude')
+            plt.title('Mean Amplitude at PS Candidate Points')
+            plt.xlabel('Longitude')
+            plt.ylabel('Latitude')
+            plt.savefig(os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, '0_mean_amp.png'))
+            plt.close()
     
     def _handle_patches(self, patches_flag=None):
         """Handle patch processing logic similar to MATLAB's stamps.m"""
