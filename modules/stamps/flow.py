@@ -4159,6 +4159,13 @@ class StaMPSStep:
             "STATCOSTMODE  DEFO\n"
             "INFILEFORMAT  COMPLEX_DATA\n"
             "OUTFILEFORMAT FLOAT_DATA\n"
+            f"TILEDIR {self.config['processing_parameters']['current_result']}/{self.patch_dir}/snaphu.tiledir\n"
+            "NTILEROW 12\n"
+            "NTILECOL 13\n"
+            "ROWOVRLP 50\n"
+            "COLOVRLP 50\n"
+            f"NPROC {self.config['computing_resources']['cpu']}\n"
+            f"LOGFILE {self.config['processing_parameters']['current_result']}/{self.patch_dir}/snaphu.log\n"
         )
         for i1 in tqdm(subset_ifg_index, total=len(subset_ifg_index), desc='         -> Processing IFGs', unit='IFGs'):
             spread = ut['spread'][:, i1].toarray().ravel()
@@ -4234,8 +4241,7 @@ class StaMPSStep:
             os.chdir(f'{self.config["project_definition"]["project_folder"]}/modules/snaphu/bin/')
             cmdstr = f'snaphu -d\
                 -f {self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/snaphu.conf\
-                {ncol}\
-                > {self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/snaphu.log'
+                {ncol}'
             subprocess.run(cmdstr, shell=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             os.chdir(self.config['processing_parameters']['current_result']+f'/{self.patch_dir}')
             # from modules.snaphu.py.snaphu import SNAPHU
@@ -5676,17 +5682,17 @@ def run_normal():
     parms.load()
     stamps_step = StaMPSStep(parms)
     
-    # stamps_step.run(1, 1)
-    # stamps_step.run(2, 2)
-    # stamps_step.run(3, 3, plot_flag=True)
-    # stamps_step.run(4, 4)
-    # stamps_step.run(5, 5, False)
-    # stamps_step.run(5, 5, True)
+    stamps_step.run(1, 1)
+    stamps_step.run(2, 2)
+    stamps_step.run(3, 3, plot_flag=True)
+    stamps_step.run(4, 4)
+    stamps_step.run(5, 5, False)
+    stamps_step.run(5, 5, True)
     stamps_step.run(6, 6, True, aps_flag=True)
-    # stamps_step.run(7, 7, True)
-    # stamps_step.run(6, 6, True)
-    # stamps_step.run(7, 7, True)
-    # stamps_step.run(8, 8, True)
+    stamps_step.run(7, 7, True)
+    stamps_step.run(6, 6, True)
+    stamps_step.run(7, 7, True)
+    stamps_step.run(8, 8, True)
 
 if __name__ == "__main__":
     run_normal()
