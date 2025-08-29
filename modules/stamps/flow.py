@@ -499,7 +499,7 @@ class StaMPSStep:
         if not os.path.exists(os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'1_phase_all_ifgs.png')):
             n_rows = int(np.ceil(np.sqrt(n_ifg)))
             n_cols = int(np.ceil(n_ifg / n_rows))
-            plt.figure(figsize=(4*n_cols, 4*n_rows))
+            plt.figure(figsize=(8*n_cols, 4*n_rows))
             
             for i in range(n_ifg):
                 plt.subplot(n_rows, n_cols, i+1)
@@ -2312,48 +2312,48 @@ class StaMPSStep:
                         pm['coh_ps'] = pm['coh_ps'].T[ix, :]
                     coh_ps_g = np.zeros((n_ps_g, 1), dtype=np.float32)
                 
-                if not os.path.exists(f"{self.config['processing_parameters']['current_result']}/{self.patch_dir}/ph_g_temp.mat"):
-                    def process_group(k, f_ix, l_ix, ps_snr, ps_weight, pm, ph_g, ph_res_g, coh_ps_g, K_ps_g, C_ps_g):
-                        weights = np.tile(ps_snr[f_ix[k]:l_ix[k]+1][:, np.newaxis], (1, ph_g.shape[1]))
-                        ph_g[k, :] = np.sum(pm['ph_patch'][f_ix[k]:l_ix[k]+1, :] * weights, axis=0) / np.sum(weights, axis=0)
-                        if 'ph_res' in pm:
-                            ph_res_g[k, :] = np.sum(pm['ph_res'][f_ix[k]:l_ix[k]+1, :] * weights, axis=0) / np.sum(weights, axis=0)
-                        if 'coh_ps' in pm:
-                            snr = np.sqrt(np.sum(weights[:, 0]**2, axis=0))
-                            coh_ps_g[k] = np.sqrt(1./(1+1./snr))
-                        weights = ps_weight[f_ix[k]:l_ix[k]+1][:, np.newaxis]
-                        if 'K_ps' in pm:
-                            K_ps_g[k] = np.sum(pm['K_ps'][f_ix[k]:l_ix[k]+1, :] * weights, axis=0) / np.sum(weights)
-                        if 'C_ps' in pm:
-                            C_ps_g[k] = np.sum(pm['C_ps'][f_ix[k]:l_ix[k]+1, :] * weights, axis=0) / np.sum(weights)
+                # if not os.path.exists(f"{self.config['processing_parameters']['current_result']}/{self.patch_dir}/ph_g_temp.mat"):
+                def process_group(k, f_ix, l_ix, ps_snr, ps_weight, pm, ph_g, ph_res_g, coh_ps_g, K_ps_g, C_ps_g):
+                    weights = np.tile(ps_snr[f_ix[k]:l_ix[k]+1][:, np.newaxis], (1, ph_g.shape[1]))
+                    ph_g[k, :] = np.sum(pm['ph_patch'][f_ix[k]:l_ix[k]+1, :] * weights, axis=0) / np.sum(weights, axis=0)
+                    if 'ph_res' in pm:
+                        ph_res_g[k, :] = np.sum(pm['ph_res'][f_ix[k]:l_ix[k]+1, :] * weights, axis=0) / np.sum(weights, axis=0)
+                    if 'coh_ps' in pm:
+                        snr = np.sqrt(np.sum(weights[:, 0]**2, axis=0))
+                        coh_ps_g[k] = np.sqrt(1./(1+1./snr))
+                    weights = ps_weight[f_ix[k]:l_ix[k]+1][:, np.newaxis]
+                    if 'K_ps' in pm:
+                        K_ps_g[k] = np.sum(pm['K_ps'][f_ix[k]:l_ix[k]+1, :] * weights, axis=0) / np.sum(weights)
+                    if 'C_ps' in pm:
+                        C_ps_g[k] = np.sum(pm['C_ps'][f_ix[k]:l_ix[k]+1, :] * weights, axis=0) / np.sum(weights)
 
-                        if np.sum(np.sum(np.isnan(C_ps_g)))>0 or np.sum(np.sum(np.isnan(weights)))>0 or np.sum(np.sum(np.isnan(np.abs(ph_g))))>0 or np.sum(np.sum(np.isnan(K_ps_g)))>0 or np.sum(np.sum(np.isnan(coh_ps_g)))>0 or np.sum(np.sum(np.isnan(snr)))>0:
-                            import pdb
-                            pdb.set_trace()
+                    if np.sum(np.sum(np.isnan(C_ps_g)))>0 or np.sum(np.sum(np.isnan(weights)))>0 or np.sum(np.sum(np.isnan(np.abs(ph_g))))>0 or np.sum(np.sum(np.isnan(K_ps_g)))>0 or np.sum(np.sum(np.isnan(coh_ps_g)))>0 or np.sum(np.sum(np.isnan(snr)))>0:
+                        import pdb
+                        pdb.set_trace()
 
-                    def process_batch(batch_indices, *args):
-                        for k in batch_indices:
-                            process_group(k, *args)
+                def process_batch(batch_indices, *args):
+                    for k in batch_indices:
+                        process_group(k, *args)
 
-                    batch_size = 200  # Process groups in batches of 100
-                    with ThreadPoolExecutor(max_workers=self.config["computing_resources"]["cpu"]) as executor:
-                        process_args = (f_ix, l_ix, ps_snr, ps_weight, pm, ph_g, ph_res_g, coh_ps_g, K_ps_g, C_ps_g)
-                        
-                        # Create batches of indices
-                        batches = [range(i, min(i + batch_size, n_ps_g)) for i in range(0, n_ps_g, batch_size)]
-                        
-                        # Process each batch in parallel
-                        futures = [executor.submit(process_batch, batch, *process_args) for batch in batches]
-                        
-                        # Show progress
-                        for _ in tqdm(concurrent.futures.as_completed(futures),
-                                    total=len(batches),
-                                    desc="         -> Collocating phase over groups",
-                                    unit=" batch"):
-                            pass
-                    sio.savemat(f"{self.config['processing_parameters']['current_result']}/{self.patch_dir}/ph_g_temp.mat", {'ph_g': ph_g})
-                else:
-                    ph_g = sio.loadmat(f"{self.config['processing_parameters']['current_result']}/{self.patch_dir}/ph_g_temp.mat")['ph_g']
+                batch_size = 200  # Process groups in batches of 100
+                with ThreadPoolExecutor(max_workers=self.config["computing_resources"]["cpu"]) as executor:
+                    process_args = (f_ix, l_ix, ps_snr, ps_weight, pm, ph_g, ph_res_g, coh_ps_g, K_ps_g, C_ps_g)
+                    
+                    # Create batches of indices
+                    batches = [range(i, min(i + batch_size, n_ps_g)) for i in range(0, n_ps_g, batch_size)]
+                    
+                    # Process each batch in parallel
+                    futures = [executor.submit(process_batch, batch, *process_args) for batch in batches]
+                    
+                    # Show progress
+                    for _ in tqdm(concurrent.futures.as_completed(futures),
+                                total=len(batches),
+                                desc="         -> Collocating phase over groups",
+                                unit=" batch"):
+                        pass
+                sio.savemat(f"{self.config['processing_parameters']['current_result']}/{self.patch_dir}/ph_g_temp.mat", {'ph_g': ph_g})
+                # else:
+                #     ph_g = sio.loadmat(f"{self.config['processing_parameters']['current_result']}/{self.patch_dir}/ph_g_temp.mat")['ph_g']
 
                 ph_patch = ph_g
                 del ph_g
@@ -3203,7 +3203,7 @@ class StaMPSStep:
                     lat_grid[row_idx, col_idx] = lats[i]
 
                 # Plot original phase before Goldstein filtering
-                plt.figure(figsize=(10,8))
+                plt.figure(figsize=(20,10))
                 masked_orig = np.ma.masked_where(ph_grid == 0, np.angle(ph_grid))
                 plt.scatter(lon_grid[lon_grid != 0], lat_grid[lat_grid != 0], 
                           c=masked_orig.compressed(), cmap='jet', s=1)
@@ -4106,35 +4106,35 @@ class StaMPSStep:
             dph_smooth = ut['dph_space_uw'] - ut['dph_noise']
 
         ut.pop('dph_noise')
-        if not os.path.exists(f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/uw_nostats_ix.mat'):
-            nostats_ix = np.where(np.isnan(sigsq_noise))[0]
-            n_cores = self.config['computing_resources']['cpu']
-            chunk_size = max(1, len(nostats_ix) // n_cores)
-            chunks = [nostats_ix[i:i + chunk_size] for i in range(0, len(nostats_ix), chunk_size)]
+        # if not os.path.exists(f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/uw_nostats_ix.mat'):
+        nostats_ix = np.where(np.isnan(sigsq_noise))[0]
+        n_cores = self.config['computing_resources']['cpu']
+        chunk_size = max(1, len(nostats_ix) // n_cores)
+        chunks = [nostats_ix[i:i + chunk_size] for i in range(0, len(nostats_ix), chunk_size)]
 
-            # Flatten and prepare args as tuples for each worker
-            args = [(chunk, rowix, colix) for chunk in chunks]
+        # Flatten and prepare args as tuples for each worker
+        args = [(chunk, rowix, colix) for chunk in chunks]
 
-            # Run in parallel
-            with concurrent.futures.ProcessPoolExecutor(max_workers=n_cores) as pool:
-                results = list(tqdm(
-                    pool.map(StaMPSStep._process_chunk, args),
-                    total=len(chunks),
-                    desc='         -> Removing edges with no stats',
-                    unit='chunks'
-                ))
+        # Run in parallel
+        with concurrent.futures.ProcessPoolExecutor(max_workers=n_cores) as pool:
+            results = list(tqdm(
+                pool.map(StaMPSStep._process_chunk, args),
+                total=len(chunks),
+                desc='         -> Removing edges with no stats',
+                unit='chunks'
+            ))
 
-            # Combine results
-            for chunk_rowix, chunk_colix in results:
-                rowix[np.isnan(chunk_rowix)] = np.nan
-                colix[np.isnan(chunk_colix)] = np.nan
+        # Combine results
+        for chunk_rowix, chunk_colix in results:
+            rowix[np.isnan(chunk_rowix)] = np.nan
+            colix[np.isnan(chunk_colix)] = np.nan
 
-            sio.savemat(f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/uw_nostats_ix.mat', {'rowix': rowix, 'colix': colix})
-        else:
-            no_stats_data = sio.loadmat(f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/uw_nostats_ix.mat', squeeze_me=True)
-            rowix = no_stats_data['rowix']
-            colix = no_stats_data['colix']
-            del no_stats_data
+        sio.savemat(f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/uw_nostats_ix.mat', {'rowix': rowix, 'colix': colix})
+        # else:
+        #     no_stats_data = sio.loadmat(f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/uw_nostats_ix.mat', squeeze_me=True)
+        #     rowix = no_stats_data['rowix']
+        #     colix = no_stats_data['colix']
+        #     del no_stats_data
 
         with np.errstate(divide='ignore', invalid='ignore'):
             sigsq = np.int16(np.round((sigsq_noise * nshortcycle ** 2) / costscale * n_edges))
@@ -4168,11 +4168,6 @@ class StaMPSStep:
             "STATCOSTMODE  DEFO\n"
             "INFILEFORMAT  COMPLEX_DATA\n"
             "OUTFILEFORMAT FLOAT_DATA\n"
-            f"TILEDIR {self.config['processing_parameters']['current_result']}/{self.patch_dir}/snaphu.tiledir\n"
-            "NTILEROW 12\n"
-            "NTILECOL 13\n"
-            "ROWOVRLP 50\n"
-            "COLOVRLP 50\n"
             f"NPROC {self.config['computing_resources']['cpu']}\n"
             f"LOGFILE {self.config['processing_parameters']['current_result']}/{self.patch_dir}/snaphu.log\n"
         )
@@ -4211,34 +4206,36 @@ class StaMPSStep:
             grid_ij = uw['grid_ij']
             ps2 = sio.loadmat(os.path.join(self.config["processing_parameters"]["current_result"], 
                                         self.patch_dir, 'ps2.mat'))
-            lonlat = ps2['lonlat']
-            # --- Initialize lists for valid data ---
-            valid_lons = []
-            valid_lats = []
-            valid_phases = []
+            # Get lat/lon from PS2
+            lons = ps2['lonlat'][:,0]
+            lats = ps2['lonlat'][:,1]
 
-            # --- Loop through each PS and check if it's in a valid nzix region ---
-            for idx, (row, col) in enumerate(grid_ij):
-                row = int(row)
-                col = int(col)
-                # Check bounds and validity
-                if 0 <= row < nrow and 0 <= col < ncol and nzix[row, col]:
-                    valid_lons.append(lonlat[idx, 0])
-                    valid_lats.append(lonlat[idx, 1])
-                    valid_phases.append(ifgw[row, col])
+            # Create lat/lon grids matching Z dimensions
+            lon_grid = np.zeros(Z.shape)
+            lat_grid = np.zeros(Z.shape)
 
-            # --- Convert to arrays ---
-            valid_lons = np.array(valid_lons)
-            valid_lats = np.array(valid_lats)
-            valid_phases = np.array(valid_phases)
+            # Fill grids with lat/lon values where we have data
+            for i in range(len(lons)):
+                row_idx = int(grid_ij[i,0] - 1)
+                col_idx = int(grid_ij[i,1] - 1)
+                # Only fill if indices are within bounds
+                if 0 <= row_idx < lon_grid.shape[0] and 0 <= col_idx < lon_grid.shape[1]:
+                    lon_grid[row_idx, col_idx] = lons[i]
+                    lat_grid[row_idx, col_idx] = lats[i]
 
-            # --- Plot wrapped phase ---
-            plt.figure(figsize=(12, 8))
-            plt.scatter(valid_lons, valid_lats, c=np.angle(valid_phases), cmap='jet', s=1)
-            plt.colorbar(label='Wrapped Phase (rad)')
-            plt.title(f'Wrapped Phase - Interferogram {i1+1}')
+            valid_mask = (Z >= 0) & (Z < ph.shape[0])
+            phase_grid = np.full(Z.shape, np.nan, dtype=np.float32)
+            phase_grid[valid_mask] = np.angle(ph[Z[valid_mask], i1])
+
+            # Only plot points where we have valid lon/lat and phase
+            plot_mask = (lon_grid != 0) & (lat_grid != 0) & (~np.isnan(phase_grid))
+
+            plt.figure(figsize=(20,12))
+            plt.scatter(lon_grid[plot_mask], lat_grid[plot_mask], c=phase_grid[plot_mask], cmap='jet', s=1)
+            plt.colorbar(label='Phase (rad)')
             plt.xlabel('Longitude')
             plt.ylabel('Latitude')
+            plt.title(f'Original Phase Before Filtering - Interferogram {i1+1}')
             plt.grid(True)
             plt.tight_layout()
             plt.savefig(os.path.join(self.config["processing_parameters"]["current_result"],
@@ -4273,33 +4270,15 @@ class StaMPSStep:
             with open(f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/snaphu.out', 'rb') as fid:
                 ifguw = np.fromfile(fid, dtype=np.float32).reshape((nrow, ncol))
 
-                # --- Initialize lists for valid unwrapped data ---
-                valid_lons = []
-                valid_lats = []
-                valid_phases = []
+                # Only plot points where we have valid lon/lat and phase
+                plot_mask_uw = (lon_grid != 0) & (lat_grid != 0) & (~np.isnan(ifguw))
 
-                # --- Loop through each PS and check if it's in a valid nzix region ---
-                for idx, (row, col) in enumerate(grid_ij):
-                    row = int(row)
-                    col = int(col)
-                    # Check bounds and validity
-                    if 0 <= row < nrow and 0 <= col < ncol and nzix[row, col]:
-                        valid_lons.append(lonlat[idx, 0])
-                        valid_lats.append(lonlat[idx, 1])
-                        valid_phases.append(ifguw[row, col])
-
-                # --- Convert to arrays ---
-                valid_lons = np.array(valid_lons)
-                valid_lats = np.array(valid_lats)
-                valid_phases = np.array(valid_phases)
-
-                # --- Plot unwrapped phase ---
-                plt.figure(figsize=(12, 8))
-                plt.scatter(valid_lons, valid_lats, c=valid_phases, cmap='jet', s=1)
+                plt.figure(figsize=(20,12))
+                plt.scatter(lon_grid[plot_mask_uw], lat_grid[plot_mask_uw], c=ifguw[plot_mask_uw], cmap='jet', s=1)
                 plt.colorbar(label='Unwrapped Phase (rad)')
-                plt.title(f'Unwrapped Phase - Interferogram {i1+1}')
                 plt.xlabel('Longitude')
                 plt.ylabel('Latitude')
+                plt.title(f'Unwrapped Phase - Interferogram {i1+1}')
                 plt.grid(True)
                 plt.tight_layout()
                 plt.savefig(os.path.join(self.config["processing_parameters"]["current_result"],
@@ -5567,7 +5546,8 @@ class StaMPSStep:
                 
                 # Initialize or load no_ps_info.mat
                 self._initialize_ps_info()
-                self._initial_plot()
+                if not os.path.exists(os.path.join(self.config["processing_parameters"]["current_result"], patch_dir, '0_mean_amp.png')):
+                    self._initial_plot()
 
                 if self.start_step == 0:
                     # Check processing stage of stamps for all patches
@@ -5699,8 +5679,8 @@ def run_normal():
     stamps_step.run(5, 5, True)
     stamps_step.run(6, 6, True, aps_flag=True)
     stamps_step.run(7, 7, True)
-    stamps_step.run(6, 6, True)
-    stamps_step.run(7, 7, True)
+    # stamps_step.run(6, 6, True)
+    # stamps_step.run(7, 7, True)
     stamps_step.run(8, 8, True)
 
 if __name__ == "__main__":
