@@ -225,13 +225,12 @@ class StaMPSEXE:
         ph_disp = sio.loadmat(os.path.join(self.config["processing_parameters"]["current_result"], identity, 'ps_plot_v-dao.mat'))['ph_disp'].flatten()
         ts_data = sio.loadmat(os.path.join(self.config["processing_parameters"]["current_result"], identity, 'ps_plot_ts_v-dao.mat'))
         ph_mm = ts_data['ph_mm']
-        ps1_data = sio.loadmat(os.path.join(self.config["processing_parameters"]["current_result"], identity, 'ps1.mat'))
         ps2_data = sio.loadmat(os.path.join(self.config["processing_parameters"]["current_result"], identity, 'ps2.mat'))
         lonlat = ps2_data['lonlat']
         xy = ps2_data['xy']
         coh_ps = sio.loadmat(os.path.join(self.config["processing_parameters"]["current_result"], identity, 'pm2.mat'))['coh_ps'].flatten()
 
-        ph_mm = np.hstack((ph_mm[:, :ps1_data["master_ix"][0][0]], np.zeros((ph_mm.shape[0], 1)), ph_mm[:, ps1_data["master_ix"][0][0]:]))
+        ph_mm = np.hstack((ph_mm[:, :ps2_data["master_ix"][0][0]], np.zeros((ph_mm.shape[0], 1)), ph_mm[:, ps2_data["master_ix"][0][0]:]))
         
         # Filter data based on region of interest
         if lon_rg and lat_rg:

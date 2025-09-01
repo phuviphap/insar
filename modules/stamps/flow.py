@@ -5484,6 +5484,35 @@ class StaMPSStep:
                 print(f'{len(ref_ps)} ref PS selected')
 
         return ref_ps
+    
+    def check_sign(self, m, ph_uw, time_days, lambda_, n_check=5, seed=0):
+        """
+        Compare velocity from regression slope (m[1,:]) with slope from
+        cumulative displacement (polyfit) for random PS.
+        
+        m          : (2, n_ps) regression coefficients (rad/day)
+        ph_uw      : (n_ifg, n_ps) unwrapped phase [rad]
+        time_days  : (n_ifg,) time vector in days
+        lambda_    : radar wavelength [m]
+        n_check    : number of PS to check
+        seed       : random seed for reproducibility
+        """
+        np.random.seed(seed)
+        n_ps = ph_uw.shape[1]
+        idx = np.random.choice(n_ps, size=n_check, replace=False)
+
+        for i in idx:
+            # Velocity from regression (what you use for v_dao)
+            v_reg = m[1, i] * (lambda_ / (4.0 * np.pi)) * 365.25 * 1000.0
+
+            # Reconstruct cumulative displacement (mm)
+            disp_mm = (lambda_ / (4.0 * np.pi)) * ph_uw[:, i] * 1000.0
+
+            # Direct slope fit (mm/yr) from polyfit
+            slope_day = np.polyfit(time_days, disp_mm, 1)[0]  # mm/day
+            v_poly = slope_day * 365.25                       # mm/yr
+
+            print(f"         PS {i:5d}: v_reg = {v_reg:8.3f} mm/yr, v_poly = {v_poly:8.3f} mm/yr")
 
     def _ps_plot_v_dao(self, ph_uw, ts_flag=False):
         """Process v-dao case for phase plotting.
@@ -5521,7 +5550,7 @@ class StaMPSStep:
         G = np.column_stack((np.ones((len(ps['day'][0][unwrap_ifg_index]),1)), ps['day'][0][unwrap_ifg_index]))
         lambda_ = self.parms['lambda']
         m = np.linalg.lstsq(G, ph_uw.astype('float64').T*lambda_/(4*np.pi), rcond=None)[0]
-        v_dao = -m[1,:].T*365.25/(4*np.pi)*lambda_*1000
+        v_dao = m[1,:].T*365.25/(4*np.pi)*lambda_*1000
         # Save v_dao to ph_disp in ps_plot_v-dao.mat
         sio.savemat(os.path.join(self.config["processing_parameters"]["current_result"], 
                                 self.patch_dir, 'ps_plot_v-dao.mat'), 
@@ -5690,17 +5719,17 @@ def run_normal():
     parms.load()
     stamps_step = StaMPSStep(parms)
     
-    stamps_step.run(1, 1)
-    stamps_step.run(2, 2)
-    stamps_step.run(3, 3, plot_flag=False)
-    stamps_step.run(4, 4)
-    stamps_step.run(5, 5, False)
-    stamps_step.run(5, 5, True)
-    stamps_step.run(6, 6, True, aps_flag=True)
+    # stamps_step.run(1, 1)
+    # stamps_step.run(2, 2)
+    # stamps_step.run(3, 3, plot_flag=False)
+    # stamps_step.run(4, 4)
+    # stamps_step.run(5, 5, False)
+    # stamps_step.run(5, 5, True)
+    # stamps_step.run(6, 6, True, aps_flag=True)
     stamps_step.run(7, 7, True)
-    stamps_step.run(6, 6, True)
-    stamps_step.run(7, 7, True)
-    stamps_step.run(8, 8, True)
+    # stamps_step.run(6, 6, True)
+    # stamps_step.run(7, 7, True)
+    # stamps_step.run(8, 8, True)
 
 if __name__ == "__main__":
     run_normal()
