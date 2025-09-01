@@ -1443,7 +1443,6 @@ class StaMPSStep:
             # Load data
             selected = sio.loadmat(os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'select{self.psver}.mat'))
             ix = selected['ix'][0]
-            ph_patch2 = selected['ph_patch2']
             ps = sio.loadmat(os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'ps{self.psver}.mat'))
             lonlat = ps['lonlat']
 
@@ -1461,10 +1460,10 @@ class StaMPSStep:
                 plt.subplot(n_rows, n_cols, i+1)
                 
                 # Get valid data points (non-zero/non-nan values)
-                valid_idx = ~np.isnan(ph_patch2[:,i]) & (ph_patch2[:,i] != 0)
+                valid_idx = ~np.isnan(psdph[:,i]) & (psdph[:,i] != 0)
                 
                 plt.scatter(lonlat[ix[valid_idx],0], lonlat[ix[valid_idx],1], 
-                        c=np.angle(ph_patch2[valid_idx,i]),
+                        c=np.angle(psdph[valid_idx,i]),
                         cmap='hsv', vmin=-np.pi, vmax=np.pi, s=10)
                 plt.colorbar(label='Phase (rad)')
                 plt.xlabel('Longitude')
@@ -2593,9 +2592,9 @@ class StaMPSStep:
         del bperp_mat
 
         ps_new['n_ps'] = self.n_ps
-        ps_new['ij'] = np.hstack([np.arange(1, self.n_ps + 1).reshape(-1, 1), ij])
-        ps_new['xy'] = xy
-        ps_new['lonlat'] = lonlat
+        ps_new['ij'] = np.hstack([np.arange(0, self.n_ps).reshape(-1, 1), ij])
+        ps_new['xy'] = xy[sort_ix, :]
+        ps_new['lonlat'] = lonlat[sort_ix, :]
         ps_dict = {}
         for key, value in ps_new.items():
             ps_dict[key] = value
@@ -3219,7 +3218,7 @@ class StaMPSStep:
                                                           options['gold_alpha'], [], options['lowfilt_flag'])
 
                 # Plot ph_this_gold with masked zeros
-                plt.figure(figsize=(10,8))
+                plt.figure(figsize=(20,10))
                 plt.scatter(lon_grid[lon_grid != 0], lat_grid[lat_grid != 0],
                           c=np.angle(ph_this_gold)[nzix], cmap='jet', s=1)
                 plt.colorbar(label='Phase (rad)')
@@ -4062,11 +4061,13 @@ class StaMPSStep:
         uw = sio.loadmat(f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/uw_grid.mat')
         ui = sio.loadmat(f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/uw_interp.mat')
         ut = sio.loadmat(f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/uw_space_time.mat', squeeze_me=True)
+        ps2 = sio.loadmat(os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, 'ps2.mat'))
 
         ph = uw['ph']
+        grid_ij = uw['grid_ij']
         nzix = uw['nzix'].astype(bool)
         pix_size = uw['pix_size'][0][0]
-        n_ps = uw['n_ps'][0][0]
+        n_ps = ps2['n_ps'][0][0]
         n_ifg = uw['n_ifg'][0][0]
 
         if subset_ifg_index is None:
@@ -4171,6 +4172,47 @@ class StaMPSStep:
             f"NPROC {self.config['computing_resources']['cpu']}\n"
             f"LOGFILE {self.config['processing_parameters']['current_result']}/{self.patch_dir}/snaphu.log\n"
         )
+        
+        def nearest_index(vals, grid):
+            idx_right = np.searchsorted(grid, vals, side='left')
+            idx_right = np.clip(idx_right, 1, grid.size - 1)
+            idx_left = idx_right - 1
+            take_right = (vals - grid[idx_left]) > (grid[idx_right] - vals)
+            return np.where(take_right, idx_right, idx_left)
+        
+        # Get lat/lon from PS2
+        lons = ps2['lonlat'][:,0]
+        lats = ps2['lonlat'][:,1]
+        
+        # For before unwrapping plot
+        lon_grid = np.zeros(Z.shape)
+        lat_grid = np.zeros(Z.shape)
+
+        # Fill grids with lat/lon values where we have data
+        for i in range(len(lons)):
+            row_idx_b = int(grid_ij[i,0] - 1)
+            col_idx_b = int(grid_ij[i,1] - 1)
+            # Only fill if indices are within bounds
+            if 0 <= row_idx_b < lon_grid.shape[0] and 0 <= col_idx_b < lon_grid.shape[1]:
+                lon_grid[row_idx_b, col_idx_b] = lons[i]
+                lat_grid[row_idx_b, col_idx_b] = lats[i]
+        
+        # For after unwrapping plot
+        lon_min, lon_max = lons.min(), lons.max()
+        lat_min, lat_max = lats.min(), lats.max()
+
+        lon_reg = np.linspace(lon_min, lon_max, ncol)  # x/columns
+        lat_reg = np.linspace(lat_min, lat_max, nrow)  # y/rows
+        lon_mesh, lat_mesh = np.meshgrid(lon_reg, lat_reg)        
+
+        # Map PS lon/lat -> nearest regular grid cell
+        row_idx = nearest_index(lats, lat_reg)  # rows correspond to latitude
+        col_idx = nearest_index(lons, lon_reg)  # cols correspond to longitude
+        
+        # Grid coordinates corresponding to PS
+        ps_lons_v = lon_mesh[row_idx, col_idx]
+        ps_lats_v = lat_mesh[row_idx, col_idx]
+        
         for i1 in tqdm(subset_ifg_index, total=len(subset_ifg_index), desc='         -> Processing IFGs', unit='IFGs'):
             spread = ut['spread'][:, i1].toarray().ravel()
             spread = np.int16(np.round((np.abs(spread) * nshortcycle**2) / 6 / costscale * n_edges))
@@ -4201,28 +4243,6 @@ class StaMPSStep:
                 fid.write(colcost.astype(np.int16).tobytes())
 
             ifgw = ph[Z, i1].reshape(nrow, ncol)
-           
-            # Plot the wrapped phase for this interferogram
-            grid_ij = uw['grid_ij']
-            ps2 = sio.loadmat(os.path.join(self.config["processing_parameters"]["current_result"], 
-                                        self.patch_dir, 'ps2.mat'))
-            # Get lat/lon from PS2
-            lons = ps2['lonlat'][:,0]
-            lats = ps2['lonlat'][:,1]
-
-            # Create lat/lon grids matching Z dimensions
-            lon_grid = np.zeros(Z.shape)
-            lat_grid = np.zeros(Z.shape)
-
-            # Fill grids with lat/lon values where we have data
-            for i in range(len(lons)):
-                row_idx = int(grid_ij[i,0] - 1)
-                col_idx = int(grid_ij[i,1] - 1)
-                # Only fill if indices are within bounds
-                if 0 <= row_idx < lon_grid.shape[0] and 0 <= col_idx < lon_grid.shape[1]:
-                    lon_grid[row_idx, col_idx] = lons[i]
-                    lat_grid[row_idx, col_idx] = lats[i]
-
             valid_mask = (Z >= 0) & (Z < ph.shape[0])
             phase_grid = np.full(Z.shape, np.nan, dtype=np.float32)
             phase_grid[valid_mask] = np.angle(ph[Z[valid_mask], i1])
@@ -4270,16 +4290,29 @@ class StaMPSStep:
             with open(f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/snaphu.out', 'rb') as fid:
                 ifguw = np.fromfile(fid, dtype=np.float32).reshape((nrow, ncol))
 
-                # Only plot points where we have valid lon/lat and phase
-                plot_mask_uw = (lon_grid != 0) & (lat_grid != 0) & (~np.isnan(ifguw))
+                # Extract ifguw values directly
+                ps_ifguw = ifguw[row_idx, col_idx].ravel()
+                if np.all(np.isreal(np.asarray(uw['ph_in']))):
+                    ps_ifguw = ps_ifguw + np.angle(np.exp(1j * (np.asarray(uw['ph_in'][:, i1]) - ps_ifguw)))
+                else:
+                    ps_ifguw = ps_ifguw + np.angle(np.asarray(uw['ph_in'][:, i1]) * np.exp(-1j * ps_ifguw))
 
-                plt.figure(figsize=(20,12))
-                plt.scatter(lon_grid[plot_mask_uw], lat_grid[plot_mask_uw], c=ifguw[plot_mask_uw], cmap='jet', s=1)
-                plt.colorbar(label='Unwrapped Phase (rad)')
-                plt.xlabel('Longitude')
-                plt.ylabel('Latitude')
-                plt.title(f'Unwrapped Phase - Interferogram {i1+1}')
-                plt.grid(True)
+                # Plot
+                plt.figure(figsize=(24, 12))
+                # plt.scatter(lon_mesh.ravel(), lat_mesh.ravel(),
+                #             c='lightgray', s=1, alpha=0.35, label='Regular Grid')
+
+                sc = plt.scatter(ps_lons_v, ps_lats_v,
+                                c=ps_ifguw, cmap='jet',
+                                s=1, alpha=0.9, label='PS ifguw')
+
+                cbar = plt.colorbar(sc, label='Unwrapped Phase [rad]')
+                cbar.formatter.set_powerlimits((0, 0))  # Show full scale values
+                plt.xlabel('Longitude'); plt.ylabel('Latitude')
+                plt.title('Unwrapped Phase - Interferogram '+str(i1+1))
+                plt.grid(True, linestyle='--', alpha=0.3)
+                plt.axis('equal')
+                plt.legend()
                 plt.tight_layout()
                 plt.savefig(os.path.join(self.config["processing_parameters"]["current_result"],
                                         self.patch_dir, f'6_phase_ifg_{i1+1}_right_after_unwrap.png'),
@@ -4292,37 +4325,7 @@ class StaMPSStep:
                 ifg_diff2 = ifg_diff2[ifg_diff2 != 0]
                 
                 msd[i1] = (np.sum(ifg_diff1**2) + np.sum(ifg_diff2**2)) / (len(ifg_diff1) + len(ifg_diff2))
-                ph_uw[:, i1] = ifguw[np.where(nzix == True)].ravel()
-
-        sio.savemat(f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/uw_phaseuw.mat', {'ph_uw': ph_uw, 'msd': msd})
-    
-    def _uw_unwrap_from_grid(self, xy, options):
-        print('      -> Unwrapping from grid...')
-        uw = sio.loadmat(f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/uw_grid.mat')
-        uu = sio.loadmat(f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/uw_phaseuw.mat')
-        
-        n_ps, n_ifg = uw['ph_in'].shape
-        gridix = np.zeros(uw['nzix'].shape)
-        gridix[uw['nzix']==True] = np.arange(uw['n_ps'][0][0])
-
-        ph_uw = np.zeros((n_ps, n_ifg), dtype=np.float32)
-        for i in range(n_ps):
-            # Check array bounds before indexing
-            if (int(uw['grid_ij'][i, 0]) >= gridix.shape[0] or 
-                int(uw['grid_ij'][i, 1]) >= gridix.shape[1]):
-                ph_uw[i, :] = np.nan
-                continue
-                
-            ix = gridix[int(uw['grid_ij'][i, 0]), int(uw['grid_ij'][i, 1])]
-            if ix == 0:
-                ph_uw[i, :] = np.nan # wrapped phase values were zero
-            else:
-                ph_uw_pix = uu['ph_uw'][int(ix), :]
-                if np.all(np.isreal(np.asarray(uw['ph_in']))):
-                    ph_uw[i, :] = ph_uw_pix + np.angle(np.exp(1j * (np.asarray(uw['ph_in'][i, :]) - ph_uw_pix)))
-                else:
-                    ph_uw[i, :] = ph_uw_pix + np.angle(np.asarray(uw['ph_in'][i, :]) * np.exp(-1j * ph_uw_pix))
-
+                ph_uw[:, i1] = ps_ifguw.ravel()
         if len(uw['ph_in_predef']) > 0:
             predef_ix = ~np.isnan(uw['ph_in_predef'])
             meandiff = np.nanmean(ph_uw - uw['ph_in_predef'])
@@ -4330,8 +4333,37 @@ class StaMPSStep:
             uw['ph_in_predef'] = uw['ph_in_predef'] + np.tile(meandiff, (n_ps, 1))
             ph_uw[predef_ix] = uw['ph_in_predef'][predef_ix]
 
-        msd = uu['msd']
+        sio.savemat(f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/uw_phaseuw.mat', {'ph_uw': ph_uw, 'msd': msd, 'lonlat': np.column_stack([ps_lons_v, ps_lats_v])})
+
         return ph_uw, msd
+    
+    # def _uw_unwrap_from_grid(self, xy, options):
+    #     print('      -> Unwrapping from grid...')
+    #     uw = sio.loadmat(f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/uw_grid.mat')
+    #     uu = sio.loadmat(f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/uw_phaseuw.mat')
+        
+    #     n_ps, n_ifg = uw['ph_in'].shape
+    #     gridix = np.zeros(uw['nzix'].shape)
+    #     gridix[uw['nzix']==True] = np.arange(uw['n_ps'][0][0])
+
+    #     ph_uw = np.zeros((n_ps, n_ifg), dtype=np.float32)
+    #     for i in range(n_ps):
+    #         ix = gridix[int(uw['grid_ij'][i, 0]-1), int(uw['grid_ij'][i, 1]-1)]
+    #         ph_uw_pix = uu['ph_uw'][int(ix), :]
+    #         if np.all(np.isreal(np.asarray(uw['ph_in']))):
+    #             ph_uw[i, :] = ph_uw_pix + np.angle(np.exp(1j * (np.asarray(uw['ph_in'][i, :]) - ph_uw_pix)))
+    #         else:
+    #             ph_uw[i, :] = ph_uw_pix + np.angle(np.asarray(uw['ph_in'][i, :]) * np.exp(-1j * ph_uw_pix))
+
+    #     if len(uw['ph_in_predef']) > 0:
+    #         predef_ix = ~np.isnan(uw['ph_in_predef'])
+    #         meandiff = np.nanmean(ph_uw - uw['ph_in_predef'])
+    #         meandiff = 2 * np.pi * np.round(meandiff / 2 / np.pi)
+    #         uw['ph_in_predef'] = uw['ph_in_predef'] + np.tile(meandiff, (n_ps, 1))
+    #         ph_uw[predef_ix] = uw['ph_in_predef'][predef_ix]
+
+    #     msd = uu['msd']
+    #     return ph_uw, msd
     
     def _uw_3d(self, ph_w, xy, day, ifgday_ix, bperp=np.array([]), options={}):
         """Perform 3D unwrapping of phase.
@@ -4421,8 +4453,8 @@ class StaMPSStep:
         del ph_w
         self._uw_interp()
         self._uw_sb_unwrap_space_time(day, ifgday_ix, bperp, options)
-        self._uw_stat_costs(options['unwrap_method'], options['variance'], None)
-        ph_uw, msd = self._uw_unwrap_from_grid(xy, options['grid_size'])
+        ph_uw, msd = self._uw_stat_costs(options['unwrap_method'], options['variance'], None)
+        # ph_uw, msd = self._uw_unwrap_from_grid(xy, options['grid_size'])
         return ph_uw, msd
     
     def _ps_unwrap(self):
@@ -4621,7 +4653,8 @@ class StaMPSStep:
         ph_uw[:, np.setdiff1d(np.arange(ps['n_ifg'][0][0]), unwrap_ifg_index)] = 0
 
         # Save results
-        sio.savemat(os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, phuwname), {'ph_uw': ph_uw, 'msd': msd})
+        uuw = sio.loadmat(os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'uw_phaseuw.mat'))
+        sio.savemat(os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, phuwname), {'ph_uw': ph_uw, 'msd': msd, 'lonlat': uuw['lonlat']})
 
     def _aps_parms(self):
         """Set APS parameters to default values if not already set"""
@@ -5375,28 +5408,14 @@ class StaMPSStep:
         psver = 2
         uw = sio.loadmat(os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'phuw{psver}.mat'))
         ps = sio.loadmat(os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'ps{psver}.mat'))
+        
+        uuw = sio.loadmat(os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'uw_phaseuw.mat'))
+        lonlat = uuw['lonlat']
         v_dao, fig_name = self._ps_plot_v_dao(uw['ph_uw'])
-
-        # Initialize lists for valid data
-        valid_lons = []
-        valid_lats = []
-        valid_v_dao = []
-
-        # Get valid points
-        for i in range(len(v_dao)):
-            if not np.isnan(v_dao[i]):
-                valid_lons.append(ps['lonlat'][i,0])
-                valid_lats.append(ps['lonlat'][i,1]) 
-                valid_v_dao.append(v_dao[i])
-
-        # Convert to arrays
-        valid_lons = np.array(valid_lons)
-        valid_lats = np.array(valid_lats)
-        valid_v_dao = np.array(valid_v_dao)
 
         # Plot
         plt.figure(figsize=(12, 8))
-        plt.scatter(valid_lons, valid_lats, c=valid_v_dao, cmap='jet', s=1)
+        plt.scatter(lonlat[:,0], lonlat[:,1], c=v_dao, cmap='jet', s=1)
         plt.colorbar(label='Velocity (mm/yr)')
         plt.title('PS Velocity Map')
         plt.xlabel('Longitude')
@@ -5506,7 +5525,7 @@ class StaMPSStep:
         # Save v_dao to ph_disp in ps_plot_v-dao.mat
         sio.savemat(os.path.join(self.config["processing_parameters"]["current_result"], 
                                 self.patch_dir, 'ps_plot_v-dao.mat'), 
-                   {'ph_disp': v_dao})
+                   {'ph_disp': v_dao.T})
         # Save ph_uw to ph_mm in ps_plot_ts_v-dao.mat
         sio.savemat(os.path.join(self.config["processing_parameters"]["current_result"],
                                 self.patch_dir, 'ps_plot_ts_v-dao.mat'),
@@ -5673,14 +5692,14 @@ def run_normal():
     
     stamps_step.run(1, 1)
     stamps_step.run(2, 2)
-    stamps_step.run(3, 3, plot_flag=True)
+    stamps_step.run(3, 3, plot_flag=False)
     stamps_step.run(4, 4)
     stamps_step.run(5, 5, False)
     stamps_step.run(5, 5, True)
     stamps_step.run(6, 6, True, aps_flag=True)
     stamps_step.run(7, 7, True)
-    # stamps_step.run(6, 6, True)
-    # stamps_step.run(7, 7, True)
+    stamps_step.run(6, 6, True)
+    stamps_step.run(7, 7, True)
     stamps_step.run(8, 8, True)
 
 if __name__ == "__main__":
