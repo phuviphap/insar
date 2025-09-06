@@ -29,7 +29,7 @@ class Burst:
         self.config["processing_parameters"]["last_burst"] = output[2]
         self.config_parser.update_project_config(self.project_name, self.config)
             
-    def find_burst(self, folder=None):
+    def find_burst(self, folder=None, return_burst_info=False):
         # Find burst footprints
         s1 = stsa.TopsSplitAnalyzer(target_subswaths=['iw1', 'iw2', 'iw3'], polarization="vv")
         zip = [f for f in glob.iglob(f"{folder}/*.zip")] if folder else [f for f in glob.iglob(f"{self.config['project_definition']['master_folder']}/*/*.zip")]
@@ -50,13 +50,19 @@ class Burst:
                 # Update configuration
                 self.modify_master([subswath, first_burst, last_burst])
                 print(f"-> Found AOI in bursts {first_burst} - {last_burst}")
+                if return_burst_info:
+                    return True, subswath, first_burst, last_burst
                 return True
             else:
                 print("-> Found no overlapping bursts")
+                if return_burst_info:
+                    return False, None, None, None
                 return False
         else:
             print("NO RAW IMAGE FOUND: Ensure at least 1 master image is in master folder")
             print("NO RAW IMAGE FOUND: Keep current burst index\n")
+            if return_burst_info:
+                return False, None, None, None
             return False
 
 if __name__ == "__main__":

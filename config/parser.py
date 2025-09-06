@@ -40,7 +40,7 @@ class ConfigParser:
             json.dump(self.config, f, indent=2)
 
 class Initialize:
-    def __init__(self, bbox: List[float], direction: str, frame: int, 
+    def __init__(self, bbox: List[float], direction: str, frame: int, sub_swath: Optional[str] = None, 
                  max_perp: Optional[float] = None, ptype: Optional[str] = None, 
                  stack_size: Optional[int] = None, unified_flag: Optional[int] = None,
                  project_name: str = "default", config_path: Optional[str] = None):
@@ -50,6 +50,7 @@ class Initialize:
         self.bbox = bbox
         self.direction = direction
         self.frame = frame
+        self.sub_swath = sub_swath
         self.max_perp = max_perp
         self.ptype = ptype
         self.stack_size = stack_size
@@ -145,7 +146,7 @@ class Initialize:
                 'frame': self.frame
             },
             'processing_parameters': {
-                'iw1': 'IW1',  # Default value from conf files
+                'iw1': self.sub_swath if self.sub_swath != None else 'IW1',  # Default value from conf files
                 'first_burst': 5,  # Default value from conf files
                 'last_burst': 5,  # Default value from conf files
                 'old_master': os.listdir(folders['master_folder'])[0] if os.listdir(folders['master_folder']) else '',  # Will be set when master is selected

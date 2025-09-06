@@ -517,27 +517,42 @@ class SLC_Search:
         
         # Get list of already processed images
         if os.path.exists(self.config["project_definition"]["master_folder"]):
-            for file in os.listdir(self.config["project_definition"]["master_folder"]):
-                month_key = file[0:6]  # YYYYMM
-                if month_key not in self.monthly_data:
-                    self.monthly_data[month_key] = {'processed': [], 'incomplete': []}
-                self.monthly_data[month_key]['processed'].append(file)
+            for folder in os.listdir(self.config["project_definition"]["master_folder"]):
+                date = self._extract_date_from_name(folder)
+                if date:
+                    month_key = date[0:6]  # YYYYMM
+                    if month_key not in self.monthly_data:
+                        self.monthly_data[month_key] = {'processed': [], 'incomplete': []}
+                    self.monthly_data[month_key]['processed'].append(date)
                 
         if os.path.exists(self.config["project_definition"]["slaves_folder"]):
-            for file in os.listdir(self.config["project_definition"]["slaves_folder"]):
-                month_key = file[0:6]  # YYYYMM
-                if month_key not in self.monthly_data:
-                    self.monthly_data[month_key] = {'processed': [], 'incomplete': []}
-                self.monthly_data[month_key]['processed'].append(file)
+            for folder in os.listdir(self.config["project_definition"]["slaves_folder"]):
+                date = self._extract_date_from_name(folder)
+                if date:
+                    month_key = date[0:6]  # YYYYMM
+                    if month_key not in self.monthly_data:
+                        self.monthly_data[month_key] = {'processed': [], 'incomplete': []}
+                    self.monthly_data[month_key]['processed'].append(date)
         
         # Track incomplete downloads
         if os.path.exists(self.config["project_definition"]["raw_data_folder"]):
             for file in os.listdir(self.config["project_definition"]["raw_data_folder"]):
                 if file.endswith('.zip'):
-                    month_key = file[17:23]  # YYYYMM
-                    if month_key not in self.monthly_data:
-                        self.monthly_data[month_key] = {'processed': [], 'incomplete': []}
-                    self.monthly_data[month_key]['incomplete'].append(file)
+                    date = self._extract_date_from_name(file)
+                    if date:
+                        month_key = date[0:6]  # YYYYMM
+                        if month_key not in self.monthly_data:
+                            self.monthly_data[month_key] = {'processed': [], 'incomplete': []}
+                        self.monthly_data[month_key]['incomplete'].append(date)
+        
+        # Debug logging
+        print(f"-> Monthly data tracking initialized:")
+        for month, data in self.monthly_data.items():
+            print(f"  {month}: processed={len(data['processed'])}, incomplete={len(data['incomplete'])}")
+            if data['processed']:
+                print(f"    processed: {sorted(data['processed'])}")
+            if data['incomplete']:
+                print(f"    incomplete: {sorted(data['incomplete'])}")
 
     def _setup_logger(self):
         """Set up logging."""
@@ -621,18 +636,24 @@ class SLC_Search:
 
         # First, get all processed dates from master and slaves folders
         if os.path.exists(self.config["project_definition"]["master_folder"]):
-            processed_dates.update(f[0:8] for f in os.listdir(self.config["project_definition"]["master_folder"]))
+            for folder in os.listdir(self.config["project_definition"]["master_folder"]):
+                date = self._extract_date_from_name(folder)
+                if date:
+                    processed_dates.add(date)
         if os.path.exists(self.config["project_definition"]["slaves_folder"]):
-            processed_dates.update(f[0:8] for f in os.listdir(self.config["project_definition"]["slaves_folder"]))
+            for folder in os.listdir(self.config["project_definition"]["slaves_folder"]):
+                date = self._extract_date_from_name(folder)
+                if date:
+                    processed_dates.add(date)
 
         # Categorize existing raw data
         for file in os.listdir(self.config["project_definition"]["raw_data_folder"]):
             if file.endswith('.zip'):
                 file_path = os.path.join(self.config["project_definition"]["raw_data_folder"], file)
-                file_date = file[17:25] if len(file) > 25 else None
+                file_date = self._extract_date_from_name(file)
 
                 # Skip if already processed
-                if file_date in processed_dates:
+                if file_date and file_date in processed_dates:
                     continue
 
                 if not self._is_file_incomplete(file_path):
@@ -673,7 +694,7 @@ class SLC_Search:
             if monthly_counts[month_key] >= max_date:
                 continue
             # Skip if already processed
-            if month_key in self.monthly_data and result.properties['fileID'][17:25] in [f[0:8] for f in self.monthly_data[month_key]['processed']]:
+            if month_key in self.monthly_data and date in self.monthly_data[month_key]['processed']:
                 continue
             # Skip if already in filtered results
             if result in filtered_results:
@@ -696,29 +717,175 @@ class SLC_Search:
             if self._is_file_incomplete(file_path):
                 # Get the full file ID from filename
                 file_id = file.split('.')[0]  # Remove .zip extension
+                date = self._extract_date_from_name(file_id)
                 incomplete_products.append({
                     'file_id': file_id,
-                    'date': file_id[17:25] if len(file_id) >= 25 else None,
+                    'date': date,
                     'path': file_path
                 })
         
         self.logger.info(f"Found {len(incomplete_products)} incomplete products in raw data folder")
         return incomplete_products
 
+    def _extract_date_from_name(self, name):
+        """Extract date from folder or file name. Returns None if no valid date found."""
+        import re
+        
+        # Try to find 8-digit date pattern (YYYYMMDD)
+        date_match = re.search(r'(\d{8})', name)
+        if date_match:
+            date_str = date_match.group(1)
+            # Validate that it's a reasonable date
+            try:
+                datetime.strptime(date_str, "%Y%m%d")
+                return date_str
+            except ValueError:
+                pass
+        
+        # Try to find 6-digit month pattern (YYYYMM) and assume first day
+        month_match = re.search(r'(\d{6})', name)
+        if month_match:
+            month_str = month_match.group(1)
+            try:
+                # Validate month and create first day of month
+                datetime.strptime(month_str + "01", "%Y%m%d")
+                return month_str + "01"
+            except ValueError:
+                pass
+        
+        return None
+
+    def _debug_folder_contents(self):
+        """Debug function to show what's in the folders."""
+        print(f"-> Debug: Folder contents:")
+        
+        # Check master folder
+        master_folder = self.config["project_definition"]["master_folder"]
+        if os.path.exists(master_folder):
+            contents = os.listdir(master_folder)
+            print(f"  Master folder ({master_folder}): {len(contents)} items")
+            for item in contents[:10]:  # Show first 10 items
+                date = self._extract_date_from_name(item)
+                print(f"    {item} -> date: {date}")
+            if len(contents) > 10:
+                print(f"    ... and {len(contents) - 10} more items")
+        else:
+            print(f"  Master folder does not exist: {master_folder}")
+        
+        # Check slaves folder
+        slaves_folder = self.config["project_definition"]["slaves_folder"]
+        if os.path.exists(slaves_folder):
+            contents = os.listdir(slaves_folder)
+            print(f"  Slaves folder ({slaves_folder}): {len(contents)} items")
+            for item in contents[:10]:  # Show first 10 items
+                date = self._extract_date_from_name(item)
+                print(f"    {item} -> date: {date}")
+            if len(contents) > 10:
+                print(f"    ... and {len(contents) - 10} more items")
+        else:
+            print(f"  Slaves folder does not exist: {slaves_folder}")
+        
+        # Check raw folder
+        raw_folder = self.config["project_definition"]["raw_data_folder"]
+        if os.path.exists(raw_folder):
+            contents = [f for f in os.listdir(raw_folder) if f.endswith('.zip')]
+            print(f"  Raw folder ({raw_folder}): {len(contents)} zip files")
+            for item in contents[:5]:  # Show first 5 items
+                date = self._extract_date_from_name(item)
+                print(f"    {item} -> date: {date}")
+            if len(contents) > 5:
+                print(f"    ... and {len(contents) - 5} more files")
+        else:
+            print(f"  Raw folder does not exist: {raw_folder}")
+
     def _get_processed_products(self):
         """Get list of already processed products from master and slaves folders."""
         processed_products = set()
+        master_products = set()
+        slave_products = set()
         
         # Check master folder
         if os.path.exists(self.config["project_definition"]["master_folder"]):
-            processed_products.update(f[0:8] for f in os.listdir(self.config["project_definition"]["master_folder"]))
+            for folder in os.listdir(self.config["project_definition"]["master_folder"]):
+                date = self._extract_date_from_name(folder)
+                if date:
+                    processed_products.add(date)
+                    master_products.add(date)
             
         # Check slaves folder
         if os.path.exists(self.config["project_definition"]["slaves_folder"]):
-            processed_products.update(f[0:8] for f in os.listdir(self.config["project_definition"]["slaves_folder"]))
-            
-        self.logger.info(f"Found {len(processed_products)} processed products")
+            for folder in os.listdir(self.config["project_definition"]["slaves_folder"]):
+                date = self._extract_date_from_name(folder)
+                if date:
+                    processed_products.add(date)
+                    slave_products.add(date)
+        
+        # Show detailed breakdown
+        print(f"-> Product inventory:")
+        print(f"  Master folder: {len(master_products)} products - {sorted(master_products)}")
+        print(f"  Slaves folder: {len(slave_products)} products - {sorted(slave_products)}")
+        print(f"  Total unique: {len(processed_products)} products - {sorted(processed_products)}")
+        
+        self.logger.info(f"Found {len(processed_products)} processed products: {sorted(processed_products)}")
         return processed_products
+
+    def _analyze_missing_products(self, search_results, processed_dates):
+        """Analyze what products are missing and what needs to be downloaded."""
+        print(f"-> Analyzing missing products...")
+        
+        # Get all dates from search results
+        search_dates = set()
+        for result in search_results:
+            fileid = result.properties['fileID']
+            date = fileid[17:25]
+            search_dates.add(date)
+        
+        # Find missing dates
+        missing_dates = search_dates - processed_dates
+        
+        # Find dates that exist but might be incomplete
+        existing_dates = search_dates & processed_dates
+        
+        print(f"  Search results: {len(search_dates)} unique dates - {sorted(search_dates)}")
+        print(f"  Already processed: {len(processed_dates)} dates - {sorted(processed_dates)}")
+        print(f"  Missing dates: {len(missing_dates)} dates - {sorted(missing_dates)}")
+        print(f"  Existing dates: {len(existing_dates)} dates - {sorted(existing_dates)}")
+        
+        # Check if existing dates are actually complete
+        incomplete_existing = set()
+        for date in existing_dates:
+            # Check if the date exists in both master and slaves, or if it's incomplete
+            master_exists = False
+            slave_exists = False
+            
+            # Check master folder
+            master_folder = self.config["project_definition"]["master_folder"]
+            if os.path.exists(master_folder):
+                for folder in os.listdir(master_folder):
+                    if self._extract_date_from_name(folder) == date:
+                        master_exists = True
+                        break
+            
+            # Check slaves folder
+            slaves_folder = self.config["project_definition"]["slaves_folder"]
+            if os.path.exists(slaves_folder):
+                for folder in os.listdir(slaves_folder):
+                    if self._extract_date_from_name(folder) == date:
+                        slave_exists = True
+                        break
+            
+            # If it exists in neither folder, it's actually missing
+            if not master_exists and not slave_exists:
+                incomplete_existing.add(date)
+                print(f"    Warning: Date {date} marked as processed but not found in folders!")
+        
+        if incomplete_existing:
+            print(f"  Incomplete existing: {len(incomplete_existing)} dates - {sorted(incomplete_existing)}")
+            missing_dates.update(incomplete_existing)
+        
+        print(f"  Final missing: {len(missing_dates)} dates - {sorted(missing_dates)}")
+        
+        return missing_dates
 
     def _search_for_product(self, date):
         """Search for a specific product by date."""
@@ -743,9 +910,13 @@ class SLC_Search:
         Perform search in steps:
         1. Find incomplete products
         2. Search for all products in time range
-        3. Filter results
-        4. Return final download list
+        3. Analyze what's actually missing by checking both master and slaves folders
+        4. Filter results based on actual missing products
+        5. Return final download list
         """
+        # Debug: Show folder contents
+        # self._debug_folder_contents()
+        
         # Step 1: Get incomplete products from raw folder
         incomplete_products = self._get_incomplete_products()
         incomplete_dates = set(p['date'] for p in incomplete_products if p['date'])
@@ -803,7 +974,10 @@ class SLC_Search:
             
         self.logger.info(f"Found total {len(all_results)} products in date range")
         
-        # Step 5: Filter results
+        # Step 5: Analyze what's actually missing
+        missing_dates = self._analyze_missing_products(all_results, processed_dates)
+        
+        # Step 6: Filter results
         scheduled_fileids = set()
         final_results = []
         
@@ -814,7 +988,7 @@ class SLC_Search:
                 final_results.append(result)
                 scheduled_fileids.add(fileid)
         
-        # Then add all products that haven't been processed yet
+        # Then add all products that are actually missing
         for result in all_results:
             fileid = result.properties['fileID']
             date = fileid[17:25]
@@ -823,14 +997,15 @@ class SLC_Search:
             if fileid in scheduled_fileids:
                 continue
                 
-            # Skip if already processed successfully
-            if date in processed_dates:
+            # Only add if the date is actually missing
+            if date not in missing_dates:
                 continue
                 
-            # Apply monthly limit filter only for dates that we already have some data for
+            # Apply monthly limit filter
             month_key = date[0:6]
             if month_key in self.monthly_data:
                 if len(self.monthly_data[month_key]['processed']) + len(self.monthly_data[month_key]['incomplete']) >= self.max_date:
+                    print(f"    Skipping {date}: Monthly limit reached ({self.max_date} per month)")
                     continue
             
             final_results.append(result)
@@ -839,7 +1014,7 @@ class SLC_Search:
                 self.monthly_data[month_key] = {'processed': [], 'incomplete': []}
             self.monthly_data[month_key]['incomplete'].append(date)
         
-        # Step 6: Update lake data
+        # Step 7: Update lake data
         try:
             with open(self.config["search_parameters"]["datalake"], "r") as file:
                 lake_data = json.load(file)
@@ -856,11 +1031,20 @@ class SLC_Search:
         # Final summary
         missing_products = len([r for r in final_results if r not in incomplete_results])
         search_range_str = "full date range" if self.download_on[0] is None and self.download_on[1] is None else f"specified range {self.start_date.strftime('%Y%m%d')} to {self.end_date.strftime('%Y%m%d')}"
+        
+        # Debug: Show what was filtered out
+        print(f"-> Search filtering debug:")
+        print(f"  - Total search results: {len(all_results)}")
+        print(f"  - Already processed dates: {sorted(processed_dates)}")
+        print(f"  - Actually missing dates: {sorted(missing_dates)}")
+        print(f"  - Monthly data limits: {self.max_date} per month")
+        
         summary = f"""
             Search Results Summary ({search_range_str}):
             - Incomplete products found: {len(incomplete_products)}
             - Matching products for incomplete: {len(incomplete_results)}
             - Total products in date range: {len(all_results)}
+            - Actually missing dates: {len(missing_dates)}
             - Missing products found: {missing_products}
             - Final products to download: {len(final_results)}
             * Resume incomplete: {len(incomplete_results)}

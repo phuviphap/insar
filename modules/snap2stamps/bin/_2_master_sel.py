@@ -5,12 +5,14 @@ import sys
 import shutil
 import platform
 import time
+from datetime import datetime, timedelta
 
 import numpy as np
 
 project_path = os.path.abspath(os.path.join(__file__, '../../../..')).replace("/config", "")
 sys.path.append(project_path)
 from config.parser import ConfigParser
+from modules.utils.single_search_download import Search_Download, Downloader
 
 class MasterSelect:
     def __init__(self, reest_flag, identity_master, subprocess=False, project_name="default"):
@@ -45,6 +47,140 @@ class MasterSelect:
         self.raw_files = duplicates
         
         self.no_initial_master = False
+
+    def check_master_data_completeness(self, date_str):
+        """
+        Check if master data exists and is complete for a given date in either master or slaves folder.
+        Returns True if data exists and is complete, False otherwise.
+        """
+        # Check master folder first
+        master_folder = os.path.join(self.config["project_definition"]["master_folder"], date_str)
+        if os.path.exists(master_folder):
+            folder_contents = os.listdir(master_folder)
+            if folder_contents:
+                # Check for .zip files first - if found, raw data is present
+                has_zip = any(f.endswith('.zip') for f in folder_contents)
+                if has_zip:
+                    print(f"-> Raw data (.zip) detected in master folder for {date_str}. Skipping download.")
+                    return True
+                
+                # Check for .dim and .data files
+                has_dim = any(f.endswith('.dim') for f in folder_contents)
+                has_data = any(f.endswith('.data') for f in folder_contents)
+                
+                if has_dim and has_data:
+                    # Check if .dim file is not empty
+                    dim_files = [f for f in folder_contents if f.endswith('.dim')]
+                    if dim_files:
+                        dim_path = os.path.join(master_folder, dim_files[0])
+                        if os.path.getsize(dim_path) > 0:
+                            print(f"-> Complete processed data found in master folder for {date_str}. Skipping download.")
+                            return True
+                        else:
+                            print(f"-> Master .dim file for {date_str} is empty")
+                    else:
+                        print(f"-> Master folder for {date_str} missing .dim file")
+                else:
+                    print(f"-> Master folder for {date_str} missing .dim or .data files")
+            else:
+                print(f"-> Master folder for {date_str} is empty")
+        else:
+            print(f"-> Master folder for {date_str} does not exist")
+        
+        # Check slaves folder
+        slaves_folder = os.path.join(self.config["project_definition"]["slaves_folder"], date_str)
+        if os.path.exists(slaves_folder):
+            folder_contents = os.listdir(slaves_folder)
+            if folder_contents:
+                # Check for .zip files first - if found, raw data is present
+                has_zip = any(f.endswith('.zip') for f in folder_contents)
+                if has_zip:
+                    print(f"-> Raw data (.zip) detected in slaves folder for {date_str}. Skipping download.")
+                    return True
+                
+                # Check for .dim and .data files
+                has_dim = any(f.endswith('.dim') for f in folder_contents)
+                has_data = any(f.endswith('.data') for f in folder_contents)
+                
+                if has_dim and has_data:
+                    # Check if .dim file is not empty
+                    dim_files = [f for f in folder_contents if f.endswith('.dim')]
+                    if dim_files:
+                        dim_path = os.path.join(slaves_folder, dim_files[0])
+                        if os.path.getsize(dim_path) > 0:
+                            print(f"-> Complete processed data found in slaves folder for {date_str}. Skipping download.")
+                            return True
+                        else:
+                            print(f"-> Slaves .dim file for {date_str} is empty")
+                    else:
+                        print(f"-> Slaves folder for {date_str} missing .dim file")
+                else:
+                    print(f"-> Slaves folder for {date_str} missing .dim or .data files")
+            else:
+                print(f"-> Slaves folder for {date_str} is empty")
+        else:
+            print(f"-> Slaves folder for {date_str} does not exist")
+        
+        print(f"-> No complete data found for {date_str} in master or slaves folders")
+        return False
+
+    def trigger_single_date_download(self, date_str):
+        """
+        Trigger download for a specific date when master data is missing or incomplete.
+        """
+        try:
+            print(f"-> Triggering download for missing master date: {date_str}")
+            
+            # Convert date string to datetime for search
+            search_date = datetime.strptime(date_str, "%Y%m%d")
+            start_date = search_date - timedelta(days=1)
+            end_date = search_date + timedelta(days=1)
+            
+            # Search for the specific date
+            searcher = Search_Download(self.project_name)
+            results = searcher.search(start=start_date, end=end_date)
+            
+            if not results:
+                print(f"-> No data found for date {date_str}")
+                return False
+            
+            # Filter results to find exact date match
+            matching_results = []
+            for result in results:
+                result_date = result.properties['fileID'][17:25]
+                if result_date == date_str:
+                    matching_results.append(result)
+            
+            if not matching_results:
+                print(f"-> No exact date match found for {date_str}")
+                return False
+            
+            # Create master folder for this date first
+            master_folder = os.path.join(self.config["project_definition"]["master_folder"], date_str)
+            os.makedirs(master_folder, exist_ok=True)
+            
+            # Download directly to master folder
+            print(f"-> Found {len(matching_results)} matching products for {date_str}")
+            print(f"-> Downloading directly to master folder: {master_folder}")
+            searcher.download(matching_results, master_folder)
+            
+            # Verify the download was successful
+            downloaded_file = None
+            for file in os.listdir(master_folder):
+                if file.endswith('.zip') and date_str in file:
+                    downloaded_file = file
+                    break
+            
+            if downloaded_file:
+                print(f"-> Successfully downloaded {downloaded_file} directly to master folder")
+                return True
+            else:
+                print(f"-> Downloaded file not found in master folder for {date_str}")
+                return False
+                
+        except Exception as e:
+            print(f"-> Error downloading data for {date_str}: {str(e)}")
+            return False
 
     def modify_master(self, master_info):
         """Modify the project.conf file with the new MASTER and OLD_MASTER values."""
@@ -95,8 +231,27 @@ class MasterSelect:
         print(f"Master to slave: {om} -> {cm}")
         if not os.path.exists(os.path.join(self.config["project_definition"]["slaves_folder"], om)):
             return
-        new_slave = os.path.join(self.config["project_definition"]["slaves_folder"], om, om+"_M").replace("_M", f"_{self.config['processing_parameters']['iw1']}.dim")
+        
+        # Extract original subswath from the old master filename
         old_master = os.path.join(self.config["project_definition"]["slaves_folder"], om, om+"_M.dim")
+        original_subswath = None
+        
+        # Try to find the original subswath from the filename pattern
+        import re
+        if "_IW1" in om:
+            original_subswath = "IW1"
+        elif "_IW2" in om:
+            original_subswath = "IW2"
+        elif "_IW3" in om:
+            original_subswath = "IW3"
+        else:
+            # Fallback to current config if no pattern found
+            original_subswath = self.config['processing_parameters']['iw1']
+            print(f"-> Warning: Could not detect original subswath from filename, using config value: {original_subswath}")
+        
+        print(f"-> Preserving original subswath: {original_subswath}")
+        new_slave = os.path.join(self.config["project_definition"]["slaves_folder"], om, om+"_M").replace("_M", f"_{original_subswath}.dim")
+        
         graphxml = os.path.join(self.config["project_definition"]["graphs_folder"], 'toslaves.xml')
         
         with open(graphxml, 'r') as file:
@@ -115,11 +270,14 @@ class MasterSelect:
             process = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
             process.communicate()
             time.sleep(2)
-            try:
-                os.remove(old_master)
-                shutil.rmtree(old_master.replace(".dim", ".data"))
-            except:
-                pass
+            # Only remove the old master files after successful conversion to slave format
+            # Check if the new slave file was created successfully before removing old master
+            if os.path.exists(new_slave):
+                try:
+                    os.remove(old_master)
+                    shutil.rmtree(old_master.replace(".dim", ".data"))
+                except:
+                    pass
             print("-> Converting DONE")
         
     def slave_to_master(self, om, cm, master_folder):
@@ -127,17 +285,37 @@ class MasterSelect:
         current_master = [os.path.join(current_master, f) for f in os.listdir(current_master) if '.dim' in f]
         if current_master:
             current_master = current_master[0]
+            
+            # Extract original subswath from the current master filename
+            current_master_filename = os.path.split(current_master)[1]
+            original_subswath = None
+            
+            # Try to find the original subswath from the filename pattern
+            if "_IW1" in current_master_filename:
+                original_subswath = "IW1"
+            elif "_IW2" in current_master_filename:
+                original_subswath = "IW2"
+            elif "_IW3" in current_master_filename:
+                original_subswath = "IW3"
+            else:
+                # Fallback to current config if no pattern found
+                original_subswath = self.config['processing_parameters']['iw1']
+                print(f"-> Warning: Could not detect original subswath from filename, using config value: {original_subswath}")
+            
+            print(f"-> Preserving original subswath: {original_subswath}")
+            new_master_output = current_master.replace(f"_{original_subswath}", "_M")
         
             graphxml = os.path.join(self.config["project_definition"]["graphs_folder"], 'tomaster.xml')
             with open(graphxml, 'r') as file:
                 filedata = file.read()
                 filedata = filedata.replace('SOURCE', current_master)
-                filedata = filedata.replace('OUTPUT', current_master.replace(f"_{self.config['processing_parameters']['iw1']}", "_M"))
+                filedata = filedata.replace('OUTPUT', new_master_output)
             
             with open(self.graph2runsm, 'w') as file:
                 file.write(filedata)
                 
-            if (om in cm) and (os.path.split(current_master)[1].replace(f"{self.config['processing_parameters']['iw1']}", "M") in os.listdir(os.path.split(current_master)[0])):
+            expected_master_filename = os.path.split(new_master_output)[1]
+            if (om in cm) and (expected_master_filename in os.listdir(os.path.split(current_master)[0])):
                 print("-> Converted S-M data detected. Skipping...")
             else:
                 print("-> Converting S-M...")
@@ -158,6 +336,28 @@ class MasterSelect:
         if self.identity_master:
             selected_master = [f for f in self.all_files if str(self.identity_master) in f][0]
             print(f"Selected MASTER = {selected_master}\n")
+            
+            # Extract date from selected master
+            master_date = selected_master[17:25] if len(selected_master) > 25 else selected_master
+            
+            # Check if master data exists and is complete
+            if not self.check_master_data_completeness(master_date):
+                print(f"-> Master data for {master_date} is missing or incomplete")
+                print(f"-> Attempting to download missing data...")
+                
+                # Try to download the missing data
+                download_success = self.trigger_single_date_download(master_date)
+                if not download_success:
+                    print(f"-> Failed to download data for {master_date}")
+                    print(f"-> Please check manually or try a different master date")
+                    sys.exit(1)
+                else:
+                    print(f"-> Successfully downloaded data for {master_date}")
+                    # Refresh the file lists after download
+                    self.master_files = self.get_files_in_directory(self.config["project_definition"]["master_folder"])
+                    self.slave_files = self.get_files_in_directory(self.config["project_definition"]["slaves_folder"])
+                    self.all_files = sorted(set(self.raw_files + self.master_files + self.slave_files))
+            
             if self.reset_master:
                 master_in = "r" if selected_master in self.raw_files else "s" if selected_master in self.slave_files else "m"
             else:
@@ -208,6 +408,28 @@ class MasterSelect:
             else:
                 master_in = "m"
             old_master = self.master_files[0] if self.master_files else self.config["project_definition"]["master"].split("/")[-1] if "/" in self.config["project_definition"]["master"] else self.config["project_definition"]["master"].split("\\")[-1]
+            
+            # Check current master data completeness if not resetting
+            if not self.reset_master and self.master_files:
+                current_master_date = self.master_files[0]
+                if not self.check_master_data_completeness(current_master_date):
+                    print(f"-> Current master data for {current_master_date} is missing or incomplete")
+                    print(f"-> Attempting to download missing data...")
+                    
+                    # Try to download the missing data
+                    download_success = self.trigger_single_date_download(current_master_date)
+                    if not download_success:
+                        print(f"-> Failed to download data for {current_master_date}")
+                        print(f"-> Forcing master re-selection...")
+                        self.no_initial_master = True
+                        self.reset_master = True
+                    else:
+                        print(f"-> Successfully downloaded data for {current_master_date}")
+                        # Refresh the file lists after download
+                        self.master_files = self.get_files_in_directory(self.config["project_definition"]["master_folder"])
+                        self.slave_files = self.get_files_in_directory(self.config["project_definition"]["slaves_folder"])
+                        self.all_files = sorted(set(self.raw_files + self.master_files + self.slave_files))
+            
             if not self.master_files:
                 print("No current master, forcing re-selection.")
                 self.no_initial_master = True

@@ -8,6 +8,7 @@ import time
 project_path = os.path.abspath(os.path.join(__file__, '../../../..')).replace("/config", "")
 sys.path.append(project_path)
 from config.parser import ConfigParser
+from modules.snap2stamps.bin._3_find_bursts import Burst
 
 class MasterSplitter:
     def __init__(self, project_name="default"):
@@ -54,8 +55,15 @@ class MasterSplitter:
                     continue
                 
                 if len(files) == 1:
+                    found_burst, subswath, first_burst, last_burst = Burst(self.project_name).find_burst(folder_path, return_burst_info=True)
+                    if not found_burst:
+                        print("No valid bursts found for master")
+                        continue
+                    self.config["processing_parameters"]["iw1"] = subswath
+                    self.config["processing_parameters"]["first_burst"] = first_burst
+                    self.config["processing_parameters"]["last_burst"] = last_burst
+                    self.config_parser.update_project_config(self.project_name, self.config)
                     graphxml = os.path.join(self.config["project_definition"]["graphs_folder"], 'slave_split_applyorbit.xml')
-                    
                     with open(graphxml, 'r') as file:
                         filedata = file.read()
                         filedata = filedata.replace('INPUTFILE', files[0])

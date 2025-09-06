@@ -4,6 +4,7 @@ import os
 import time
 import sys
 import shutil
+import json
 
 project_path = os.path.abspath(os.path.dirname(__file__))
 sys.path.append(project_path)
@@ -20,7 +21,7 @@ from modules.snap2stamps.bin._9_0_stamps_prep import StaMPSPrep
 
 
 class Manager:
-    def __init__(self, bbox, direction, frame, download_on: list = [None, None], max_date: int = None, reest_flag=1, identity_master=None, max_perp=150.0, da_threshold=0.45,
+    def __init__(self, bbox, direction, frame, sub_swath: str = None, download_on: list = [None, None], max_date: int = None, reest_flag=1, identity_master=None, max_perp=150.0, da_threshold=0.45,
                  result_folder="", renew_flag=0, process_range=None,
                  stamps_flag='NORMAL', ptype=None,
                  stack_size=5, uni=0, project_name: str = "default"):
@@ -28,6 +29,7 @@ class Manager:
         self.bbox = bbox
         self.direction = direction
         self.frame = frame
+        self.sub_swath = sub_swath
         self.max_date = max_date
         self.download_on = download_on
         self.reest_flag = reest_flag
@@ -100,7 +102,7 @@ class Manager:
             print(
                 f"############## Running: Step 1: Gather project structure ##############"
             )
-            Initialize(self.bbox, self.direction, self.frame, self.max_perp, self.ptype, 
+            Initialize(self.bbox, self.direction, self.frame, self.sub_swath, self.max_perp, self.ptype, 
                     self.stack_size, self.uni, self.project_name)
             print("\n")
             time.sleep(2)
@@ -129,7 +131,6 @@ class Manager:
             selected_master = MasterSelect(self.reest_flag, self.identity_master, False, self.project_name).select_master()
             print("\n")
             time.sleep(2)
-        
         if control["master_split_run"]:
             print(f"-> Splitting master: {selected_master}")
             MasterSplitter(self.project_name).process()
