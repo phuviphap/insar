@@ -197,22 +197,21 @@ class StaMPSEXE:
         del ij
         rg = near_range + range_pixel * slant_range
         alpha = np.pi - np.arccos((rg**2 + re**2 - rs**2) / (2 * rg * re))
-        dem_err = -K_ps_uw.T * lambda_val * rg * np.sin(alpha) / (4 * np.pi)
-        dem_err = dem_err.reshape(-1, 1)
+        self.dem_err = -K_ps_uw.T * lambda_val * rg * np.sin(alpha) / (4 * np.pi)
+        self.dem_err = self.dem_err.reshape(-1, 1)
         
         # Save result
-        sio.savemat(os.path.join(self.config["processing_parameters"]["current_result"], identity, 'dem_err.mat'), {"dem_err": dem_err})
-        return dem_err
+        sio.savemat(os.path.join(self.config["processing_parameters"]["current_result"], identity, 'dem_err.mat'), {"dem_err": self.dem_err})
         
-    def ps_lonlat_err(self, dem_err, identity):
+    def ps_lonlat_err(self, identity):
         parms = Parms(self.project_name)
         parms.load()
         la = sio.loadmat(os.path.join(self.config["processing_parameters"]["current_result"], identity, 'la2.mat'))['la']
         heading = parms.get('heading')
         re = parms.get('earth_radius_below_sensor')
         theta = (180 - heading) * np.pi / 180
-        Dx = dem_err * (1 / np.tan(la)) * np.cos(theta)
-        Dy = dem_err * (1 / np.tan(la)) * np.sin(theta)
+        Dx = self.dem_err * (1 / np.tan(la)) * np.cos(theta)
+        Dy = self.dem_err * (1 / np.tan(la)) * np.sin(theta)
         Dlon = np.arccos(1 - (Dx**2) / (2 * re**2)) * 180 / np.pi
         Dlat = np.arccos(1 - (Dy**2) / (2 * re**2)) * 180 / np.pi
         self.lonlat_err = np.array([Dlon, Dlat])
@@ -229,7 +228,7 @@ class StaMPSEXE:
         lonlat = ps2_data['lonlat']
         xy = ps2_data['xy']
         coh_ps = sio.loadmat(os.path.join(self.config["processing_parameters"]["current_result"], identity, 'pm2.mat'))['coh_ps'].flatten()
-
+        hgt = sio.loadmat(os.path.join(self.config["processing_parameters"]["current_result"], identity, 'hgt2.mat'))['hgt'].flatten()
         ph_mm = np.hstack((ph_mm[:, :ps2_data["master_ix"][0][0]], np.zeros((ph_mm.shape[0], 1)), ph_mm[:, ps2_data["master_ix"][0][0]:]))
         
         # Filter data based on region of interest
@@ -241,9 +240,9 @@ class StaMPSEXE:
         
         xy = xy[mask]
         lonlat = lonlat[mask]
-        lonlat_err = lonlat_err[:, mask, 0]
+        lonlat_err = self.lonlat_err[:, mask, 0]
         hgt = hgt[mask]
-        dem_err = dem_err[mask]
+        dem_err = self.dem_err[mask]
         coh_ps = coh_ps[mask]
         ph_disp = ph_disp[mask]
         ph_mm = ph_mm[mask]
