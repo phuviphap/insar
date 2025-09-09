@@ -1,0 +1,26 @@
+{
+    "control": {
+        "read_data": false,
+        "log_transform": false,
+        "create_patches": false,
+        "create_training_samples": false,
+        "build_model": false,
+        "train": false,
+        "predict": false,
+        "merge_patches": false,
+        "save_data": false,
+        "model_path": "",
+        "pred_path": "",
+        "merged_path": ""
+    },
+    "params": {
+        "range": [],
+        "ovlp_rate": null,
+        "patch_size": null,
+        "epochs": null,
+        "batch_size": null,
+        "learning_rate": null,
+        "patience": null,
+        "restore_best_weights": false
+    }
+}
