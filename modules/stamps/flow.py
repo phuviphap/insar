@@ -790,16 +790,9 @@ class StaMPSStep:
         good_ix = np.ones((int(ps['n_ps'][0][0]), 1), dtype=bool)
         good_ix[null_i] = False
 
-        # Handle small baseline flag
-        if self.small_baseline_flag == 'y':
-            bperp = ps['bperp'].flatten()
-            n_ifg = ps['n_ifg'][0][0]
-            n_image = ps['n_image'][0][0]
-            ifgday_ix = ps['ifgday_ix']
-        else:
-            ph = np.delete(ph, ps['master_ix'][0][0], axis=1)
-            bperp = np.delete(ps['bperp'], ps['master_ix'][0][0])
-            n_ifg = ps['n_ifg'][0][0] - 1
+        ph = np.delete(ph, ps['master_ix'][0][0], axis=1)
+        bperp = np.delete(ps['bperp'], ps['master_ix'][0][0])
+        n_ifg = ps['n_ifg'][0][0] - 1
         n_ps = ps['n_ps'][0][0]
         xy = ps['xy']
         del ps
@@ -825,8 +818,9 @@ class StaMPSStep:
                 inc_mean = 21 * np.pi / 180
 
         # Calculate max K
+        print(f"   -> {n_ps} PS candidates to process")
         max_K = self.max_topo_err / (self.lambda_ * self.rho * np.sin(inc_mean) / 4 / np.pi)
-        bperp_range = np.amax(bperp) - np.amin(bperp)
+        bperp_range = np.amax(bperp, axis=0) - np.amin(bperp, axis=0)
         n_trial_wraps = bperp_range * max_K / (2 * np.pi)
         print(f"   -> n_trial_wraps = {n_trial_wraps}")
 
@@ -841,33 +835,20 @@ class StaMPSStep:
         else:
             print('   -> Initialising random distribution...')
             n_rand = n_ps  # number of simulated random phase pixels
-            if self.small_baseline_flag == 'y':
-                rand_image = 2 * np.pi * np.random.rand(n_rand, n_image)
-                rand_ifg = np.zeros((n_rand, n_ifg))
-                for i in range(n_ifg):
-                    rand_ifg[:, i] = rand_image[:, ifgday_ix[i, 1]] - rand_image[:, ifgday_ix[i, 0]]
-                del rand_image
-            else:
-                rand_ifg = 2 * np.pi * np.random.rand(n_rand, n_ifg)
+            rand_ifg = 2 * np.pi * np.random.rand(n_rand, n_ifg)
             
-            coh_rand = np.zeros(n_rand)
-            for i in tqdm(list(reversed(range(0, n_rand, 1))), desc='      -> Computing progress', unit=' pixels'):
+            coh_rand = np.zeros(n_rand, dtype=float)
+            for i in tqdm(range(n_rand-1, -1, -1), desc='      -> Computing progress', unit=' pixels'):
                 _, _, coh_r, _ = self._ps_topofit(np.exp(1j * rand_ifg[i, :]), bperp.T, n_trial_wraps, False)
                 coh_rand[i] = coh_r
             del rand_ifg
 
-            coh_bins = np.linspace(0.005, 0.995, 100)
             step = 0.01
-            half_step = step / 2
-            edges = np.concatenate((
-                [coh_bins[0] - half_step],
-                coh_bins[:-1] + half_step,
-                [coh_bins[-1] + half_step]
-            ))
-            Nr = np.histogram(coh_rand, bins=edges)[0]
-            i = len(Nr)-1
-            while Nr[i] == 0:
-                i = i - 1
+            coh_bins = np.arange(0.005, 0.996, step)
+            Nr = np.array([np.sum(np.digitize(coh_rand, coh_bins) == i) for i in range(1, len(coh_bins)+1)])
+            i = len(Nr) - 1
+            while i >= 0 and Nr[i] == 0:
+                i -= 1
             Nr_max_nz_ix = i
 
             step_number = 1
@@ -942,8 +923,8 @@ class StaMPSStep:
                     i_loop += 1
                     if self.filter_weighting == 'P-square':
                         # Compute histogram of coherence values
-                        Na = np.histogram(coh_ps, bins=edges)[0]  # Use edges instead of coh_bins
-                        
+                        Na = np.array([np.sum(np.digitize(coh_ps, coh_bins) == i) for i in range(1, len(coh_bins)+1)])
+
                         # Scale Nr using low coherence values
                         scale_factor = np.sum(Na[:low_coh_thresh]) / np.sum(Nr[:low_coh_thresh])
                         Nr = Nr * scale_factor
@@ -1001,7 +982,7 @@ class StaMPSStep:
                 'ph_weight': ph_weight,
                 'Nr': Nr,
                 'Nr_max_nz_ix': Nr_max_nz_ix,
-                'coh_bins': edges,
+                'coh_bins': coh_bins,
                 'coh_ps_save': coh_ps_save,
                 'gamma_change_save': gamma_change_save
             })
@@ -1140,7 +1121,7 @@ class StaMPSStep:
                     
                 D_A_mean[i] = np.mean(D_A[mask])
                 coh_chunk = coh_chunk[coh_chunk != 0]
-                Na = np.histogram(coh_chunk, pm['coh_bins'].flatten())[0]
+                Na = np.array([np.sum(np.digitize(coh_chunk, pm['coh_bins'].flatten()) == i) for i in range(1, len(pm['coh_bins'].flatten())+1)])
                 Nr = Nr_dist * np.sum(Na[:self.low_coh_thresh]) / np.sum(Nr_dist[:self.low_coh_thresh])
                 # if i == len(D_A_max) - 2 and plot_flag:
                 #     plt.figure()
@@ -1248,58 +1229,47 @@ class StaMPSStep:
                 hw = self.n_win // 2  # half window size
 
                 for i in tqdm(range(n_ps), desc="   -> Smoothing pixels", unit="pixels"):
-                    i_center, j_center = pm['grid_ij'][self.ix[i], :].astype(int)
+                    ps_ij = pm['grid_ij'][self.ix[i], :]  # (row, col) index
+                    i_min = max(ps_ij[0] - hw, 0)
+                    i_max = i_min + self.n_win - 1
+                    if i_max >= self.n_i:
+                        i_min = i_min - (i_max - self.n_i + 1)
+                        i_max = self.n_i - 1
 
-                    # Calculate patch bounds
-                    i_min = max(i_center - hw, 0)
-                    i_max = min(i_min + self.n_win, self.n_i)
-                    if (i_max - i_min) < self.n_win:
-                        i_min = max(i_max - self.n_win, 0)
+                    j_min = max(ps_ij[1] - hw, 0)
+                    j_max = j_min + self.n_win - 1
+                    if j_max >= self.n_j:
+                        j_min = j_min - (j_max - self.n_j + 1)
+                        j_max = self.n_j - 1
 
-                    j_min = max(j_center - hw, 0)
-                    j_max = min(j_min + self.n_win, self.n_j)
-                    if (j_max - j_min) < self.n_win:
-                        j_min = max(j_max - self.n_win, 0)
+                    i_min = max(i_min, 0)
+                    j_min = max(j_min, 0)
 
-                    # Check bounds
-                    if i_min < 0 or j_min < 0 or i_max >= self.n_i or j_max >= self.n_j:
+                    ph_bit = pm['ph_grid'][int(i_min):int(i_max+1), int(j_min):int(j_max+1), :]
+
+                    ps_bit_i = ps_ij[0] - i_min
+                    ps_bit_j = ps_ij[1] - j_min
+
+                    if 0 <= ps_bit_i < ph_bit.shape[0] and 0 <= ps_bit_j < ph_bit.shape[1]:
+                        ph_bit[ps_bit_i.astype(int), ps_bit_j.astype(int), :] = 0
+
+                        ix_i = np.arange(ps_bit_i - (self.slc_osf - 1), ps_bit_i + (self.slc_osf - 1) + 1)
+                        ix_j = np.arange(ps_bit_j - (self.slc_osf - 1), ps_bit_j + (self.slc_osf - 1) + 1)
+                        ix_i = ix_i[(ix_i >= 0) & (ix_i < ph_bit.shape[0])]
+                        ix_j = ix_j[(ix_j >= 0) & (ix_j < ph_bit.shape[1])]
+
+                        ph_bit[ix_i.astype(int), ix_j.astype(int)] = 0
+
+                        ph_filt = np.zeros((ph_bit.shape[0], ph_bit.shape[1], n_ifg), dtype=complex)
+                        for i_ifg in range(n_ifg):
+                            ph_filt[:, :, i_ifg] = self._clap_filt_patch(
+                                ph_bit[:, :, i_ifg], self.clap_alpha, self.clap_beta, self.low_pass
+                            )
+
+                        ph_patch2[i, :] = ph_filt[ps_bit_i.astype(int), ps_bit_j.astype(int), :]
+                    else:
                         ph_patch2[i, :] = 0
-                        continue
 
-                    # PS index within patch
-                    ps_bit_i = i_center - i_min
-                    ps_bit_j = j_center - j_min
-
-                    # Extract patch
-                    ph_bit = pm['ph_grid'][i_min:i_max, j_min:j_max, :].copy()
-                    ph_bit[ps_bit_i, ps_bit_j, :] = 0.0
-
-                    # Optional: subtract weight
-                    # ph_bit[ps_bit_i, ps_bit_j, :] -= pm['ph_weight'][i, :].astype(np.float32).reshape(1, -1)
-
-                    # Oversampling window update
-                    os_range = np.arange(-(self.slc_osf - 1), self.slc_osf)
-                    ix_i = ps_bit_i + os_range
-                    ix_j = ps_bit_j + os_range
-                    ix_i = ix_i[(ix_i >= 0) & (ix_i < ph_bit.shape[0])]
-                    ix_j = ix_j[(ix_j >= 0) & (ix_j < ph_bit.shape[1])]
-
-                    # Zero surrounding oversample region
-                    ph_bit[np.ix_(ix_i, ix_j)] = 0.0
-
-                    # Apply filter
-                    for i_ifg in range(n_ifg):
-                        ph_filt[:, :, i_ifg] = self._clap_filt_patch(
-                            ph_bit[:, :, i_ifg],
-                            self.clap_alpha,
-                            self.clap_beta,
-                            self.low_pass
-                        )
-
-                    # Save result
-                    ph_patch2[i, :] = ph_filt[ps_bit_i, ps_bit_j, :]
-
-                # Re-estimate coherence
                 pm.pop('ph_grid', None)
                 bp = sio.loadmat(bpname)
                 bperp_mat = bp['bperp_mat'][self.ix, :]
@@ -1334,7 +1304,7 @@ class StaMPSStep:
                 coh_chunk = pm['coh_ps'][mask]
                 D_A_mean[i] = np.mean(D_A[mask])
                 coh_chunk = coh_chunk[coh_chunk != 0]
-                Na = np.histogram(coh_chunk, pm['coh_bins'][0])[0]
+                Na = np.array([np.sum(np.digitize(coh_chunk, pm['coh_bins'][0]) == i) for i in range(1, len(pm['coh_bins'][0])+1)])
                 Nr = Nr_dist * np.sum(Na[:self.low_coh_thresh]) / np.sum(Nr_dist[:self.low_coh_thresh])
                 
                 # if i == len(D_A_max) - 2 & plot_flag:
@@ -1686,7 +1656,6 @@ class StaMPSStep:
         ps_std = np.zeros((n_ps, 1))
         ps_max = np.zeros((n_ps, 1))
 
-        use_triangle = False
         if n_ps != 0 and no_weed_noisy == False:
             
             # Assume xy_weed is a NumPy array of shape (n_points, 3)
@@ -1749,23 +1718,13 @@ class StaMPSStep:
 
                 dph_noise = np.angle(dph_space * np.conj(dph_smooth))
                 dph_noise2 = np.angle(dph_space * np.conj(dph_smooth2))
-                ifg_var = np.var(dph_noise2, axis=0, ddof=1)
+                ifg_var = np.var(dph_noise2, axis=0, ddof=0)
                 K = lstsq(bperp[ifg_index][:, np.newaxis] / ifg_var[:, np.newaxis], dph_noise.T / ifg_var[:, np.newaxis], rcond=None)[0]
                 dph_noise = dph_noise - K.reshape(-1, 1) * bperp[ifg_index].T
                 del dph_space, dph_smooth, dph_smooth2, dph_noise2
-                edge_std = np.std(dph_noise, axis=1, ddof=1)
+                edge_std = np.std(dph_noise, axis=1, ddof=0)
                 edge_max = np.amax(np.abs(dph_noise), axis=1)
                 del dph_noise
-
-            else:
-                ifg_var = np.var(dph_space, axis=0, ddof=1)
-                A = bperp[ifg_index][:, np.newaxis] / ifg_var[:, np.newaxis]  # (n_use, 1)
-                B = dph_noise.T / ifg_var[:, np.newaxis]  # (n_use, n_edge)
-                K = lstsq(A, B, rcond=None)[0]  # K: (1, n_edge)
-                dph_space = dph_space - K.reshape(-1, 1) * bperp[ifg_index].T
-                edge_std = np.std(np.angle(dph_space), axis=1, ddof=1)
-                edge_max = np.amax(np.abs(np.angle(dph_space)), axis=1)
-                del dph_space
 
             print("      -> Estimating max noise for all pixels...")
             ps_std = np.full(n_ps, np.inf, dtype=np.float32)
@@ -1918,13 +1877,9 @@ class StaMPSStep:
         # Plot phase for each interferogram
         for i in range(n_ifg):
             plt.subplot(n_rows, n_cols, i+1)
-            
-            # Get valid data points (non-zero/non-nan values)
-            valid_idx = ~np.isnan(ph[:,i]) & (ph[:,i] != 0)
-            
             plt.scatter(lonlat[:,0], lonlat[:,1], 
                     c=np.angle(ph[:, i]),
-                    cmap='hsv', vmin=-np.pi, vmax=np.pi, s=3)
+                    cmap='hsv', vmin=-np.pi, vmax=np.pi, s=1)
             plt.colorbar(label='Phase (rad)')
             plt.xlabel('Longitude')
             plt.ylabel('Latitude')
@@ -1960,31 +1915,26 @@ class StaMPSStep:
         C_ps = pm['C_ps']
         master_ix = ps['master_ix'][0][0]
 
-        if small_baseline_flag == 'y':
-            ph_rc = ph * np.exp(-1j * (np.tile(K_ps, (1, ps['n_ifg'][0][0])) * bp['bperp_mat']))
-            sio.savemat(rcname, {'ph_rc': ph_rc})
-        else:
-            # Insert a column of zeros at the master index in bperp_mat
-            bperp_mat = np.hstack([
-                bp['bperp_mat'][:, :master_ix],
-                np.zeros((ps['n_ps'][0][0], 1), dtype=np.float32),
-                bp['bperp_mat'][:, master_ix:]
-            ])
+        bperp_mat = np.hstack([
+            bp['bperp_mat'][:, :master_ix],
+            np.zeros((ps['n_ps'][0][0], 1), dtype=np.float32),
+            bp['bperp_mat'][:, master_ix:]
+        ])
 
-            # Compute ph_rc (range-corrected phase)
-            K_ps_tiled = np.tile(K_ps, (ps['n_ifg'][0][0], 1)).ravel().reshape(ps['n_ps'][0][0], ps['n_ifg'][0][0])
-            C_ps_tiled = np.tile(C_ps, (ps['n_ifg'][0][0], 1)).ravel().reshape(ps['n_ps'][0][0], ps['n_ifg'][0][0])
-            ph_rc = ph * np.exp(-1j * (K_ps_tiled * bperp_mat + C_ps_tiled))
+        # Compute ph_rc (range-corrected phase)
+        K_ps_tiled = np.tile(K_ps, (ps['n_ifg'][0][0], 1)).ravel().reshape(ps['n_ps'][0][0], ps['n_ifg'][0][0])
+        C_ps_tiled = np.tile(C_ps, (ps['n_ifg'][0][0], 1)).ravel().reshape(ps['n_ps'][0][0], ps['n_ifg'][0][0])
+        ph_rc = ph * np.exp(-1j * (K_ps_tiled * bperp_mat + C_ps_tiled))
 
-            # Prepare ph_reref with 1s at master index
-            ph_reref = np.hstack([
-                pm['ph_patch'][:, :master_ix].astype(np.complex64),
-                np.ones((ps['n_ps'][0][0], 1), dtype=np.complex64), 
-                pm['ph_patch'][:, master_ix:].astype(np.complex64)
-            ])
+        # Prepare ph_reref with 1s at master index
+        ph_reref = np.hstack([
+            pm['ph_patch'][:, :master_ix].astype(np.complex64),
+            np.ones((ps['n_ps'][0][0], 1), dtype=np.complex64), 
+            pm['ph_patch'][:, master_ix:].astype(np.complex64)
+        ])
 
-            # Save to .mat file
-            sio.savemat(rcname, {'ph_rc': ph_rc, 'ph_reref': ph_reref})
+        # Save to .mat file
+        sio.savemat(rcname, {'ph_rc': ph_rc, 'ph_reref': ph_reref})
 
         """Plot phase patch for each interferogram"""
         # Get number of interferograms
@@ -3087,10 +3037,10 @@ class StaMPSStep:
         if not 'gold_alpha' in options:
             options['gold_alpha'] = 0.8
         if not 'ph_uw_predef' in options:
-            options['ph_uw_predef'] = []
-        
+            options['ph_uw_predef'] = np.array([])
+
         ph_in_predef = options['ph_uw_predef']
-        if len(ph_in_predef) == 0:
+        if ph_in_predef.shape[0] == 0:
             predef_flag = 'n'
         else:
             predef_flag = 'y'
@@ -3108,9 +3058,9 @@ class StaMPSStep:
         if options['grid_size'] == 0:
             grid_x_min = 0
             grid_y_min = 0
-            n_i = int(np.max(xy_in[:, 2]))
-            n_j = int(np.max(xy_in[:, 1]))
-            grid_ij = np.column_stack((xy_in[:, 2], xy_in[:, 1]))
+            n_i = int(np.max(xy_in[:, 1]))
+            n_j = int(np.max(xy_in[:, 2]))
+            grid_ij = np.column_stack((xy_in[:, 1], xy_in[:, 2]))
         else:
             grid_x_min = np.min(xy_in[:, 1])
             grid_y_min = np.min(xy_in[:, 2])
@@ -3127,10 +3077,17 @@ class StaMPSStep:
         ph_grid = np.zeros((n_i, n_j), dtype=complex)
         if predef_flag == 'y':
             ph_grid_uw = np.zeros((n_i, n_j), dtype=complex)
-            N_grid_uw = np.zeros((n_i, n_j), dtype=float)
+            N_grid_uw = np.zeros((n_i, n_j), dtype=complex)
 
         if min(ph_grid.shape) < options['prefilt_win']:
-            raise ValueError(f"Minimum dimension of resampled grid ({min(ph_grid.shape)}) is less than prefilter window size ({options['prefilt_win']})")
+            raise ValueError(
+                f"Minimum dimension of resampled grid ({min(ph_grid.shape)}) "
+                f"is less than prefilter window size ({options['prefilt_win']})"
+            )
+
+        ph_filtered_all = np.zeros_like(ph_in, dtype=complex)   # <<< CHANGED, store per-PS results
+        if predef_flag == 'y':
+            ph_uw_predef_all = np.zeros_like(ph_in_predef, dtype=float)  # <<< CHANGED
 
         for i1 in tqdm(range(n_ifg), desc="      -> Processing interferograms"):
             if np.isrealobj(ph_in):
@@ -3144,28 +3101,41 @@ class StaMPSStep:
                 N_grid_uw.fill(0)
 
             ph_grid.fill(0)
-
             if options['grid_size'] == 0:
-                row_idx = (xy_in[:, 2] - 1).astype(int)
-                col_idx = (xy_in[:, 1] - 1).astype(int)
-                # Check indices are within bounds
-                valid_idx = (row_idx >= 0) & (row_idx < n_i) & (col_idx >= 0) & (col_idx < n_j)
-                ph_grid[row_idx[valid_idx], col_idx[valid_idx]] = ph_this[valid_idx]
+                # direct mapping case
+                ph_grid[(xy_in[:, 1].astype(int)-1)*n_i, xy_in[:, 2].astype(int)] = ph_this
                 if predef_flag == 'y':
-                    ph_grid_uw[row_idx[valid_idx], col_idx[valid_idx]] = ph_this_uw[valid_idx]
+                    ph_grid_uw[(xy_in[:, 1].astype(int)-1)*n_i, xy_in[:, 2].astype(int)] = ph_this_uw
             else:
+                # accumulate into grid (temporary representation)
                 for i in range(n_ps):
-                    ph_grid[int(grid_ij[i, 0] - 1), int(grid_ij[i, 1] - 1)] += ph_this[i]
+                    r, c = int(grid_ij[i, 0]-1), int(grid_ij[i, 1]-1)
+                    ph_grid[r, c] += ph_this[i]
                 if predef_flag == 'y':
                     for i in range(n_ps):
                         if not np.isnan(ph_this_uw[i]):
-                            ph_grid_uw[int(grid_ij[i, 0] - 1), int(grid_ij[i, 1] - 1)] += ph_this_uw[i]
-                            N_grid_uw[int(grid_ij[i, 0] - 1), int(grid_ij[i, 1] - 1)] += 1
-                    ph_grid_uw = ph_grid_uw / N_grid_uw
+                            r, c = int(grid_ij[i, 0]-1), int(grid_ij[i, 1]-1)
+                            ph_grid_uw[r, c] += ph_this_uw[i]
+                            N_grid_uw[r, c] += 1
+                    ph_grid_uw[N_grid_uw != 0] = ph_grid_uw[N_grid_uw != 0] / N_grid_uw[N_grid_uw != 0]
+
+            # <<< CHANGED: Here you would apply low-pass/prefilter operations on ph_grid
+            ph_grid_filtered = ph_grid.copy()  # placeholder (replace with actual filtering step)
+
+            # <<< CHANGED: Map filtered grid back to every PS
+            for i in range(n_ps):
+                r, c = int(grid_ij[i, 0]-1), int(grid_ij[i, 1]-1)
+                ph_filtered_all[i, i1] = ph_grid_filtered[r, c]
+
+            if predef_flag == 'y':
+                ph_grid_uw_filtered = ph_grid_uw.copy()  # placeholder if filtering is also applied
+                for i in range(n_ps):
+                    r, c = int(grid_ij[i, 0]-1), int(grid_ij[i, 1]-1)
+                    ph_uw_predef_all[i, i1] = ph_grid_uw_filtered[r, c]
 
             if i1 == 0:
                 nzix = ph_grid != 0
-                n_ps_grid = np.sum(nzix)
+                n_ps_grid = np.sum(nzix.flatten())
                 ph = np.zeros((n_ps_grid, n_ifg), dtype=complex)
                 if options['lowfilt_flag'].lower() == 'y':
                     ph_lowpass = ph.copy()
@@ -3201,33 +3171,33 @@ class StaMPSStep:
                     lon_grid[row_idx, col_idx] = lons[i]
                     lat_grid[row_idx, col_idx] = lats[i]
 
-                # Plot original phase before Goldstein filtering
-                plt.figure(figsize=(20,10))
-                masked_orig = np.ma.masked_where(ph_grid == 0, np.angle(ph_grid))
-                plt.scatter(lon_grid[lon_grid != 0], lat_grid[lat_grid != 0], 
-                          c=masked_orig.compressed(), cmap='jet', s=1)
-                plt.colorbar(label='Phase (rad)')
-                plt.xlabel('Longitude')
-                plt.ylabel('Latitude')
-                plt.title(f'Original Phase Before Filtering - Interferogram {i1+1}')
-                plt.savefig(os.path.join(self.config["processing_parameters"]["current_result"],
-                                       self.patch_dir, f'6_ph_before_gold_ifg{i1+1}.png'))
-                plt.close()
+                # # Plot original phase before Goldstein filtering
+                # plt.figure(figsize=(20,10))
+                # masked_orig = np.ma.masked_where(ph_grid == 0, np.angle(ph_grid))
+                # plt.scatter(lon_grid[lon_grid != 0], lat_grid[lat_grid != 0], 
+                #           c=masked_orig.compressed(), cmap='jet', s=1)
+                # plt.colorbar(label='Phase (rad)')
+                # plt.xlabel('Longitude')
+                # plt.ylabel('Latitude')
+                # plt.title(f'Original Phase Before Filtering - Interferogram {i1+1}')
+                # plt.savefig(os.path.join(self.config["processing_parameters"]["current_result"],
+                #                        self.patch_dir, f'6_ph_before_gold_ifg{i1+1}.png'))
+                # plt.close()
 
                 ph_this_gold, ph_this_low = self._wrap_filt(ph_grid, options['prefilt_win'], 
                                                           options['gold_alpha'], [], options['lowfilt_flag'])
 
-                # Plot ph_this_gold with masked zeros
-                plt.figure(figsize=(20,10))
-                plt.scatter(lon_grid[lon_grid != 0], lat_grid[lat_grid != 0],
-                          c=np.angle(ph_this_gold)[nzix], cmap='jet', s=1)
-                plt.colorbar(label='Phase (rad)')
-                plt.xlabel('Longitude') 
-                plt.ylabel('Latitude')
-                plt.title(f'Goldstein Filtered Phase - Interferogram {i1+1}')
-                plt.savefig(os.path.join(self.config["processing_parameters"]["current_result"],
-                                       self.patch_dir, f'6_ph_after_gold_ifg{i1+1}.png'))
-                plt.close()
+                # # Plot ph_this_gold with masked zeros
+                # plt.figure(figsize=(20,10))
+                # plt.scatter(lon_grid[lon_grid != 0], lat_grid[lat_grid != 0],
+                #           c=np.angle(ph_this_gold)[nzix], cmap='jet', s=1)
+                # plt.colorbar(label='Phase (rad)')
+                # plt.xlabel('Longitude') 
+                # plt.ylabel('Latitude')
+                # plt.title(f'Goldstein Filtered Phase - Interferogram {i1+1}')
+                # plt.savefig(os.path.join(self.config["processing_parameters"]["current_result"],
+                #                        self.patch_dir, f'6_ph_after_gold_ifg{i1+1}.png'))
+                # plt.close()
                 
                 if options['lowfilt_flag'].lower() == 'y':
                     ph_lowpass[:, i1] = ph_this_low[nzix]
@@ -3245,7 +3215,8 @@ class StaMPSStep:
                 ph_uw_predef[ix, i1] = ph_uw_predef[ix, i1] + ph_diff
 
         n_ps = n_ps_grid
-        print(f"         Number of resampled points: {n_ps}")
+        print(f"         Number of resampled grid cells: {n_ps}")
+        print(f"         Number of preserved points: {ph_in.shape[0]}")
 
         nz_i, nz_j = np.where(ph_grid != 0)
         ij = np.column_stack([nz_i, nz_j])
@@ -3254,7 +3225,7 @@ class StaMPSStep:
             xy = xy_in
         else:
             xy = np.column_stack([
-                np.arange(0, n_ps),
+                np.arange(0, n_ps_grid),
                 (nz_j - 0.5) * options['grid_size'],
                 (nz_i - 0.5) * options['grid_size']
             ])
@@ -4040,27 +4011,46 @@ class StaMPSStep:
         interleaved = interleaved.reshape(-1)
         interleaved.tofile(filename)
 
-    # Move this function to top-level scope (outside any other function)
     @staticmethod
     def _process_chunk(args):
+        """Vectorized chunk processing for better performance"""
         chunk_indices, rowix_in, colix_in = args
         rowix_chunk = rowix_in.copy().astype(float)
         colix_chunk = colix_in.copy().astype(float)
-        for i in chunk_indices:
-            rowix_chunk[np.abs(rowix_in).astype(int) == i] = np.nan
-            colix_chunk[np.abs(colix_in).astype(int) == i] = np.nan
+        
+        # Vectorized operations instead of loops
+        if len(chunk_indices) > 0:
+            row_abs = np.abs(rowix_in).astype(int)
+            col_abs = np.abs(colix_in).astype(int)
+            
+            # Create masks for all indices at once
+            row_mask = np.isin(row_abs, chunk_indices)
+            col_mask = np.isin(col_abs, chunk_indices)
+            
+            # Apply masks
+            rowix_chunk[row_mask] = np.nan
+            colix_chunk[col_mask] = np.nan
+            
         return rowix_chunk, colix_chunk
 
     def _uw_stat_costs(self, unwrap_method='3D', variance=None, subset_ifg_index=None):
         print('      -> Phase stats and costs...')
 
-        costscale = 100
-        nshortcycle = 200
-        maxshort = 32000
+        # Dynamic parameter configuration from config
+        cost_params = self.config.get('unwrapping', {})
+        costscale = cost_params.get('costscale', 100)
+        nshortcycle = cost_params.get('nshortcycle', 200)
+        maxshort = cost_params.get('maxshort', 32000)
+        
+        print(f'         -> Cost parameters: scale={costscale}, nshortcycle={nshortcycle}, maxshort={maxshort}')
 
-        uw = sio.loadmat(f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/uw_grid.mat')
-        ui = sio.loadmat(f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/uw_interp.mat')
-        ut = sio.loadmat(f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/uw_space_time.mat', squeeze_me=True)
+        # Load required data files
+        try:
+            uw = sio.loadmat(f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/uw_grid.mat')
+            ui = sio.loadmat(f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/uw_interp.mat')
+            ut = sio.loadmat(f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/uw_space_time.mat', squeeze_me=True)
+        except Exception as e:
+            raise RuntimeError(f"Failed to load required MAT files: {e}")
         ps2 = sio.loadmat(os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, 'ps2.mat'))
 
         ph = uw['ph']
@@ -4069,6 +4059,9 @@ class StaMPSStep:
         pix_size = uw['pix_size'][0][0]
         n_ps = ps2['n_ps'][0][0]
         n_ifg = uw['n_ifg'][0][0]
+        rslc_folder = os.path.join(self.config["processing_parameters"]["current_result"], 'rslc')
+        rslc_files = [f for f in os.listdir(rslc_folder) if f.endswith('.rslc')]
+        days = [f'D{f.split(".")[0]}' for f in sorted(rslc_files)]
 
         if subset_ifg_index is None:
             subset_ifg_index = list([int(i) for i in range(ph.shape[1])])
@@ -4088,12 +4081,12 @@ class StaMPSStep:
         if unwrap_method.upper() == '2D':
             edge_length = np.sqrt(np.sum(np.diff([x[ui['edgs'][:, 1]], y[ui['edgs'][:, 1]]], axis=0) ** 2, axis=0))
             if len(variance) > 0:
-                sigsq_noise = variance[ui['edgs'][:, 1]] + variance[ui['edgs'][:, 2]]
+                sigsq_noise = variance[ui['edgs'][:, 1].astype(int)] + variance[ui['edgs'][:, 2].astype(int)]
             else:
                 sigsq_noise = np.zeros(edge_length.shape)
 
             if uw['pix_size'][0][0] == 0:
-                pix_size = 5
+                pix_size = 10
             else:
                 pix_size = uw['pix_size'][0][0]
 
@@ -4103,32 +4096,55 @@ class StaMPSStep:
             sigsq_noise /= 10
             dph_smooth = ut['dph_space_uw']
         else:
-            sigsq_noise = (np.std(ut['dph_noise'], axis=1, ddof=1) / (2 * np.pi)) ** 2
+            sigsq_noise = (np.std(ut['dph_noise'], axis=1, ddof=0) / (2 * np.pi)) ** 2
             dph_smooth = ut['dph_space_uw'] - ut['dph_noise']
 
-        ut.pop('dph_noise')
+        # Clean up memory
+        if 'dph_noise' in ut:
+            del ut['dph_noise']
+            
         # if not os.path.exists(f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/uw_nostats_ix.mat'):
         nostats_ix = np.where(np.isnan(sigsq_noise))[0]
-        n_cores = self.config['computing_resources']['cpu']
-        chunk_size = max(1, len(nostats_ix) // n_cores)
-        chunks = [nostats_ix[i:i + chunk_size] for i in range(0, len(nostats_ix), chunk_size)]
+        
+        # Adaptive CPU usage
+        n_cores = min(
+            self.config.get('computing_resources', {}).get('cpu', os.cpu_count()),
+            os.cpu_count(),
+            max(1, len(nostats_ix) // 100)  # Avoid too many small chunks
+        )
+        
+        if len(nostats_ix) > 0:
+            chunk_size = max(1, len(nostats_ix) // n_cores)
+            chunks = [nostats_ix[i:i + chunk_size] for i in range(0, len(nostats_ix), chunk_size)]
 
-        # Flatten and prepare args as tuples for each worker
-        args = [(chunk, rowix, colix) for chunk in chunks]
+            # Flatten and prepare args as tuples for each worker
+            args = [(chunk, rowix, colix) for chunk in chunks]
 
-        # Run in parallel
-        with concurrent.futures.ProcessPoolExecutor(max_workers=n_cores) as pool:
-            results = list(tqdm(
-                pool.map(StaMPSStep._process_chunk, args),
-                total=len(chunks),
-                desc='         -> Removing edges with no stats',
-                unit='chunks'
-            ))
+            print(f'         -> Processing {len(nostats_ix)} no-stats edges using {n_cores} cores')
 
-        # Combine results
-        for chunk_rowix, chunk_colix in results:
-            rowix[np.isnan(chunk_rowix)] = np.nan
-            colix[np.isnan(chunk_colix)] = np.nan
+            # Run in parallel with error handling
+            try:
+                with concurrent.futures.ProcessPoolExecutor(max_workers=n_cores) as pool:
+                    results = list(tqdm(
+                        pool.map(StaMPSStep._process_chunk, args),
+                        total=len(chunks),
+                        desc='         -> Removing edges with no stats',
+                        unit='chunks'
+                    ))
+
+                # Combine results efficiently
+                for chunk_rowix, chunk_colix in results:
+                    nan_mask_row = np.isnan(chunk_rowix)
+                    nan_mask_col = np.isnan(chunk_colix)
+                    rowix[nan_mask_row] = np.nan
+                    colix[nan_mask_col] = np.nan
+                    
+            except Exception as e:
+                print(f'         -> Warning: Parallel processing failed ({e}), falling back to sequential')
+                # Fallback to sequential processing
+                for chunk in nostats_ix:
+                    rowix[np.abs(rowix).astype(int) == chunk] = np.nan
+                    colix[np.abs(colix).astype(int) == chunk] = np.nan
 
         sio.savemat(f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/uw_nostats_ix.mat', {'rowix': rowix, 'colix': colix})
         # else:
@@ -4136,12 +4152,15 @@ class StaMPSStep:
         #     rowix = no_stats_data['rowix']
         #     colix = no_stats_data['colix']
         #     del no_stats_data
-
+        # Calculate sigma squared with better numerical stability
         with np.errstate(divide='ignore', invalid='ignore'):
-            sigsq = np.int16(np.round((sigsq_noise * nshortcycle ** 2) / costscale * n_edges))
+            sigsq = np.round(((sigsq_noise * (nshortcycle ** 2)) / costscale) * n_edges).astype(np.int16)
 
-        sigsq[sigsq < 1] = 1
+        # Ensure minimum cost values
+        sigsq = np.maximum(sigsq, 1)
 
+        # Pre-allocate cost arrays with memory-efficient data types
+        print(f'         -> Allocating cost arrays: {(nrow-1)*ncol*4 + nrow*(ncol-1)*4} elements')
         rowcost = np.zeros(((nrow-1), ncol * 4), dtype=np.int16)
         colcost = np.zeros((nrow, (ncol-1) * 4), dtype=np.int16)
 
@@ -4159,10 +4178,12 @@ class StaMPSStep:
         stats_ix = ~np.isnan(colix)
         colcost[:, 3::4] = np.int16(stats_ix) * (-1 - maxshort) + 1
 
+        # Initialize output arrays
         ph_uw = np.zeros((n_ps, n_ifg), dtype=np.float32)
         msd = np.zeros((n_ifg, 1))
 
-        Path(f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/snaphu.conf').write_text(
+        # Create SNAPHU configuration template (write once, reuse)
+        snaphu_config_template = (
             f"INFILE  {self.config['processing_parameters']['current_result']}/{self.patch_dir}/snaphu.in\n"
             f"OUTFILE {self.config['processing_parameters']['current_result']}/{self.patch_dir}/snaphu.out\n"
             f"COSTINFILE {self.config['processing_parameters']['current_result']}/{self.patch_dir}/snaphu.costinfile\n"
@@ -4173,17 +4194,20 @@ class StaMPSStep:
             f"LOGFILE {self.config['processing_parameters']['current_result']}/{self.patch_dir}/snaphu.log\n"
         )
         
+        snaphu_config_path = f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/snaphu.conf'
+        Path(snaphu_config_path).write_text(snaphu_config_template)
+        
         def nearest_index(vals, grid):
             idx_right = np.searchsorted(grid, vals, side='left')
             idx_right = np.clip(idx_right, 1, grid.size - 1)
             idx_left = idx_right - 1
             take_right = (vals - grid[idx_left]) > (grid[idx_right] - vals)
             return np.where(take_right, idx_right, idx_left)
-        
+
         # Get lat/lon from PS2
         lons = ps2['lonlat'][:,0]
         lats = ps2['lonlat'][:,1]
-        
+
         # For before unwrapping plot
         lon_grid = np.zeros(Z.shape)
         lat_grid = np.zeros(Z.shape)
@@ -4196,136 +4220,209 @@ class StaMPSStep:
             if 0 <= row_idx_b < lon_grid.shape[0] and 0 <= col_idx_b < lon_grid.shape[1]:
                 lon_grid[row_idx_b, col_idx_b] = lons[i]
                 lat_grid[row_idx_b, col_idx_b] = lats[i]
-        
+
         # For after unwrapping plot
         lon_min, lon_max = lons.min(), lons.max()
         lat_min, lat_max = lats.min(), lats.max()
 
         lon_reg = np.linspace(lon_min, lon_max, ncol)  # x/columns
         lat_reg = np.linspace(lat_min, lat_max, nrow)  # y/rows
-        lon_mesh, lat_mesh = np.meshgrid(lon_reg, lat_reg)        
+        lon_mesh, lat_mesh = np.meshgrid(lon_reg, lat_reg)
 
-        # Map PS lon/lat -> nearest regular grid cell
-        row_idx = nearest_index(lats, lat_reg)  # rows correspond to latitude
-        col_idx = nearest_index(lons, lon_reg)  # cols correspond to longitude
+        # # Find nearest points in lon/lat grid
+        # # ---- Case 1: exact index lookup ----
+        # # Map each PS lon/lat to its exact index in the regular grid
+        # lon_indices = np.where(lon_reg == lons)[0]
+        # lat_indices = np.where(lat_reg == lats)[0]
+
+        # # Grid coordinates corresponding to PS
+        # ps_lons_v = lon_mesh[lat_indices, lon_indices]
+        # ps_lats_v = lat_mesh[lat_indices, lon_indices]
         
         # Grid coordinates corresponding to PS
+        row_idx = nearest_index(lats, lat_reg)
+        col_idx = nearest_index(lons, lon_reg)
         ps_lons_v = lon_mesh[row_idx, col_idx]
         ps_lats_v = lat_mesh[row_idx, col_idx]
         
-        for i1 in tqdm(subset_ifg_index, total=len(subset_ifg_index), desc='         -> Processing IFGs', unit='IFGs'):
-            spread = ut['spread'][:, i1].toarray().ravel()
-            spread = np.int16(np.round((np.abs(spread) * nshortcycle**2) / 6 / costscale * n_edges))
-            sigsqtot = sigsq + spread
-            
-            if predef_flag:
-                sigsqtot[ut['predef_ix'][:, i1]] = 1
+        # Enhanced progress monitoring and processing
+        print(f'         -> Processing {len(subset_ifg_index)} interferograms')
+        failed_ifgs = []
+        
+        with tqdm(subset_ifg_index, desc='         -> Processing IFGs', unit='IFGs') as pbar:
+            for i1 in pbar:
+                try:
+                    # Calculate spread and total cost
+                    spread = ut['spread'][:, i1].toarray()  # keep 2D
+                    n_ps, n_ifg = spread.shape
+                    spread = np.round(
+                        (np.abs(spread) * (nshortcycle**2)) / (6 * costscale) * n_edges[:, None]
+                    ).astype(np.int16)
+                    spread = spread.ravel()
+                    sigsqtot = sigsq + spread
+                    
+                    if predef_flag:
+                        sigsqtot[ut['predef_ix'][:, i1]] = 1
 
-            rowstdgrid[nzrowix] = sigsqtot[np.abs(rowix[nzrowix].astype(int))]
-            rowcost[:, 1::4] = rowstdgrid  # sigsq
-            colstdgrid[nzcolix] = sigsqtot[np.abs(colix[nzcolix].astype(int))]
-            colcost[:, 1::4] = colstdgrid  # sigsq
+                    # Vectorized cost grid assignment with bounds checking and NaN handling
+                    # Filter out NaN values before casting to avoid warnings
+                    row_finite_mask = np.isfinite(rowix)
+                    col_finite_mask = np.isfinite(colix)
+                    
+                    # Create bounds check arrays safely
+                    row_bounds_ok = np.zeros_like(rowix, dtype=bool)
+                    col_bounds_ok = np.zeros_like(colix, dtype=bool)
+                    
+                    if np.any(row_finite_mask):
+                        row_bounds_ok[row_finite_mask] = np.abs(rowix[row_finite_mask]).astype(int) < len(sigsqtot)
+                    if np.any(col_finite_mask):
+                        col_bounds_ok[col_finite_mask] = np.abs(colix[col_finite_mask]).astype(int) < len(sigsqtot)
+                    
+                    valid_row_mask = nzrowix & row_finite_mask & row_bounds_ok
+                    valid_col_mask = nzcolix & col_finite_mask & col_bounds_ok
+                    
+                    rowstdgrid[valid_row_mask] = sigsqtot[np.abs(rowix[valid_row_mask].astype(int))]
+                    rowcost[:, 1::4] = rowstdgrid  # sigsq
+                    colstdgrid[valid_col_mask] = sigsqtot[np.abs(colix[valid_col_mask].astype(int))]
+                    colcost[:, 1::4] = colstdgrid  # sigsq
 
-            offset_cycle = (np.angle(np.exp(1j * ut['dph_space_uw'][:, i1])) - dph_smooth[:, i1]) / (2 * np.pi)
-            offset_cycle = np.real(offset_cycle)
-            offset_cycle[np.isnan(offset_cycle)] = 0
-            
-            offgrid = np.zeros(rowix.shape, dtype=np.int16)
-            offgrid[nzrowix] = np.round(offset_cycle[np.abs(rowix[nzrowix].astype(int))] * np.sign(rowix[nzrowix]) * nshortcycle)
-            rowcost[:, 0::4] = -offgrid  # offset
-            
-            offgrid = np.zeros(colix.shape, dtype=np.int16)
-            offgrid[nzcolix] = np.round(offset_cycle[np.abs(colix[nzcolix].astype(int))] * np.sign(colix[nzcolix]) * nshortcycle)
-            colcost[:, 0::4] = offgrid  # offset
+                    # Calculate offset cycles with better numerical stability
+                    offset_cycle = (np.angle(np.exp(1j * ut['dph_space_uw'][:, i1])) - dph_smooth[:, i1]) / (2 * np.pi)
+                    offset_cycle = np.nan_to_num(offset_cycle, nan=0.0, posinf=0.0, neginf=0.0)
+                    
+                    # Vectorized offset grid calculation
+                    offgrid_row = np.zeros(rowix.shape, dtype=np.int16)
+                    with np.errstate(divide='ignore', invalid='ignore'):
+                        offgrid_row[valid_row_mask] = np.round(
+                            offset_cycle[np.abs(rowix[valid_row_mask].astype(int))] * 
+                            np.sign(rowix[valid_row_mask]) * nshortcycle
+                        ).astype(np.int16)
+                    rowcost[:, 0::4] = -offgrid_row  # offset
+                    
+                    offgrid_col = np.zeros(colix.shape, dtype=np.int16)
+                    with np.errstate(divide='ignore', invalid='ignore'):
+                        offgrid_col[valid_col_mask] = np.round(
+                            offset_cycle[np.abs(colix[valid_col_mask].astype(int))] * 
+                            np.sign(colix[valid_col_mask]) * nshortcycle
+                        ).astype(np.int16)
+                    colcost[:, 0::4] = offgrid_col  # offset
 
-            with open(f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/snaphu.costinfile', 'wb') as fid:
-                fid.write(rowcost.astype(np.int16).tobytes())
-                fid.write(colcost.astype(np.int16).tobytes())
+                    # Write cost file
+                    with open(f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/snaphu.costinfile', 'wb') as fid:
+                        fid.write(rowcost.astype(np.int16).tobytes())
+                        fid.write(colcost.astype(np.int16).tobytes())
 
-            ifgw = ph[Z, i1].reshape(nrow, ncol)
-            valid_mask = (Z >= 0) & (Z < ph.shape[0])
-            phase_grid = np.full(Z.shape, np.nan, dtype=np.float32)
-            phase_grid[valid_mask] = np.angle(ph[Z[valid_mask], i1])
+                    # Prepare input data
+                    ifgw = ph[Z, i1].reshape(nrow, ncol)
 
-            # Only plot points where we have valid lon/lat and phase
-            plot_mask = (lon_grid != 0) & (lat_grid != 0) & (~np.isnan(phase_grid))
+                    valid_mask = (Z >= 0) & (Z < ph.shape[0])
+                    phase_grid = np.full(Z.shape, np.nan, dtype=np.float32)
+                    phase_grid[valid_mask] = np.angle(ph[Z[valid_mask], i1])
 
-            plt.figure(figsize=(20,12))
-            plt.scatter(lon_grid[plot_mask], lat_grid[plot_mask], c=phase_grid[plot_mask], cmap='jet', s=1)
-            plt.colorbar(label='Phase (rad)')
-            plt.xlabel('Longitude')
-            plt.ylabel('Latitude')
-            plt.title(f'Original Phase Before Filtering - Interferogram {i1+1}')
-            plt.grid(True)
-            plt.tight_layout()
-            plt.savefig(os.path.join(self.config["processing_parameters"]["current_result"],
-                                    self.patch_dir, f'6_phase_ifg_{i1+1}_right_before_unwrap.png'),
-                    dpi=300, bbox_inches='tight')
-            plt.close()
+                    # Only plot points where we have valid lon/lat and phase
+                    plot_mask = (lon_grid != 0) & (lat_grid != 0) & (~np.isnan(phase_grid))
 
-            self._writecpx(f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/snaphu.in', ifgw)
-            os.chdir(f'{self.config["project_definition"]["project_folder"]}/modules/snaphu/bin/')
-            cmdstr = f'snaphu -d\
-                -f {self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/snaphu.conf\
-                {ncol}'
-            subprocess.run(cmdstr, shell=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            os.chdir(self.config['processing_parameters']['current_result']+f'/{self.patch_dir}')
-            # from modules.snaphu.py.snaphu import SNAPHU
-            # from modules.snaphu.py.config import SNAPHUConfig
-            # config = SNAPHUConfig()
-            # config.verbose = False
-            # config.nthreads = self.config['computing_resources']['cpu']
-            # config.ntilerow = 1
-            # config.ntilecol = 1
-            # config.cost_mode = 'DEFO'
-            # snaphu = SNAPHU(config)
-            # snaphu.unwrap(
-            #     infile=f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/snaphu.in',
-            #     outfile=f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/snaphu.out',
-            #     linelen=ncol,
-            #     costinfile=f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/snaphu.costinfile',
-            #     costoutfile=f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/snaphu.costoutfile'
-            # )
+                    plt.figure(figsize=(24,12))
+                    plt.scatter(lon_grid[plot_mask], lat_grid[plot_mask], c=phase_grid[plot_mask], cmap='jet', s=1)
+                    plt.colorbar(label='Phase (rad)')
+                    plt.xlabel('Longitude')
+                    plt.ylabel('Latitude')
+                    plt.title(f'[BU] {days[i1]}')
+                    plt.grid(True)
+                    plt.tight_layout()
+                    plt.savefig(os.path.join(self.config["processing_parameters"]["current_result"],
+                                            self.patch_dir, f'6_{days[i1]}_bu.png'),
+                            dpi=300, bbox_inches='tight')
+                    plt.close()
 
-            with open(f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/snaphu.out', 'rb') as fid:
-                ifguw = np.fromfile(fid, dtype=np.float32).reshape((nrow, ncol))
+                    self._writecpx(f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/snaphu.in', ifgw)
+                    
+                    # Execute SNAPHU with error handling
+                    original_dir = os.getcwd()
+                    try:
+                        os.chdir(f'{self.config["project_definition"]["project_folder"]}/modules/snaphu/bin/')
+                        cmdstr = f'snaphu -d -f {snaphu_config_path} {ncol}'
+                        
+                        result = subprocess.run(
+                            cmdstr, 
+                            shell=True, 
+                            capture_output=False, 
+                            text=True,
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL
+                        )
+                        
+                        if result.returncode != 0:
+                            raise RuntimeError(f"SNAPHU failed with return code {result.returncode}: {result.stderr}")
+                            
+                    finally:
+                        os.chdir(original_dir)
+                    # Read and process results
+                    output_file = f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/snaphu.out'
+                    if not os.path.exists(output_file):
+                        raise FileNotFoundError(f"SNAPHU output file not found: {output_file}")
+                        
+                    with open(output_file, 'rb') as fid:
+                        ifguw = np.fromfile(fid, dtype=np.float32).reshape((nrow, ncol))
 
-                # Extract ifguw values directly
-                ps_ifguw = ifguw[row_idx, col_idx].ravel()
-                if np.all(np.isreal(np.asarray(uw['ph_in']))):
-                    ps_ifguw = ps_ifguw + np.angle(np.exp(1j * (np.asarray(uw['ph_in'][:, i1]) - ps_ifguw)))
-                else:
-                    ps_ifguw = ps_ifguw + np.angle(np.asarray(uw['ph_in'][:, i1]) * np.exp(-1j * ps_ifguw))
+                        # Extract ifguw values directly
+                        ps_ifguw = ifguw[row_idx, col_idx].ravel()
+                        # ps_ifguw = ifguw[lat_indices, lon_indices].ravel()
+                        if np.all(np.isreal(np.asarray(uw['ph_in']))):
+                            ps_ifguw = ps_ifguw + np.angle(np.exp(1j * (np.asarray(uw['ph_in'][:, i1]) - ps_ifguw)))
+                        else:
+                            ps_ifguw = ps_ifguw + np.angle(np.asarray(uw['ph_in'][:, i1]) * np.exp(-1j * ps_ifguw))
 
-                # Plot
-                plt.figure(figsize=(24, 12))
-                # plt.scatter(lon_mesh.ravel(), lat_mesh.ravel(),
-                #             c='lightgray', s=1, alpha=0.35, label='Regular Grid')
+                        # Plot
+                        plt.figure(figsize=(24, 12))
+                        # plt.scatter(lon_mesh.ravel(), lat_mesh.ravel(),
+                        #             c='lightgray', s=1, alpha=0.35, label='Regular Grid')
 
-                sc = plt.scatter(ps_lons_v, ps_lats_v,
-                                c=ps_ifguw, cmap='jet',
-                                s=1, alpha=0.9, label='PS ifguw')
+                        # sc = plt.scatter(ps_lons_v, ps_lats_v,
+                        #                 c=ps_ifguw, cmap='jet_r',
+                        #                 s=1, alpha=0.9, label='PS ifguw')
+                        plot_mask = (lon_grid != 0) & (lat_grid != 0) & (~np.isnan(ifguw))
+                        plt.scatter(lon_grid[plot_mask], lat_grid[plot_mask], c=ifguw[plot_mask], cmap='jet', s=1)
+                        plt.colorbar(label='Unwrapped Phase (rad)')
+                        plt.xlabel('Longitude'); plt.ylabel('Latitude')
+                        plt.title(f'[AU] {days[i1]}')
+                        plt.grid(True)
+                        plt.tight_layout()
+                        plt.savefig(os.path.join(self.config["processing_parameters"]["current_result"],
+                                                self.patch_dir, f'6_{days[i1]}_au.png'),
+                                dpi=300, bbox_inches='tight')
+                        plt.close()
 
-                cbar = plt.colorbar(sc, label='Unwrapped Phase [rad]')
-                cbar.formatter.set_powerlimits((0, 0))  # Show full scale values
-                plt.xlabel('Longitude'); plt.ylabel('Latitude')
-                plt.title('Unwrapped Phase - Interferogram '+str(i1+1))
-                plt.grid(True, linestyle='--', alpha=0.3)
-                plt.axis('equal')
-                plt.legend()
-                plt.tight_layout()
-                plt.savefig(os.path.join(self.config["processing_parameters"]["current_result"],
-                                        self.patch_dir, f'6_phase_ifg_{i1+1}_right_after_unwrap.png'),
-                        dpi=300, bbox_inches='tight')
-                plt.close()
-
-                ifg_diff1 = ifguw[:-1, :] - ifguw[1:, :]
-                ifg_diff1 = ifg_diff1[ifg_diff1 != 0]
-                ifg_diff2 = ifguw[:, :-1] - ifguw[:, 1:]
-                ifg_diff2 = ifg_diff2[ifg_diff2 != 0]
-                
-                msd[i1] = (np.sum(ifg_diff1**2) + np.sum(ifg_diff2**2)) / (len(ifg_diff1) + len(ifg_diff2))
-                ph_uw[:, i1] = ps_ifguw.ravel()
+                        # Calculate MSD with vectorized operations
+                        ifg_diff1 = np.diff(ifguw, axis=0).ravel()
+                        ifg_diff2 = np.diff(ifguw, axis=1).ravel()
+                        
+                        # Remove zeros more efficiently
+                        ifg_diff1 = ifg_diff1[ifg_diff1 != 0]
+                        ifg_diff2 = ifg_diff2[ifg_diff2 != 0]
+                        
+                        total_diffs = len(ifg_diff1) + len(ifg_diff2)
+                        if total_diffs > 0:
+                            msd[i1] = (np.sum(ifg_diff1**2) + np.sum(ifg_diff2**2)) / total_diffs
+                        else:
+                            msd[i1] = 0.0
+                            
+                        # Store unwrapped phase
+                        ph_uw[:, i1] = ps_ifguw.ravel()
+                        
+                        # Update progress bar with current MSD
+                        pbar.set_postfix({'MSD': f'{msd[i1][0]:.4f}', 'Failed': len(failed_ifgs)})
+                        
+                except Exception as e:
+                    failed_ifgs.append((i1, str(e)))
+                    pbar.set_postfix({'Failed': len(failed_ifgs), 'Last_Error': str(e)[:30]})
+                    print(f'\n         -> Warning: IFG {i1} failed: {e}')
+                    continue
+                    
+        if failed_ifgs:
+            print(f'         -> Warning: {len(failed_ifgs)} interferograms failed to process')
+            for ifg_id, error in failed_ifgs:
+                print(f'           - IFG {ifg_id}: {error}')
         if len(uw['ph_in_predef']) > 0:
             predef_ix = ~np.isnan(uw['ph_in_predef'])
             meandiff = np.nanmean(ph_uw - uw['ph_in_predef'])
@@ -4336,34 +4433,6 @@ class StaMPSStep:
         sio.savemat(f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/uw_phaseuw.mat', {'ph_uw': ph_uw, 'msd': msd, 'lonlat': np.column_stack([ps_lons_v, ps_lats_v])})
 
         return ph_uw, msd
-    
-    # def _uw_unwrap_from_grid(self, xy, options):
-    #     print('      -> Unwrapping from grid...')
-    #     uw = sio.loadmat(f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/uw_grid.mat')
-    #     uu = sio.loadmat(f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/uw_phaseuw.mat')
-        
-    #     n_ps, n_ifg = uw['ph_in'].shape
-    #     gridix = np.zeros(uw['nzix'].shape)
-    #     gridix[uw['nzix']==True] = np.arange(uw['n_ps'][0][0])
-
-    #     ph_uw = np.zeros((n_ps, n_ifg), dtype=np.float32)
-    #     for i in range(n_ps):
-    #         ix = gridix[int(uw['grid_ij'][i, 0]-1), int(uw['grid_ij'][i, 1]-1)]
-    #         ph_uw_pix = uu['ph_uw'][int(ix), :]
-    #         if np.all(np.isreal(np.asarray(uw['ph_in']))):
-    #             ph_uw[i, :] = ph_uw_pix + np.angle(np.exp(1j * (np.asarray(uw['ph_in'][i, :]) - ph_uw_pix)))
-    #         else:
-    #             ph_uw[i, :] = ph_uw_pix + np.angle(np.asarray(uw['ph_in'][i, :]) * np.exp(-1j * ph_uw_pix))
-
-    #     if len(uw['ph_in_predef']) > 0:
-    #         predef_ix = ~np.isnan(uw['ph_in_predef'])
-    #         meandiff = np.nanmean(ph_uw - uw['ph_in_predef'])
-    #         meandiff = 2 * np.pi * np.round(meandiff / 2 / np.pi)
-    #         uw['ph_in_predef'] = uw['ph_in_predef'] + np.tile(meandiff, (n_ps, 1))
-    #         ph_uw[predef_ix] = uw['ph_in_predef'][predef_ix]
-
-    #     msd = uu['msd']
-    #     return ph_uw, msd
     
     def _uw_3d(self, ph_w, xy, day, ifgday_ix, bperp=np.array([]), options={}):
         """Perform 3D unwrapping of phase.
@@ -4420,7 +4489,7 @@ class StaMPSStep:
             options['scf_flag'] = 'y'
 
         if not 'temp' in options:
-            options['temp'] = []
+            options['temp'] = np.array([])
         else:
             if not np.sum(options['temp']) == 0 and len(options['temp']) != ph_w.shape[1]:
                 raise ValueError('options.temp must be M x 1 vector where M is no. of ifgs')
@@ -4432,10 +4501,9 @@ class StaMPSStep:
             options['max_bperp_for_temp_est'] = 100
 
         if not 'variance' in options:
-            options['variance'] = []
-
+            options['variance'] = np.zeros_like(ph_w, dtype=float)
         if not 'ph_uw_predef' in options:
-            options['ph_uw_predef'] = []
+            options['ph_uw_predef'] = np.array([])
 
         if xy.shape[1] == 2:
             xy[:, 1:3] = xy[:, 0:2]
@@ -4524,7 +4592,7 @@ class StaMPSStep:
             if os.path.exists(pmname):
                 pm = sio.loadmat(pmname)
                 if 'K_ps' in pm and not np.sum(pm['K_ps']) == 0:
-                    ph_w = ph_w * np.exp(1j * (np.tile(pm['K_ps'], (1, ps['n_ifg'][0][0])) * bperp_mat))
+                    ph_w = ph_w * np.exp(1j * (np.tile(pm['K_ps'].T, (1, ps['n_ifg'][0][0])) * bperp_mat))
 
         # Normalize phase
         ix = ph_w != 0
@@ -4829,7 +4897,7 @@ class StaMPSStep:
                 raise ValueError('bperp is not a vector')
                 
             # Estimate and remove DEM correlated errors
-            DEM_corr_e = np.linalg.lstsq(bperp, phuw.T, rcond=None)[0].T
+            DEM_corr_e = np.linalg.lstsq(bperp, phuw.T, rcond=None)[0]
             phuw = phuw - np.tile(bperp.T, (n_points, 1)) * np.tile(DEM_corr_e, (1, n_dates))
         else:
             if powerlaw_DEM_corr == 'y' and n_dates <= 5:
@@ -4844,7 +4912,7 @@ class StaMPSStep:
             valid_points = ix_points[~np.isnan(phuw[ix_points, k])]
             
             # Set up design matrix
-            A = np.column_stack((hgt[valid_points], np.ones_like(hgt[valid_points])))
+            A = np.column_stack((hgt.T[valid_points], np.ones_like(hgt.T[valid_points])))
             
             # Compute linear relation
             coeff = np.linalg.lstsq(A, phuw[valid_points, k], rcond=None)[0]
@@ -4858,8 +4926,6 @@ class StaMPSStep:
         # Save the results
         save_name = os.path.join(save_path, f'tca{psver}.mat' if small_baseline_flag != 'y' else f'tca_sb{psver}.mat')
         sio.savemat(save_name, {'ph_tropo_linear': ph_tropo_linear})
-        
-        return ph_tropo_linear
             
     def _ps_deramp(self, ps, ph_all, degree=1):
         """
@@ -5391,6 +5457,11 @@ class StaMPSStep:
 
     def _stamps_6(self, aps_flag=False):
         if self.start_step <= 6 and self.end_step >= 6:
+            if aps_flag:
+                try:
+                    os.remove(os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'scla_smooth2.mat'))
+                except:
+                    pass
             self._ps_unwrap()
             if aps_flag:
                 self._aps_linear()
@@ -5414,8 +5485,8 @@ class StaMPSStep:
         v_dao, fig_name = self._ps_plot_v_dao(uw['ph_uw'])
 
         # Plot
-        plt.figure(figsize=(12, 8))
-        plt.scatter(lonlat[:,0], lonlat[:,1], c=v_dao, cmap='jet', s=1)
+        plt.figure(figsize=(24, 12))
+        plt.scatter(lonlat[:,0], lonlat[:,1], c=v_dao, cmap='jet_r', s=1)
         plt.colorbar(label='Velocity (mm/yr)')
         plt.title('PS Velocity Map')
         plt.xlabel('Longitude')
@@ -5484,35 +5555,6 @@ class StaMPSStep:
                 print(f'{len(ref_ps)} ref PS selected')
 
         return ref_ps
-    
-    def check_sign(self, m, ph_uw, time_days, lambda_, n_check=5, seed=0):
-        """
-        Compare velocity from regression slope (m[1,:]) with slope from
-        cumulative displacement (polyfit) for random PS.
-        
-        m          : (2, n_ps) regression coefficients (rad/day)
-        ph_uw      : (n_ifg, n_ps) unwrapped phase [rad]
-        time_days  : (n_ifg,) time vector in days
-        lambda_    : radar wavelength [m]
-        n_check    : number of PS to check
-        seed       : random seed for reproducibility
-        """
-        np.random.seed(seed)
-        n_ps = ph_uw.shape[1]
-        idx = np.random.choice(n_ps, size=n_check, replace=False)
-
-        for i in idx:
-            # Velocity from regression (what you use for v_dao)
-            v_reg = m[1, i] * (lambda_ / (4.0 * np.pi)) * 365.25 * 1000.0
-
-            # Reconstruct cumulative displacement (mm)
-            disp_mm = (lambda_ / (4.0 * np.pi)) * ph_uw[:, i] * 1000.0
-
-            # Direct slope fit (mm/yr) from polyfit
-            slope_day = np.polyfit(time_days, disp_mm, 1)[0]  # mm/day
-            v_poly = slope_day * 365.25                       # mm/yr
-
-            print(f"         PS {i:5d}: v_reg = {v_reg:8.3f} mm/yr, v_poly = {v_poly:8.3f} mm/yr")
 
     def _ps_plot_v_dao(self, ph_uw, ts_flag=False):
         """Process v-dao case for phase plotting.
@@ -5538,7 +5580,8 @@ class StaMPSStep:
         
         # Deramp interferograms
         ph_uw, ph_ramp = self._ps_deramp(ps, ph_uw)
-        ph_uw = np.nan_to_num(ph_uw, nan=0)
+        # ph_uw = np.nan_to_num(ph_uw, nan=0)
+        # ph_uw_masked_nan = np.where(ph_uw==0)[0]
 
         if ts_flag:
             ph_uw = ph_uw - np.tile(scla['C_ps_uw'].astype('float32'), (ph_uw.shape[1], 1)).T
@@ -5547,10 +5590,11 @@ class StaMPSStep:
         unwrap_ifg_index = np.setdiff1d(np.arange(ps['n_ifg'][0][0]), ps['master_ix'][0])
         ph_uw = ph_uw[:, unwrap_ifg_index]
         ph_uw = ph_uw - np.tile(np.nanmean(ph_uw[ref_ps,:],1), (ph_uw.shape[1], 1)).T
-        G = np.column_stack((np.ones((len(ps['day'][0][unwrap_ifg_index]),1)), ps['day'][0][unwrap_ifg_index]))
+        G = np.column_stack((ps['day'][0][unwrap_ifg_index]-ps['day'][0][ps['master_ix'][0][0]], np.ones((len(ps['day'][0][unwrap_ifg_index]),1))))
         lambda_ = self.parms['lambda']
-        m = np.linalg.lstsq(G, ph_uw.astype('float64').T*lambda_/(4*np.pi), rcond=None)[0]
-        v_dao = -m[1,:].T*365.25*lambda_*1000
+        disp = -ph_uw.astype('float64')*lambda_/(4*np.pi)
+        m = np.linalg.lstsq(G, disp.T, rcond=None)[0].T
+        v_dao = m[:, 0]*365.25*1000
         # Save v_dao to ph_disp in ps_plot_v-dao.mat
         sio.savemat(os.path.join(self.config["processing_parameters"]["current_result"], 
                                 self.patch_dir, 'ps_plot_v-dao.mat'), 
@@ -5558,8 +5602,8 @@ class StaMPSStep:
         # Save ph_uw to ph_mm in ps_plot_ts_v-dao.mat
         sio.savemat(os.path.join(self.config["processing_parameters"]["current_result"],
                                 self.patch_dir, 'ps_plot_ts_v-dao.mat'),
-                   {'ph_mm': ph_uw*lambda_/(4*np.pi)*1000,
-                    'day': ps['day'][0][unwrap_ifg_index]})
+                   {'ph_mm': -ph_uw*lambda_/(4*np.pi)*1000,
+                    'day': ps['day'][0][unwrap_ifg_index]-ps['day'][0][ps['master_ix'][0][0]]})
         
         return v_dao, fig_name
 
@@ -5719,17 +5763,17 @@ def run_normal():
     parms.load()
     stamps_step = StaMPSStep(parms)
     
-    # stamps_step.run(1, 1)
-    # stamps_step.run(2, 2)
-    # stamps_step.run(3, 3, plot_flag=False)
-    # stamps_step.run(4, 4)
-    # stamps_step.run(5, 5, False)
-    # stamps_step.run(5, 5, True)
-    # stamps_step.run(6, 6, True, aps_flag=True)
+    stamps_step.run(1, 1)
+    stamps_step.run(2, 2)
+    stamps_step.run(3, 3, plot_flag=False)
+    stamps_step.run(4, 4)
+    stamps_step.run(5, 5, False)
+    stamps_step.run(5, 5, True)
+    stamps_step.run(6, 6, True, aps_flag=True)
+    stamps_step.run(7, 7, False)
+    stamps_step.run(6, 6, True)
     stamps_step.run(7, 7, True)
-    # stamps_step.run(6, 6, True)
-    # stamps_step.run(7, 7, True)
-    # stamps_step.run(8, 8, True)
+    stamps_step.run(8, 8, True)
 
 if __name__ == "__main__":
     run_normal()

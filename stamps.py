@@ -240,9 +240,7 @@ class StaMPSEXE:
         
         xy = xy[mask]
         lonlat = lonlat[mask]
-        lonlat_err = self.lonlat_err[:, mask, 0]
         hgt = hgt[mask]
-        dem_err = self.dem_err[mask]
         coh_ps = coh_ps[mask]
         ph_disp = ph_disp[mask]
         ph_mm = ph_mm[mask]
