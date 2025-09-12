@@ -141,6 +141,73 @@ class StaMPSEXE:
         stacked_array = np.stack(stacked_bands, axis=0)  # shape: (bands, height, width)
         return stacked_array, transform
     
+    def snap_points_to_grid(self, points_gdf, pixel_size=10, aggregate_overlaps=True):
+        """
+        Snap original points to a regular grid while preserving the original point count.
+        Points are moved to the nearest grid cell center.
+        
+        Parameters:
+            points_gdf: GeoDataFrame with point geometries
+            pixel_size: Grid cell size in meters (default 10m)
+            aggregate_overlaps: If True, average values for points that snap to same grid cell
+            
+        Returns:
+            GeoDataFrame with points snapped to grid centers
+        """
+        # Ensure projected CRS
+        if points_gdf.crs.is_geographic:
+            raise ValueError("GeoDataFrame must use a projected CRS in meters.")
+        
+        # Get point coordinates
+        point_coords = np.array([[geom.x, geom.y] for geom in points_gdf.geometry])
+        
+        # Calculate grid bounds
+        minx, miny = np.min(point_coords, axis=0)
+        maxx, maxy = np.max(point_coords, axis=0)
+        
+        # Align bounds to grid
+        grid_minx = np.floor(minx / pixel_size) * pixel_size
+        grid_miny = np.floor(miny / pixel_size) * pixel_size
+        
+        # Snap each point to nearest grid center
+        snapped_coords = []
+        for x, y in point_coords:
+            # Find grid cell indices
+            grid_x = np.round((x - grid_minx) / pixel_size) * pixel_size + grid_minx + pixel_size/2
+            grid_y = np.round((y - grid_miny) / pixel_size) * pixel_size + grid_miny + pixel_size/2
+            snapped_coords.append([grid_x, grid_y])
+        
+        snapped_coords = np.array(snapped_coords)
+        
+        # Create new GeoDataFrame with snapped coordinates
+        snapped_gdf = points_gdf.copy()
+        snapped_gdf.geometry = [Point(x, y) for x, y in snapped_coords]
+        
+        if aggregate_overlaps:
+            # Group by coordinates and aggregate overlapping points
+            snapped_gdf['grid_x'] = [geom.x for geom in snapped_gdf.geometry]
+            snapped_gdf['grid_y'] = [geom.y for geom in snapped_gdf.geometry]
+            
+            # Get numeric columns for aggregation
+            numeric_cols = snapped_gdf.select_dtypes(include=[np.number]).columns.tolist()
+            numeric_cols = [col for col in numeric_cols if col not in ['grid_x', 'grid_y']]
+            
+            # Aggregate overlapping points by averaging
+            agg_dict = {col: 'mean' for col in numeric_cols}
+            if 'CODE' in snapped_gdf.columns:
+                agg_dict['CODE'] = 'first'  # Keep first CODE for each group
+                
+            grouped = snapped_gdf.groupby(['grid_x', 'grid_y']).agg(agg_dict).reset_index()
+            
+            # Recreate geometry
+            grouped['geometry'] = [Point(x, y) for x, y in zip(grouped['grid_x'], grouped['grid_y'])]
+            grouped = grouped.drop(columns=['grid_x', 'grid_y'])
+            
+            # Create final GeoDataFrame
+            snapped_gdf = gpd.GeoDataFrame(grouped, geometry='geometry', crs=snapped_gdf.crs)
+        
+        return snapped_gdf
+
     def raster_to_points(self, stacked_array, transform, columns):
         """
         Convert raster array back to point GeoDataFrame with center coords.
@@ -275,20 +342,15 @@ class StaMPSEXE:
         gdf = gdf.dropna(subset=["LON", "LAT"])
         gdf.to_file(f'{self.config["project_definition"]["data_folder"]}geom/temp_cr.shp', driver='ESRI Shapefile')
 
-        # Rasterize the data
-        print("   -> Interpolating data...")
+        # Snap points to 10m grid while preserving original point count
+        print("   -> Snapping points to 10m grid...")
         gdf = gpd.read_file(f'{self.config["project_definition"]["data_folder"]}geom/temp_cr.shp')  # or create it manually
         gdf = gdf.set_crs(4326)
         if gdf.crs.is_geographic:
             gdf = gdf.to_crs(epsg=32648)
         
-        # Use smaller buffer for more precise pixel centers
-        buffer = 8  # reduced from 16 for better precision
-        columns = ['HEIGHT', 'VLOS', 'COHERENCE'] + [c for c in gdf.columns if re.match(r'^D', c)]
-        stacked_array, transform = self.rasterize_preserve_and_stack(gdf, columns, pixel_size=10, window_radius=buffer)
-        
-        print("   -> Converting raster to points...")
-        interpolated_data = self.raster_to_points(stacked_array, transform, columns)
+        # Snap points to grid - set aggregate_overlaps=False to preserve original count
+        interpolated_data = self.snap_points_to_grid(gdf, pixel_size=10, aggregate_overlaps=False)
         
         # Ensure proper coordinate conversion back to WGS84
         interpolated_data = interpolated_data.to_crs(epsg=4326)
