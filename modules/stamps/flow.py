@@ -1,23 +1,24 @@
 import concurrent.futures
 import glob
 import json
+import multiprocessing as mp
 import os
 import platform
 import subprocess
 import sys
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import (ProcessPoolExecutor, ThreadPoolExecutor, as_completed)
 from datetime import datetime, timedelta
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 import scipy
-from scipy import sparse
 import scipy.io as sio
 from matplotlib import pyplot as plt
 from numpy.fft import fft, fft2, fftshift, ifft, ifft2, ifftshift
 from numpy.linalg import lstsq
+from scipy import sparse
 from scipy.interpolate import griddata
 from scipy.signal import convolve, convolve2d, windows
 from scipy.signal.windows import gaussian
@@ -2622,8 +2623,8 @@ class StaMPSStep:
                 # Split complex multiplication into real and imaginary parts
                 ph_conj = ph[start_idx:end_idx] * np.conj(ph_patch)
                 exp_term = np.exp(-1j * (
-                    np.tile(pm['K_ps'][start_idx:end_idx], (1, ps['n_ifg'][0][0])) * bperp_mat + 
-                    np.tile(pm['C_ps'][start_idx:end_idx], (1, ps['n_ifg'][0][0]))
+                    np.tile(pm['K_ps'].reshape(-1, 1).flatten()[start_idx:end_idx], (ps['n_ifg'][0][0], 1)).T * bperp_mat + 
+                    np.tile(pm['C_ps'].reshape(-1, 1).flatten()[start_idx:end_idx], (ps['n_ifg'][0][0], 1)).T
                 ))
                 ph_diff[start_idx:end_idx] = np.angle(ph_conj * exp_term)
 
@@ -3030,10 +3031,8 @@ class StaMPSStep:
             options['grid_size'] = 200
         if not 'prefilt_win' in options:
             options['prefilt_win'] = 32
-        if not 'goldfilt_flag' in options:
-            options['goldfilt_flag'] = 'y'
-        if not 'lowfilt_flag' in options:
-            options['lowfilt_flag'] = 'y'
+        options['goldfilt_flag'] = 'y'
+        options['lowfilt_flag'] = 'y'
         if not 'gold_alpha' in options:
             options['gold_alpha'] = 0.8
         if not 'ph_uw_predef' in options:
@@ -3304,32 +3303,151 @@ class StaMPSStep:
 
     def _uw_sb_smooth_unwrap(self,bounds, OPTIONS, G, W, dph, x1, *args):
 
-        def _eprob(temp, v):
-            toobig = 708.3964185322641
-            pdf = v / temp
-            mpdf = np.max(pdf)
-            if mpdf > toobig:
-                scale = mpdf / toobig
-                pdf = np.exp(-pdf / scale)
-                pdf = (pdf / np.max(pdf)) ** scale
-            else:
-                pdf = np.exp(-pdf)
-                pdf /= np.max(pdf)
-            return pdf / np.sum(pdf)
-        
-        def _make_pdf(temp, v):
-            bad = np.isnan(v)
-            if not np.any(bad):
-                return _eprob(temp, v), 0
-            else:
-                good = ~bad
-                w = v[good]
-                pdf = _eprob(temp, w)
-                full_pdf = np.zeros_like(v)
-                full_pdf[good] = pdf
-                return full_pdf, np.where(bad)[0]
+        if OPTIONS is None or len(OPTIONS) == 0:
+            scale, runs, grid = 4, 3, 4
+            ts = np.linspace(1.5, 2.5, runs)
+            matrix, newton, talk = 0, 0, 1
+        else:
+            OPTIONS = list(OPTIONS) + [0] * (8 - len(OPTIONS))  # pad to length 8
+            scale = OPTIONS[0] if OPTIONS[0] else 4
+            runs = OPTIONS[1] if OPTIONS[1] else 3
+            grid = OPTIONS[2] if OPTIONS[2] else 4
+            ts = np.full(runs, OPTIONS[3]) if OPTIONS[3] else np.linspace(2, 3, runs)
+            matrix, newton, talk = OPTIONS[4:7]
 
-        if not OPTIONS:
+        if np.any(bounds[:, 0] > bounds[:, 1]):
+            raise ValueError("All the values in the first column of bounds must be less than those in the second.")
+
+        p = bounds.shape[0]
+        n = G.shape[1]
+
+        count = np.zeros(runs, dtype=int)
+        energy = np.full((100 * scale * 9, runs), np.inf)
+        vals = np.concatenate([2.0 ** -np.arange(1, grid + 1), [0], -2.0 ** -np.arange(1, grid + 1)])
+        delta = 0.5 * np.abs(bounds[:, 0] - bounds[:, 1])
+        mhat = np.zeros((p, runs))
+        F = np.zeros(runs)
+        model = {}
+
+        for k in tqdm(range(runs), desc="            Progress: "):
+            c = 0
+            bestmodel = np.random.rand(p, 100) * (bounds[:, 1] - bounds[:, 0])[:, None] + bounds[:, 0][:, None]
+            O = np.zeros(100)
+
+            for e in range(100):
+                m = bestmodel[:, e]
+                step_hat = m[0] * x1 + m[1] * n / 2 * np.sin(2 * np.pi / n * x1 - m[2]) + m[3] * n / 2 * np.sin(4 * np.pi / n * x1 - m[4])
+                dph_hat = G @ step_hat
+                dph_r = (dph - dph_hat) / (2 * np.pi)
+                dph_r = W @ (np.abs(dph_r - np.round(dph_r))) * 2 * np.pi
+                O[e] = np.sum(dph_r) + np.sum(np.abs(np.diff(step_hat))) / 5
+
+            tc = np.log10(np.mean(O)) - ts[k]
+            bestmodel = bestmodel[:, [np.argmin(O)]]
+
+            if talk:
+                print(f"\n\nBeginning run #{k + 1:02d}. Critical temperature at {10 ** tc:.2f}.")
+                print("------------------------------------------------")
+                print("f-Calls\t\tTemperature\tMinimum f-Value")
+                print("------------------------------------------------")
+
+            x = scale * np.array([1, 2, 4, 6, 10, 6, 4, 2, 1])
+            t = np.sum(x)
+            temp = np.logspace(tc + 1, tc - 1, 9)
+            T = np.repeat(temp, x)
+            
+            # Store all model states and energies for this run
+            run_models = []
+            run_energies = []
+
+            for w in range(t):
+                temperature = T[w]
+                c += 1
+                if talk and c % 10 == 0:
+                    print(f"{count[k]:7d}\t\t{temperature:7.2f}\t\t{np.min(energy[:c - 1, k]):7.2f}")
+
+                for px in range(p):
+                    if delta[px] == 0:
+                        continue
+                    v = bestmodel[px] + vals * delta[px]
+                    v = v[(v <= bounds[px, 1]) & (v >= bounds[px, 0])]
+                    mm = np.tile(bestmodel, (1, len(v)))
+                    mm[px, :] = v
+                    NM = mm.shape[1]
+                    count[k] += NM
+                    O = np.zeros(NM)
+
+                    for e in range(NM):
+                        step_hat = mm[0, e] * x1 + mm[1, e] * n / 2 * np.sin(2 * np.pi / n * x1 - mm[2, e]) + \
+                                    mm[3, e] * n / 2 * np.sin(4 * np.pi / n * x1 - mm[4, e])
+                        dph_hat = G @ step_hat
+                        dph_r = (dph - dph_hat) / (2 * np.pi)
+                        dph_r = np.abs(W @ (dph_r - np.round(dph_r))) * 2 * np.pi
+                        O[e] = np.sum(dph_r) + np.sum(np.abs(np.diff(step_hat))) / 5
+
+                    dist, nanflag = StaMPSStep._make_pdf_static(temperature, O)
+                    if isinstance(nanflag, np.ndarray) and len(nanflag):
+                        for u in nanflag:
+                            print("Warning: NaN in cost function for model:", mm[:, u])
+
+                    s = np.where(np.cumsum(dist) >= np.random.rand())[0]
+                    if len(s) == 0:
+                        raise RuntimeError("Probability distribution is empty.")
+
+                    s = s[0]
+                    bestmodel[px, 0] = mm[px, s]
+                    energy[c - 1, k] = O[s]
+                    model[(k, c)] = bestmodel[:, 0].copy()
+                    
+                    # Store model and energy for this iteration
+                    run_models.append(bestmodel[:, 0].copy())
+                    run_energies.append(O[s])
+
+            # Find the model with minimum energy for this run
+            F[k] = np.min(energy[:, k])
+            min_energy_idx = np.argmin(run_energies)
+            mhat[:, k] = run_models[min_energy_idx]
+
+        i = np.argmin(F)
+        m = mhat[:, i]
+        dph_smooth_series = m[0] * x1 + m[1] * n / 2 * np.sin(2 * np.pi / n * x1 - m[2]) + m[3] * n / 2 * np.sin(4 * np.pi / n * x1 - m[4])
+
+        return dph_smooth_series
+
+    @staticmethod
+    def _eprob_static(temp, v):
+        """Static version of _eprob function for parallel processing."""
+        toobig = 708.3964185322641
+        pdf = v / temp
+        mpdf = np.max(pdf)
+        if mpdf > toobig:
+            scale = mpdf / toobig
+            pdf = np.exp(-pdf / scale)
+            pdf = (pdf / np.max(pdf)) ** scale
+        else:
+            pdf = np.exp(-pdf)
+            pdf /= np.max(pdf)
+        return pdf / np.sum(pdf)
+
+    @staticmethod
+    def _make_pdf_static(temp, v):
+        """Static version of _make_pdf function for parallel processing."""
+        bad = np.isnan(v)
+        if not np.any(bad):
+            return StaMPSStep._eprob_static(temp, v), 0
+        else:
+            good = ~bad
+            w = v[good]
+            pdf = StaMPSStep._eprob_static(temp, w)
+            full_pdf = np.zeros_like(v)
+            full_pdf[good] = pdf
+            return full_pdf, np.where(bad)[0]
+
+    @staticmethod
+    def _uw_sb_smooth_unwrap_static(bounds, OPTIONS, G, W, dph, x1):
+        """Static version of _uw_sb_smooth_unwrap for parallel processing."""
+
+        if OPTIONS is None or len(OPTIONS) == 0:
             scale, runs, grid = 4, 3, 4
             ts = np.linspace(1.5, 2.5, runs)
             matrix, newton, talk = 0, 0, 1
@@ -3382,6 +3500,10 @@ class StaMPSStep:
             temp = np.logspace(tc + 1, tc - 1, 9)
             T = np.repeat(temp, x)
 
+            # Store all model states and energies for this run
+            run_models = []
+            run_energies = []
+
             for w in range(t):
                 temperature = T[w]
                 c += 1
@@ -3407,7 +3529,7 @@ class StaMPSStep:
                         dph_r = np.abs(W @ (dph_r - np.round(dph_r))) * 2 * np.pi
                         O[e] = np.sum(dph_r) + np.sum(np.abs(np.diff(step_hat))) / 5
 
-                    dist, nanflag = _make_pdf(temperature, O)
+                    dist, nanflag = StaMPSStep._make_pdf_static(temperature, O)
                     if isinstance(nanflag, np.ndarray) and len(nanflag):
                         for u in nanflag:
                             print("Warning: NaN in cost function for model:", mm[:, u])
@@ -3421,15 +3543,39 @@ class StaMPSStep:
                     energy[c - 1, k] = O[s]
                     model[(k, c)] = bestmodel[:, 0].copy()
 
+                    # Store model and energy for this iteration
+                    run_models.append(bestmodel[:, 0].copy())
+                    run_energies.append(O[s])
+
+            # Find the model with minimum energy for this run
             F[k] = np.min(energy[:, k])
-            mhat[:, k] = model[(k, int(np.argmin(energy[:, k])))]
+            min_energy_idx = np.argmin(run_energies)
+            mhat[:, k] = run_models[min_energy_idx]
 
         i = np.argmin(F)
         m = mhat[:, i]
         dph_smooth_series = m[0] * x1 + m[1] * n / 2 * np.sin(2 * np.pi / n * x1 - m[2]) + m[3] * n / 2 * np.sin(4 * np.pi / n * x1 - m[4])
 
-        return dph_smooth_series, F, model, energy, count
-    
+        return dph_smooth_series
+
+    @staticmethod
+    def process_single_edge_static(args):
+        """Static method for processing a single edge."""
+        i, m_minmax, anneal_opts, G, W, dph_space_chunk, x = args
+        dph = np.angle(dph_space_chunk[i,:])
+        return i, StaMPSStep._uw_sb_smooth_unwrap_static(m_minmax, anneal_opts, G, W, dph, x)
+
+    @staticmethod
+    def process_chunk_static(chunk, m_minmax, anneal_opts, G, W, dph_space, x, chunk_idx):
+        """Static method for processing a chunk of edges sequentially."""
+        results = []
+        for i in chunk:
+            dph = np.angle(dph_space[i,:])
+            result = StaMPSStep._uw_sb_smooth_unwrap_static(m_minmax, anneal_opts, G, W, dph, x)
+            results.append((i, result))
+        return results
+
+
     def _gradient_filt(self, ph, n_win):
         """
         Determine 2-D gradient through FFT.
@@ -3866,7 +4012,7 @@ class StaMPSStep:
 
                 # Final noise filtering
                 dph_noise = np.angle(dph_space * np.exp(-1j * dph_smooth_ifg))
-                noisy_rows = np.std(dph_noise, axis=1) > 1.2
+                noisy_rows = np.std(dph_noise, axis=1) > 2
                 dph_noise[noisy_rows, :] = np.nan
                 
             else:
@@ -3926,16 +4072,66 @@ class StaMPSStep:
                         
                     not_small_ix = np.where(np.std(dph_noise, axis=1) > 1)[0]
                     print(f'         -> Performing complex smoothing on {len(not_small_ix)} edges (elapsed time={round(time.time()-start_time)}s)')
+                    
+                    # Parallel processing: Process in waves of 5 chunks of 200 edges each
+                    chunk_size = 200
+                    n_parallel_chunks = 5  # Process 5 chunks simultaneously per wave
 
-                    n_proc = 0
-                    for i in not_small_ix:
-                        dph = np.angle(dph_space[i,:])
-                        dph_smooth_series[:,i] = self._uw_sb_smooth_unwrap(m_minmax, anneal_opts, G, W, dph, x)
-                        
-                        n_proc += 1
-                        if n_proc % 1000 == 0:
-                            sio.savemat(f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/uw_unwrap_time.mat', {'G': G, 'dph_space': dph_space, 'dph_smooth_series': dph_smooth_series})
-                            print(f'{n_proc} edges of {len(not_small_ix)} reprocessed (elapsed time={round(time.time()-start_time)}s)')
+                    # Calculate total waves needed
+                    total_edges = len(not_small_ix)
+                    edges_per_wave = chunk_size * n_parallel_chunks
+                    n_waves = (total_edges + edges_per_wave - 1) // edges_per_wave  # Ceiling division
+
+                    print(f'         -> Processing {total_edges} edges in waves of {n_parallel_chunks} chunks × {chunk_size} edges')
+                    print(f'         -> Total waves needed: {n_waves} ({edges_per_wave} edges per wave)')
+
+                    completed_edges = 0
+                    total_chunks_processed = 0
+
+                    # Single progress bar for all processing
+                    with tqdm(total=total_edges, desc="            Processing edges") as pbar:
+                        for wave_idx in range(n_waves):
+                            wave_start = wave_idx * edges_per_wave
+                            wave_end = min((wave_idx + 1) * edges_per_wave, total_edges)
+
+                            # Create chunks for this wave
+                            wave_chunks = []
+                            for i in range(n_parallel_chunks):
+                                chunk_start = wave_start + i * chunk_size
+                                chunk_end = min(chunk_start + chunk_size, wave_end)
+                                if chunk_start < wave_end:
+                                    chunk = not_small_ix[chunk_start:chunk_end].tolist()
+                                    if chunk:  # Only add non-empty chunks
+                                        wave_chunks.append(chunk)
+
+                            if not wave_chunks:
+                                break
+
+                            # Process chunks in this wave simultaneously
+                            with ProcessPoolExecutor(max_workers=len(wave_chunks)) as executor:
+                                # Submit all chunks for parallel processing
+                                chunk_futures = []
+                                for chunk_idx, chunk in enumerate(wave_chunks):
+                                    future = executor.submit(StaMPSStep.process_chunk_static,
+                                                           chunk, m_minmax, anneal_opts, G, W, dph_space, x, chunk_idx)
+                                    chunk_futures.append((chunk_idx, future))
+
+                                # Collect results as chunks complete
+                                for chunk_idx, future in chunk_futures:
+                                    chunk_results = future.result()
+                                    for edge_idx, edge_result in chunk_results:
+                                        dph_smooth_series[:,edge_idx] = edge_result
+                                        completed_edges += 1
+                                        pbar.update(1)
+
+                                        # Save checkpoint every 1000 edges
+                                        if completed_edges % 1000 == 0:
+                                            sio.savemat(f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/uw_unwrap_time.mat',
+                                                      {'G': G, 'dph_space': dph_space, 'dph_smooth_series': dph_smooth_series})
+
+                            total_chunks_processed += len(wave_chunks)
+
+                    print(f'         -> Completed processing {total_edges} edges across {total_chunks_processed} chunks in {n_waves} waves')
                             
                     dph_smooth_ifg = (G @ dph_smooth_series).T
                     dph_noise = np.angle(dph_space * np.exp(-1j * dph_smooth_ifg))
@@ -4037,10 +4233,15 @@ class StaMPSStep:
         print('      -> Phase stats and costs...')
 
         # Dynamic parameter configuration from config
-        cost_params = self.config.get('unwrapping', {})
-        costscale = cost_params.get('costscale', 50)  # Reduced from 100 for smoother unwrapping
-        nshortcycle = cost_params.get('nshortcycle', 150)  # Reduced from 200 for better cost scaling
-        maxshort = cost_params.get('maxshort', 32000)
+        try:
+            cost_params = self.config.get('unwrapping', {})
+            costscale = cost_params.get('costscale', 50)  # Reduced from 100 for smoother unwrapping
+            nshortcycle = cost_params.get('nshortcycle', 200)  # Reduced from 200 for better cost scaling
+            maxshort = cost_params.get('maxshort', 32000)
+        except Exception as e:
+            costscale = 50
+            nshortcycle = 200
+            maxshort = 32000
         
         print(f'         -> Cost parameters: scale={costscale}, nshortcycle={nshortcycle}, maxshort={maxshort}')
 
@@ -4096,17 +4297,28 @@ class StaMPSStep:
             sigsq_noise /= 10
             dph_smooth = ut['dph_space_uw']
         else:
-            # Improved noise estimation with robust statistics
-            noise_std = np.std(ut['dph_noise'], axis=1, ddof=0)
+            dph_noise = ut['dph_noise']
 
-            # Apply median absolute deviation for more robust noise estimation
-            noise_mad = np.median(np.abs(ut['dph_noise'] - np.median(ut['dph_noise'], axis=1, keepdims=True)), axis=1)
+            # Mask rows with at least one valid value
+            valid_rows = ~np.all(np.isnan(dph_noise), axis=1)
 
-            # Use hybrid noise estimate: weighted combination of std and mad
-            noise_estimate = 0.7 * noise_std + 0.3 * (1.4826 * noise_mad)  # 1.4826 scales MAD to std
+            sigsq_noise = np.full(dph_noise.shape[0], np.nan, dtype=float)
 
-            sigsq_noise = (noise_estimate / (2 * np.pi)) ** 2
-            dph_smooth = ut['dph_space_uw'] - ut['dph_noise']
+            if np.any(valid_rows):
+                # Standard deviation per PS
+                std_per_ps = np.nanstd(dph_noise[valid_rows], axis=1, ddof=0)
+
+                # MAD per PS
+                med_per_ps = np.nanmedian(dph_noise[valid_rows], axis=1, keepdims=True)
+                mad_per_ps = np.nanmedian(np.abs(dph_noise[valid_rows] - med_per_ps), axis=1)
+
+                # Hybrid estimate
+                hybrid = 0.7 * std_per_ps + 0.3 * (1.4826 * mad_per_ps)
+
+                # Variance scaling (cycles² → radians²)
+                sigsq_noise[valid_rows] = (hybrid / (2 * np.pi)) ** 2
+            
+            dph_smooth = ut['dph_space_uw'] - dph_noise
 
         # Clean up memory
         if 'dph_noise' in ut:
@@ -4465,9 +4677,12 @@ class StaMPSStep:
                         pbar.set_postfix({'MSD': f'{msd[i1][0]:.4f}', 'Failed': len(failed_ifgs)})
                         
                 except Exception as e:
+                    import traceback
+                    error_details = traceback.format_exc()
                     failed_ifgs.append((i1, str(e)))
                     pbar.set_postfix({'Failed': len(failed_ifgs), 'Last_Error': str(e)[:30]})
                     print(f'\n         -> Warning: IFG {i1} failed: {e}')
+                    print(f'         -> Error traceback:\n{error_details}')
                     continue
                     
         if failed_ifgs:
@@ -4565,13 +4780,11 @@ class StaMPSStep:
         if options['unwrap_method'] == '3D' or options['unwrap_method'] == '3D_NEW':
             if len(np.unique(ifgday_ix[:, 0])) == 1:
                 options['unwrap_method'] = '3D_FULL'
-            else:
-                options['lowfilt_flag'] = 'y'
 
-        self._uw_grid_wrapped(ph_w, xy, options)
-        del ph_w
-        self._uw_interp()
-        self._uw_sb_unwrap_space_time(day, ifgday_ix, bperp, options)
+        # self._uw_grid_wrapped(ph_w, xy, options)
+        # del ph_w
+        # self._uw_interp()
+        # self._uw_sb_unwrap_space_time(day, ifgday_ix, bperp, options)
         ph_uw, msd = self._uw_stat_costs(options['unwrap_method'], options['variance'], None)
         # ph_uw, msd = self._uw_unwrap_from_grid(xy, options['grid_size'])
         return ph_uw, msd
@@ -5504,7 +5717,7 @@ class StaMPSStep:
                 self._ps_calc_ifg_std()
             else:
                 print("No PS left in step 4, so will skip step 5")
-            # self._ps_calc_ifg_std()
+        self._ps_calc_ifg_std()
 
     def _stamps_6(self, aps_flag=False):
         if self.start_step <= 6 and self.end_step >= 6:
@@ -5814,11 +6027,11 @@ def run_normal():
     parms.load()
     stamps_step = StaMPSStep(parms)
     
-    # stamps_step.run(1, 1)
-    # stamps_step.run(2, 2)
-    # stamps_step.run(3, 3, plot_flag=False)
-    # stamps_step.run(4, 4)
-    # stamps_step.run(5, 5, False)
+    stamps_step.run(1, 1)
+    stamps_step.run(2, 2)
+    stamps_step.run(3, 3, plot_flag=False)
+    stamps_step.run(4, 4)
+    stamps_step.run(5, 5, False)
     stamps_step.run(6, 6, True, aps_flag=True)
     stamps_step.run(7, 7, False)
     stamps_step.run(6, 6, True)
