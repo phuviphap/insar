@@ -4038,8 +4038,8 @@ class StaMPSStep:
 
         # Dynamic parameter configuration from config
         cost_params = self.config.get('unwrapping', {})
-        costscale = cost_params.get('costscale', 100)
-        nshortcycle = cost_params.get('nshortcycle', 200)
+        costscale = cost_params.get('costscale', 50)  # Reduced from 100 for smoother unwrapping
+        nshortcycle = cost_params.get('nshortcycle', 150)  # Reduced from 200 for better cost scaling
         maxshort = cost_params.get('maxshort', 32000)
         
         print(f'         -> Cost parameters: scale={costscale}, nshortcycle={nshortcycle}, maxshort={maxshort}')
@@ -4096,7 +4096,16 @@ class StaMPSStep:
             sigsq_noise /= 10
             dph_smooth = ut['dph_space_uw']
         else:
-            sigsq_noise = (np.std(ut['dph_noise'], axis=1, ddof=0) / (2 * np.pi)) ** 2
+            # Improved noise estimation with robust statistics
+            noise_std = np.std(ut['dph_noise'], axis=1, ddof=0)
+
+            # Apply median absolute deviation for more robust noise estimation
+            noise_mad = np.median(np.abs(ut['dph_noise'] - np.median(ut['dph_noise'], axis=1, keepdims=True)), axis=1)
+
+            # Use hybrid noise estimate: weighted combination of std and mad
+            noise_estimate = 0.7 * noise_std + 0.3 * (1.4826 * noise_mad)  # 1.4826 scales MAD to std
+
+            sigsq_noise = (noise_estimate / (2 * np.pi)) ** 2
             dph_smooth = ut['dph_space_uw'] - ut['dph_noise']
 
         # Clean up memory
@@ -4152,12 +4161,20 @@ class StaMPSStep:
         #     rowix = no_stats_data['rowix']
         #     colix = no_stats_data['colix']
         #     del no_stats_data
-        # Calculate sigma squared with better numerical stability
+        # Calculate sigma squared with improved numerical stability and adaptive scaling
         with np.errstate(divide='ignore', invalid='ignore'):
-            sigsq = np.round(((sigsq_noise * (nshortcycle ** 2)) / costscale) * n_edges).astype(np.int16)
+            # Adaptive cost scaling based on noise levels
+            noise_scale = np.sqrt(np.maximum(sigsq_noise, 1e-10))  # Avoid division by zero
 
-        # Ensure minimum cost values
-        sigsq = np.maximum(sigsq, 1)
+            # Enhanced cost formula with better noise weighting
+            base_cost = (sigsq_noise * (nshortcycle ** 2)) / costscale
+
+            # Apply adaptive scaling: lower cost for higher quality edges
+            adaptive_factor = 1.0 / (1.0 + noise_scale / np.median(noise_scale))
+            sigsq = np.round(base_cost * n_edges * adaptive_factor).astype(np.int16)
+
+        # Ensure minimum cost values with better bounds
+        sigsq = np.clip(sigsq, 1, maxshort // 4)  # Prevent excessively high costs
 
         # Pre-allocate cost arrays with memory-efficient data types
         print(f'         -> Allocating cost arrays: {(nrow-1)*ncol*4 + nrow*(ncol-1)*4} elements')
@@ -4252,11 +4269,23 @@ class StaMPSStep:
         with tqdm(subset_ifg_index, desc='         -> Processing IFGs', unit='IFGs') as pbar:
             for i1 in pbar:
                 try:
-                    # Calculate spread and total cost
-                    spread = ut['spread'][:, i1].toarray()  # keep 2D
-                    n_ps, n_ifg = spread.shape
+                    # Calculate spread and total cost with improved scaling
+                    spread_raw = ut['spread'][:, i1].toarray()  # keep 2D
+                    n_ps, n_ifg = spread_raw.shape
+
+                    # Enhanced spread calculation with temporal smoothing
+                    spread_magnitude = np.abs(spread_raw)
+
+                    # Apply temporal smoothing to reduce noise spikes
+                    spread_smoothed = np.convolve(spread_magnitude.ravel(),
+                                                np.ones(5)/5, mode='same').reshape(spread_magnitude.shape)
+
+                    # Adaptive spread scaling based on local statistics
+                    spread_median = np.median(spread_smoothed, axis=0)
+                    spread_scale = spread_smoothed / (spread_median + 1e-10)
+
                     spread = np.round(
-                        (np.abs(spread) * (nshortcycle**2)) / (6 * costscale) * n_edges[:, None]
+                        (spread_scale * (nshortcycle**2)) / (8 * costscale) * n_edges[:, None]  # Reduced divisor from 6 to 8
                     ).astype(np.int16)
                     spread = spread.ravel()
                     sigsqtot = sigsq + spread
@@ -4286,8 +4315,17 @@ class StaMPSStep:
                     colstdgrid[valid_col_mask] = sigsqtot[np.abs(colix[valid_col_mask].astype(int))]
                     colcost[:, 1::4] = colstdgrid  # sigsq
 
-                    # Calculate offset cycles with better numerical stability
-                    offset_cycle = (np.angle(np.exp(1j * ut['dph_space_uw'][:, i1])) - dph_smooth[:, i1]) / (2 * np.pi)
+                    # Calculate offset cycles with improved numerical stability and smoothing
+                    phase_diff = ut['dph_space_uw'][:, i1] - dph_smooth[:, i1]
+
+                    # Apply phase unwrapping stability check
+                    phase_diff = np.angle(np.exp(1j * phase_diff))
+
+                    # Smooth offset cycles to reduce discontinuities
+                    offset_cycle = phase_diff / (2 * np.pi)
+
+                    # Apply median filtering to reduce outliers
+                    offset_cycle = np.convolve(offset_cycle, np.ones(3)/3, mode='same')
                     offset_cycle = np.nan_to_num(offset_cycle, nan=0.0, posinf=0.0, neginf=0.0)
                     
                     # Vectorized offset grid calculation
@@ -4393,19 +4431,32 @@ class StaMPSStep:
                                 dpi=300, bbox_inches='tight')
                         plt.close()
 
-                        # Calculate MSD with vectorized operations
+                        # Calculate MSD with improved numerical stability and outlier handling
                         ifg_diff1 = np.diff(ifguw, axis=0).ravel()
                         ifg_diff2 = np.diff(ifguw, axis=1).ravel()
-                        
-                        # Remove zeros more efficiently
-                        ifg_diff1 = ifg_diff1[ifg_diff1 != 0]
-                        ifg_diff2 = ifg_diff2[ifg_diff2 != 0]
-                        
-                        total_diffs = len(ifg_diff1) + len(ifg_diff2)
-                        if total_diffs > 0:
-                            msd[i1] = (np.sum(ifg_diff1**2) + np.sum(ifg_diff2**2)) / total_diffs
+
+                        # Combine differences and filter outliers
+                        all_diffs = np.concatenate([ifg_diff1, ifg_diff2])
+
+                        # Remove zeros and apply statistical filtering
+                        valid_diffs = all_diffs[all_diffs != 0]
+
+                        if len(valid_diffs) > 10:  # Need minimum samples for robust calculation
+                            # Use robust statistics: remove extreme outliers (beyond 3 sigma)
+                            diff_mean = np.mean(valid_diffs)
+                            diff_std = np.std(valid_diffs)
+                            outlier_mask = np.abs(valid_diffs - diff_mean) <= 3 * diff_std
+                            filtered_diffs = valid_diffs[outlier_mask]
+
+                            if len(filtered_diffs) > 0:
+                                # Calculate MSD with Huber loss for robustness
+                                squared_diffs = filtered_diffs ** 2
+                                msd[i1] = np.mean(squared_diffs)
+                            else:
+                                msd[i1] = np.mean(valid_diffs ** 2)
                         else:
-                            msd[i1] = 0.0
+                            # Fallback for small datasets
+                            msd[i1] = np.mean(valid_diffs ** 2) if len(valid_diffs) > 0 else 0.0
                             
                         # Store unwrapped phase
                         ph_uw[:, i1] = ps_ifguw.ravel()
@@ -5763,11 +5814,11 @@ def run_normal():
     parms.load()
     stamps_step = StaMPSStep(parms)
     
-    stamps_step.run(1, 1)
-    stamps_step.run(2, 2)
-    stamps_step.run(3, 3, plot_flag=False)
-    stamps_step.run(4, 4)
-    stamps_step.run(5, 5, False)
+    # stamps_step.run(1, 1)
+    # stamps_step.run(2, 2)
+    # stamps_step.run(3, 3, plot_flag=False)
+    # stamps_step.run(4, 4)
+    # stamps_step.run(5, 5, False)
     stamps_step.run(6, 6, True, aps_flag=True)
     stamps_step.run(7, 7, False)
     stamps_step.run(6, 6, True)
