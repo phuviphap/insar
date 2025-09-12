@@ -4781,10 +4781,10 @@ class StaMPSStep:
             if len(np.unique(ifgday_ix[:, 0])) == 1:
                 options['unwrap_method'] = '3D_FULL'
 
-        # self._uw_grid_wrapped(ph_w, xy, options)
-        # del ph_w
-        # self._uw_interp()
-        # self._uw_sb_unwrap_space_time(day, ifgday_ix, bperp, options)
+        self._uw_grid_wrapped(ph_w, xy, options)
+        del ph_w
+        self._uw_interp()
+        self._uw_sb_unwrap_space_time(day, ifgday_ix, bperp, options)
         ph_uw, msd = self._uw_stat_costs(options['unwrap_method'], options['variance'], None)
         # ph_uw, msd = self._uw_unwrap_from_grid(xy, options['grid_size'])
         return ph_uw, msd
