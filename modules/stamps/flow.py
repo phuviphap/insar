@@ -4235,12 +4235,12 @@ class StaMPSStep:
         # Dynamic parameter configuration from config
         try:
             cost_params = self.config.get('unwrapping', {})
-            costscale = cost_params.get('costscale', 50)  # Reduced from 100 for smoother unwrapping
+            costscale = cost_params.get('costscale', 100)  # Reduced from 100 for smoother unwrapping
             nshortcycle = cost_params.get('nshortcycle', 200)  # Reduced from 200 for better cost scaling
             maxshort = cost_params.get('maxshort', 32000)
         except Exception as e:
-            costscale = 50
-            nshortcycle = 200
+            costscale = 100
+            nshortcycle = 300
             maxshort = 32000
         
         print(f'         -> Cost parameters: scale={costscale}, nshortcycle={nshortcycle}, maxshort={maxshort}')
