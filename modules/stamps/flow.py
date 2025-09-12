@@ -5768,7 +5768,6 @@ def run_normal():
     stamps_step.run(3, 3, plot_flag=False)
     stamps_step.run(4, 4)
     stamps_step.run(5, 5, False)
-    stamps_step.run(5, 5, True)
     stamps_step.run(6, 6, True, aps_flag=True)
     stamps_step.run(7, 7, False)
     stamps_step.run(6, 6, True)
