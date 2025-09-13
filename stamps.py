@@ -400,8 +400,8 @@ class StaMPSEXE:
         interpolated_data.at[0, "COLOR"] = legend_values
         
         # Correct the LON and LAT coordinates
-        expected_lon_center = ll0[0]
-        expected_lat_center = ll0[1]
+        expected_lon_center = ll0[0][0]
+        expected_lat_center = ll0[0][1]
         # Calculate current center
         current_lon_center = (interpolated_data['LON'].min() + interpolated_data['LON'].max()) / 2
         current_lat_center = (interpolated_data['LAT'].min() + interpolated_data['LAT'].max()) / 2
