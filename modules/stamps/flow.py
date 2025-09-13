@@ -4632,7 +4632,7 @@ class StaMPSStep:
                         #                 c=ps_ifguw, cmap='jet_r',
                         #                 s=1, alpha=0.9, label='PS ifguw')
                         plot_mask = (lon_grid != 0) & (lat_grid != 0) & (~np.isnan(ifguw))
-                        plt.scatter(lon_grid[plot_mask], lat_grid[plot_mask], c=ifguw[plot_mask], cmap='jet', s=1)
+                        plt.scatter(lon_grid[plot_mask], lat_grid[plot_mask], c=-ifguw[plot_mask], cmap='jet', s=1)
                         plt.colorbar(label='Unwrapped Phase (rad)')
                         plt.xlabel('Longitude'); plt.ylabel('Latitude')
                         plt.title(f'[AU] {days[i1]}')
