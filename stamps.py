@@ -293,6 +293,7 @@ class StaMPSEXE:
         ph_mm = ts_data['ph_mm']
         ps2_data = sio.loadmat(os.path.join(self.config["processing_parameters"]["current_result"], identity, 'ps2.mat'))
         lonlat = ps2_data['lonlat']
+        ll0 = ps2_data['ll0']
         xy = ps2_data['xy']
         coh_ps = sio.loadmat(os.path.join(self.config["processing_parameters"]["current_result"], identity, 'pm2.mat'))['coh_ps'].flatten()
         hgt = sio.loadmat(os.path.join(self.config["processing_parameters"]["current_result"], identity, 'hgt2.mat'))['hgt'].flatten()
@@ -397,6 +398,17 @@ class StaMPSEXE:
         interpolated_data = interpolated_data.drop(columns=["BINS", "COLOR"])
         interpolated_data["COLOR"] = None
         interpolated_data.at[0, "COLOR"] = legend_values
+        
+        # Correct the LON and LAT coordinates
+        expected_lon_center = ll0[0]
+        expected_lat_center = ll0[1]
+        # Calculate current center
+        current_lon_center = (interpolated_data['LON'].min() + interpolated_data['LON'].max()) / 2
+        current_lat_center = (interpolated_data['LAT'].min() + interpolated_data['LAT'].max()) / 2
+        lon_shift = - expected_lon_center + current_lon_center
+        lat_shift = - expected_lat_center + current_lat_center
+        interpolated_data['LON'] = interpolated_data['LON'] + lon_shift
+        interpolated_data['LAT'] = interpolated_data['LAT'] + lat_shift
         
         # Save to CSV
         gis_data = pd.DataFrame(interpolated_data.drop(columns=["geometry"]))
