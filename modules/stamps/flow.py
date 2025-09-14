@@ -5847,7 +5847,7 @@ class StaMPSStep:
         # Save ph_uw to ph_mm in ps_plot_ts_v-dao.mat
         sio.savemat(os.path.join(self.config["processing_parameters"]["current_result"],
                                 self.patch_dir, 'ps_plot_ts_v-dao.mat'),
-                   {'ph_mm': -disp,
+                   {'ph_mm': disp,
                     'day': ps['day'][0][unwrap_ifg_index]-ps['day'][0][ps['master_ix'][0][0]]})
         
         return v_dao, fig_name
