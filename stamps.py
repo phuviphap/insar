@@ -418,6 +418,8 @@ class StaMPSEXE:
         # Convert to Shapefile
         interpolated_data = interpolated_data.to_crs(epsg=4326)
         interpolated_data = interpolated_data.drop(columns=["COLOR"])
+        interpolated_data.geometry = [Point(x, y) for x, y in zip(interpolated_data['LON'], interpolated_data['LAT'])]
+        interpolated_data.drop(columns=["LON", "LAT"], inplace=True)
         interpolated_data.to_file(shapefile_name, driver='ESRI Shapefile')
         print(f"   -> Shapefile saved to {shapefile_name}")
         
@@ -437,8 +439,8 @@ class StaMPSEXE:
         for path, identity in zip(patch_paths, patch_identifier):
             csv_filename = os.path.join(self.config["project_definition"]["data_folder"], f"geom/{self.config['processing_parameters']['current_result'].split('/')[-1]}_{identity}_cr.csv")
             self.csv_files.append(csv_filename)
-            dem_err = self.ps_dem_err(identity)
-            self.ps_lonlat_err(dem_err, identity)
+            # dem_err = self.ps_dem_err(identity)
+            # self.ps_lonlat_err(dem_err, identity)
             self.ps_export_gis(csv_filename, os.path.join(self.config["project_definition"]["data_folder"], f"geom/{self.config['processing_parameters']['current_result'].split('/')[-1]}_{identity}.shp"), [], [], 'ortho', identity)
         return self.csv_files
 

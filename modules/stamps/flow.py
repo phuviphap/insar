@@ -4235,8 +4235,8 @@ class StaMPSStep:
         # Dynamic parameter configuration from config
         try:
             cost_params = self.config.get('unwrapping', {})
-            costscale = cost_params.get('costscale', 100)  # Reduced from 100 for smoother unwrapping
-            nshortcycle = cost_params.get('nshortcycle', 200)  # Reduced from 200 for better cost scaling
+            costscale = cost_params.get('costscale', 50)  # Reduced from 100 for smoother unwrapping
+            nshortcycle = cost_params.get('nshortcycle', 150)  # Reduced from 200 for better cost scaling
             maxshort = cost_params.get('maxshort', 32000)
         except Exception as e:
             costscale = 100
@@ -4457,16 +4457,6 @@ class StaMPSStep:
         lon_reg = np.linspace(lon_min, lon_max, ncol)  # x/columns
         lat_reg = np.linspace(lat_min, lat_max, nrow)  # y/rows
         lon_mesh, lat_mesh = np.meshgrid(lon_reg, lat_reg)
-
-        # # Find nearest points in lon/lat grid
-        # # ---- Case 1: exact index lookup ----
-        # # Map each PS lon/lat to its exact index in the regular grid
-        # lon_indices = np.where(lon_reg == lons)[0]
-        # lat_indices = np.where(lat_reg == lats)[0]
-
-        # # Grid coordinates corresponding to PS
-        # ps_lons_v = lon_mesh[lat_indices, lon_indices]
-        # ps_lats_v = lat_mesh[lat_indices, lon_indices]
         
         # Grid coordinates corresponding to PS
         row_idx = nearest_index(lats, lat_reg)
@@ -4537,7 +4527,7 @@ class StaMPSStep:
                     offset_cycle = phase_diff / (2 * np.pi)
 
                     # Apply median filtering to reduce outliers
-                    offset_cycle = np.convolve(offset_cycle, np.ones(3)/3, mode='same')
+                    offset_cycle = np.convolve(offset_cycle, np.ones(5)/5, mode='same')
                     offset_cycle = np.nan_to_num(offset_cycle, nan=0.0, posinf=0.0, neginf=0.0)
                     
                     # Vectorized offset grid calculation
@@ -4617,7 +4607,6 @@ class StaMPSStep:
 
                         # Extract ifguw values directly
                         ps_ifguw = ifguw[row_idx, col_idx].ravel()
-                        # ps_ifguw = ifguw[lat_indices, lon_indices].ravel()
                         if np.all(np.isreal(np.asarray(uw['ph_in']))):
                             ps_ifguw = ps_ifguw + np.angle(np.exp(1j * (np.asarray(uw['ph_in'][:, i1]) - ps_ifguw)))
                         else:
@@ -4625,14 +4614,8 @@ class StaMPSStep:
 
                         # Plot
                         plt.figure(figsize=(24, 12))
-                        # plt.scatter(lon_mesh.ravel(), lat_mesh.ravel(),
-                        #             c='lightgray', s=1, alpha=0.35, label='Regular Grid')
-
-                        # sc = plt.scatter(ps_lons_v, ps_lats_v,
-                        #                 c=ps_ifguw, cmap='jet_r',
-                        #                 s=1, alpha=0.9, label='PS ifguw')
                         plot_mask = (lon_grid != 0) & (lat_grid != 0) & (~np.isnan(ifguw))
-                        plt.scatter(lon_grid[plot_mask], lat_grid[plot_mask], c=-ifguw[plot_mask], cmap='jet', s=1)
+                        plt.scatter(lon_grid[plot_mask], lat_grid[plot_mask], c=ifguw[plot_mask], cmap='jet_r', s=1)
                         plt.colorbar(label='Unwrapped Phase (rad)')
                         plt.xlabel('Longitude'); plt.ylabel('Latitude')
                         plt.title(f'[AU] {days[i1]}')
@@ -4786,7 +4769,6 @@ class StaMPSStep:
         self._uw_interp()
         self._uw_sb_unwrap_space_time(day, ifgday_ix, bperp, options)
         ph_uw, msd = self._uw_stat_costs(options['unwrap_method'], options['variance'], None)
-        # ph_uw, msd = self._uw_unwrap_from_grid(xy, options['grid_size'])
         return ph_uw, msd
     
     def _ps_unwrap(self):
@@ -4942,9 +4924,6 @@ class StaMPSStep:
                                             ifgday_ix[unwrap_ifg_index, :],
                                             ps['bperp'][:, unwrap_ifg_index][0], options)
 
-        # self._uw_3d(ph_w[:, unwrap_ifg_index], ps['xy'], day,
-        #                                     ifgday_ix[unwrap_ifg_index, :],
-        #                                     ps['bperp'][:, unwrap_ifg_index][0], options)
         # Initialize output arrays
         ph_uw = np.zeros((ps['n_ps'][0][0], ps['n_ifg'][0][0]), dtype=np.float32)
         msd = np.zeros((ps['n_ifg'][0][0], 1), dtype=np.float32)
@@ -5326,13 +5305,13 @@ class StaMPSStep:
             uw["ph_uw"] = uw["ph_uw"] - np.tile(np.nanmean(uw["ph_uw"][ref_ps,:], axis=0), (ps["n_ps"][0][0], 1))
 
         if not use_small_baselines:
-            bperp_mat = np.hstack((bp["bperp_mat"][:,:ps["master_ix"][0][0]-1], 
+            bperp_mat = np.hstack((bp["bperp_mat"][:,:ps["master_ix"][0][0]], 
                                     np.zeros((ps["n_ps"][0][0],1), dtype='float32'),
-                                    bp["bperp_mat"][:,ps["master_ix"][0][0]-1:]))
+                                    bp["bperp_mat"][:,ps["master_ix"][0][0]:]))
             
             day = np.diff(ps["day"][0][unwrap_ifg_index])
             ph = np.diff(uw["ph_uw"][:,unwrap_ifg_index], axis=1).astype('float64')
-            bperp = np.diff(bperp_mat[:,unwrap_ifg_index], axis=1)
+            bperp = np.diff(bperp_mat[:, unwrap_ifg_index], axis=1)
         else:
             bperp_mat = bp["bperp_mat"]
             bperp = bperp_mat[:,unwrap_ifg_index]
@@ -5352,9 +5331,9 @@ class StaMPSStep:
         K_ps_uw = np.zeros((ps["n_ps"][0][0], 1))
 
         if not coest_mean_vel or len(unwrap_ifg_index) < 4:
-            G = np.column_stack((np.ones(ph.shape[1]), np.mean(bperp, axis=0)))
+            G = np.column_stack((np.ones(ph.shape[1]), bprint))
         else:
-            G = np.column_stack((np.ones(ph.shape[1]), np.mean(bperp, axis=0), day))
+            G = np.column_stack((np.ones(ph.shape[1]), bprint, day))
 
         if os.path.exists(ifgstdname):
             ifgstd = sio.loadmat(ifgstdname)
@@ -5381,7 +5360,7 @@ class StaMPSStep:
                 G = np.column_stack((np.ones(len(unwrap_ifg_index)), 
                                 ps["day"][0][unwrap_ifg_index] - ps["day"][0][ps["master_ix"][0][0]]))
                 m = np.linalg.lstsq(G, (uw["ph_uw"][:,unwrap_ifg_index] - ph_scla[:,unwrap_ifg_index]).T, rcond=None)[0]
-                C_ps_uw = m[0,:]
+                C_ps_uw = m[1,:]
         else:
             C_ps_uw = np.zeros(ps["n_ps"][0][0])
 
@@ -5390,11 +5369,15 @@ class StaMPSStep:
             oldscla = oldscla[0]
             olddatenum = os.path.getmtime(oldscla)
             olddate = datetime.fromtimestamp(olddatenum).strftime('%Y%m%d_%H%M%S')
-            os.rename(sclaname + '.mat', f'tmp_{os.path.basename(sclaname)[3:]}_{olddate}.mat')
+            os.rename(sclaname, f'tmp_{os.path.basename(sclaname)[3:]}_{olddate}.mat')
 
-        sio.savemat(sclaname, {'ph_scla': ph_scla, 'K_ps_uw': K_ps_uw, 
-                            'C_ps_uw': C_ps_uw, 'ph_ramp': ph_ramp, 
-                            'ifg_vcm': ifg_vcm})
+        if self.parms['subtr_tropo'] != 'y':
+            sio.savemat(sclaname, {'ph_scla': ph_scla, 'K_ps_uw': K_ps_uw, 
+                                'C_ps_uw': C_ps_uw, 'ph_ramp': ph_ramp, 
+                                'ifg_vcm': ifg_vcm})
+        else:
+            sio.savemat(sclaname, {'ph_scla': ph_scla, 'K_ps_uw': K_ps_uw, 
+                                'C_ps_uw': C_ps_uw, 'ifg_vcm': ifg_vcm})
 
     def _ps_smooth_scla(self, use_small_baselines=False):
         print("   -> Smoothing SCLA...")
@@ -5458,7 +5441,7 @@ class StaMPSStep:
 
         bp = sio.loadmat(bpname)
         if not use_small_baselines:
-            master_ix = ps['master_ix'][0][0]-1
+            master_ix = ps['master_ix'][0][0]
             bperp_mat = np.hstack((bp['bperp_mat'][:,:master_ix],
                                     np.zeros((ps['n_ps'][0][0],1)),
                                     bp['bperp_mat'][:,master_ix:]))
@@ -5843,9 +5826,7 @@ class StaMPSStep:
         ph_uw = ph_uw - scla['ph_scla'] - aps_corr
         
         # Deramp interferograms
-        ph_uw, ph_ramp = self._ps_deramp(ps, ph_uw)
-        # ph_uw = np.nan_to_num(ph_uw, nan=0)
-        # ph_uw_masked_nan = np.where(ph_uw==0)[0]
+        ph_uw, _ = self._ps_deramp(ps, ph_uw)
 
         if ts_flag:
             ph_uw = ph_uw - np.tile(scla['C_ps_uw'].astype('float32'), (ph_uw.shape[1], 1)).T
@@ -5856,17 +5837,17 @@ class StaMPSStep:
         ph_uw = ph_uw - np.tile(np.nanmean(ph_uw[ref_ps,:],1), (ph_uw.shape[1], 1)).T
         G = np.column_stack((ps['day'][0][unwrap_ifg_index]-ps['day'][0][ps['master_ix'][0][0]], np.ones((len(ps['day'][0][unwrap_ifg_index]),1))))
         lambda_ = self.parms['lambda']
-        disp = -ph_uw.astype('float64')*lambda_/(4*np.pi)
+        disp = -ph_uw.astype('float64')*lambda_/(4*np.pi)*1000
         m = np.linalg.lstsq(G, disp.T, rcond=None)[0].T
-        v_dao = m[:, 0]*365.25*1000
+        v_dao = m[:, 0]*365.25
         # Save v_dao to ph_disp in ps_plot_v-dao.mat
         sio.savemat(os.path.join(self.config["processing_parameters"]["current_result"], 
                                 self.patch_dir, 'ps_plot_v-dao.mat'), 
-                   {'ph_disp': v_dao.T})
+                   {'ph_disp': v_dao})
         # Save ph_uw to ph_mm in ps_plot_ts_v-dao.mat
         sio.savemat(os.path.join(self.config["processing_parameters"]["current_result"],
                                 self.patch_dir, 'ps_plot_ts_v-dao.mat'),
-                   {'ph_mm': -ph_uw*lambda_/(4*np.pi)*1000,
+                   {'ph_mm': -disp,
                     'day': ps['day'][0][unwrap_ifg_index]-ps['day'][0][ps['master_ix'][0][0]]})
         
         return v_dao, fig_name
@@ -6022,6 +6003,7 @@ def run_normal():
     parms.set('unwrap_time_win', in_json['unwrap_time_win'])
     parms.set('unwrap_gold_n_win', in_json['unwrap_gold_n_win'])
     parms.set('scla_deramp', in_json['scla_deramp'])
+    parms.set('subtr_tropo', in_json['subtr_tropo'])
     parms.set('scn_time_win', in_json['scn_time_win'])
     parms.save()
     parms.load()

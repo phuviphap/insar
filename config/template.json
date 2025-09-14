@@ -31,5 +31,6 @@
     "unwrap_time_win": 30,
     "unwrap_gold_n_win": 8,
     "scla_deramp": "y",
+    "subtr_tropo": "y",
     "scn_time_win": 30
 } 
