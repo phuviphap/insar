@@ -1,13 +1,12 @@
 import concurrent.futures
 import glob
 import json
-import multiprocessing as mp
 import os
 import platform
 import subprocess
 import sys
 import time
-from concurrent.futures import (ProcessPoolExecutor, ThreadPoolExecutor, as_completed)
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -16,14 +15,10 @@ import pandas as pd
 import scipy
 import scipy.io as sio
 from matplotlib import pyplot as plt
-from numpy.fft import fft, fft2, fftshift, ifft, ifft2, ifftshift
-from numpy.linalg import lstsq
+from numpy.fft import fft2, fftshift, ifft2, ifftshift
 from scipy import sparse
 from scipy.interpolate import griddata
 from scipy.signal import convolve, convolve2d, windows
-from scipy.signal.windows import gaussian
-from scipy.sparse import csr_matrix, lil_matrix, spdiags
-from scipy.sparse.linalg import lsqr, svds
 from scipy.spatial import Delaunay, cKDTree
 from sklearn.utils import resample
 from tqdm import tqdm
@@ -32,7 +27,6 @@ project_path = os.path.join(os.path.dirname(__file__), '../..')
 sys.path.append(project_path)
 
 from config.parser import ConfigParser
-from dev.stamps.ps_plot import PSPlot
 from modules.tomo.ps_parms import Parms
 
 
@@ -153,7 +147,7 @@ class StaMPSStep:
             plt.title('Mean Amplitude at PS Candidate Points')
             plt.xlabel('Longitude')
             plt.ylabel('Latitude')
-            plt.savefig(os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, '0_mean_amp.png'))
+            plt.savefig(os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, 'img_results', '0_mean_amp.png'))
             plt.close()
     
     def _handle_patches(self, patches_flag=None):
@@ -497,7 +491,7 @@ class StaMPSStep:
         xy[:, 0] = np.arange(n_ps)
 
         # Plot phase data for all interferograms with lon/lat coordinates
-        if not os.path.exists(os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'1_phase_all_ifgs.png')):
+        if not os.path.exists(os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, 'img_results', f'1_phase_all_ifgs.png')):
             n_rows = int(np.ceil(np.sqrt(n_ifg)))
             n_cols = int(np.ceil(n_ifg / n_rows))
             plt.figure(figsize=(8*n_cols, 4*n_rows))
@@ -513,7 +507,7 @@ class StaMPSStep:
             
             plt.tight_layout()
             plt.savefig(os.path.join(self.config["processing_parameters"]["current_result"], 
-                                    self.patch_dir, f'1_phase_all_ifgs.png'))
+                                    self.patch_dir, 'img_results', f'1_phase_all_ifgs.png'))
             plt.clf()
             plt.close()
 
@@ -1442,7 +1436,7 @@ class StaMPSStep:
                 plt.title(f'Interferogram {i+1}')
 
             plt.tight_layout()
-            plt.savefig(os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'3_ps_select_{self.psver}.png'))
+            plt.savefig(os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'img_results/3_ps_select_{self.psver}.png'))
             plt.close()
         except:
             pass
@@ -1710,9 +1704,9 @@ class StaMPSStep:
                     dph_mean = np.sum(dph_space * np.tile(weight_factor, (n_edge, 1)), axis=1)
                     dph_mean_adj = np.angle(dph_space * np.conj(dph_mean)[:, np.newaxis])
                     G = np.column_stack([np.ones((n_use, 1)), time_diff])
-                    m = lstsq(G.astype(np.float64) * weight_factor[:, None], dph_mean_adj.astype(np.float64).T * weight_factor[:, None], rcond=None)[0]
+                    m = np.linalg.lstsq(G.astype(np.float64) * weight_factor[:, None], dph_mean_adj.astype(np.float64).T * weight_factor[:, None], rcond=None)[0]
                     dph_mean_adj = np.angle(np.exp(1j * (dph_mean_adj - (G @ m).T)))
-                    m2 = lstsq(G.astype(np.float64) * weight_factor[:, None], dph_mean_adj.astype(np.float64).T * weight_factor[:, None], rcond=None)[0]
+                    m2 = np.linalg.lstsq(G.astype(np.float64) * weight_factor[:, None], dph_mean_adj.astype(np.float64).T * weight_factor[:, None], rcond=None)[0]
                     dph_smooth[:, i1] = dph_mean * np.exp(1j * (m[0, :].T + m2[0, :].T))
                     weight_factor[i1] = 0
                     dph_smooth2[:, i1] = np.sum(dph_space * np.tile(weight_factor, (n_edge, 1)), axis=1)
@@ -1720,7 +1714,10 @@ class StaMPSStep:
                 dph_noise = np.angle(dph_space * np.conj(dph_smooth))
                 dph_noise2 = np.angle(dph_space * np.conj(dph_smooth2))
                 ifg_var = np.var(dph_noise2, axis=0, ddof=0)
-                K = lstsq(bperp[ifg_index][:, np.newaxis] / ifg_var[:, np.newaxis], dph_noise.T / ifg_var[:, np.newaxis], rcond=None)[0]
+                L = np.linalg.cholesky(np.diag(ifg_var))     # so V = L L^T
+                bperp_tilde = np.linalg.solve(L, bperp[ifg_index][:, np.newaxis])         # L^{-1} G
+                ph_tilde = np.linalg.solve(L, dph_noise.T)       # L^{-1} ph
+                K = np.linalg.lstsq(bperp_tilde, ph_tilde, rcond=None)[0]
                 dph_noise = dph_noise - K.reshape(-1, 1) * bperp[ifg_index].T
                 del dph_space, dph_smooth, dph_smooth2, dph_noise2
                 edge_std = np.std(dph_noise, axis=1, ddof=0)
@@ -1887,7 +1884,7 @@ class StaMPSStep:
             plt.title(f'Interferogram {i+1}')
 
         plt.tight_layout()
-        plt.savefig(f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/4_ps_ph_{self.psver}.png')
+        plt.savefig(f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/img_results/4_ps_ph_{self.psver}.png')
         plt.close()
 
     ########## Correct PS phase ##########
@@ -1962,7 +1959,7 @@ class StaMPSStep:
                 plt.title(f'Interferogram {i+1}')
 
             plt.tight_layout()
-            plt.savefig(f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/5_ps_ph_rc_{self.psver}.png')
+            plt.savefig(f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/img_results/5_ps_ph_rc_{self.psver}.png')
             plt.close()
         if 'ph_reref' in locals():
             plt.figure(figsize=(10*n_cols, 6*n_rows))
@@ -1979,7 +1976,7 @@ class StaMPSStep:
                 plt.title(f'Interferogram {i+1}')
 
             plt.tight_layout()
-            plt.savefig(f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/5_ps_ph_reref_{self.psver}.png')
+            plt.savefig(f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/img_results/5_ps_ph_reref_{self.psver}.png')
             plt.close()
 
     ########## Merge patches ##########
@@ -2581,10 +2578,6 @@ class StaMPSStep:
             print("WARNING: MAX_PERP not found in the file.")
             max_bperp = 150.0  # fallback
 
-        bperp_values = ps['bperp'].flatten()
-        toremove_bperp_indices = np.where(np.abs(bperp_values) >= max_bperp)[0]
-        print(f"   -> Removing {len(toremove_bperp_indices)} interferograms with |bperp| ≥ {max_bperp}")
-
         n_ps = ps['xy'].shape[0]
         master_ix = np.sum(ps['master_day'] > ps['day']) + 1
 
@@ -2672,7 +2665,7 @@ class StaMPSStep:
             plt.title(f'Interferogram {i+1}')
 
         plt.tight_layout()
-        plt.savefig(f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/5_ps_ph_merge_{self.psver}.png')
+        plt.savefig(f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/img_results/5_ps_ph_merge_{self.psver}.png')
         plt.close()
         
     ########## Unwraping phase ##########
@@ -3906,7 +3899,7 @@ class StaMPSStep:
                 dph_space_uw = dph_space_uw - dph_scla[predef_ix]
                 del dph_scla
         
-        spread = lil_matrix((ui['n_edge'], n_ifg), dtype=np.float32)
+        spread = sparse.lil_matrix((ui['n_edge'], n_ifg), dtype=np.float32)
         if options['unwrap_method'] == '2D':
             dph_space_uw = np.angle(dph_space)
             if options['la_flag'].lower() == 'y':
@@ -3965,14 +3958,16 @@ class StaMPSStep:
                             dph_mean = np.sum(dph_sub * weight_factor.T, axis=1) # shape: (n_edge,)
 
                             # Subtract weighted phase mean (wrapped)
-                            dph_mean_angle = np.angle(dph_mean)  # shape: (n_edge,)
+                            dph_mean_angle = np.angle(dph_mean)
                             dph_mean_adj = (dph_sub_angle - np.tile(dph_mean_angle, (n_sub, 1)).T + np.pi) % (2 * np.pi) - np.pi  # shape: (n_edge, n_sub)
 
                             GG = np.concatenate((np.ones((n_sub, 1)), time_diff.reshape(-1,1)), axis=1)  # shape: (n_sub, 1)
 
                             if GG.shape[0] > 1:
-                                # Solve weighted least squares for each edge
-                                m = lstsq(GG * weight_factor, dph_mean_adj.T, rcond=None)[0]
+                                L = np.linalg.cholesky(np.diag(weight_factor.ravel()))     # so V = L L^T
+                                GG_tilde = np.linalg.solve(L, GG)         # L^{-1} G
+                                dph_mean_adj_tilde = np.linalg.solve(L, dph_mean_adj.T)       # L^{-1} ph
+                                m = np.linalg.lstsq(GG_tilde, dph_mean_adj_tilde, rcond=None)[0]
                             else:
                                 m = np.zeros((GG.shape[0], ui['n_edge']))
 
@@ -4028,14 +4023,17 @@ class StaMPSStep:
                     for i in range(n_dph):
                         # Give more weight to predefined unwrapped
                         W = predef_ix[i,:] + 0.01
+                        L = np.linalg.cholesky(np.diag(W))     # so V = L L^T
+                        G_tilde = np.linalg.solve(L, G)         # L^{-1} G
+                        dph_space_angle_tilde = np.linalg.solve(L, dph_space_angle[i,:].T)       # L^{-1} ph
                         # Solve weighted least squares
-                        dph_space_series[1:,i] = lstsq(G[:,1:] * W[:,np.newaxis], 
-                                                    dph_space_angle[i,:].T, rcond=None)[0]
+                        dph_space_series[1:,i] = np.linalg.lstsq(G_tilde[:,1:].astype(np.float64) * W[:,np.newaxis], 
+                                                    dph_space_angle_tilde[i,:], rcond=None)[0]
                 else:
                     # Stack zeros with least squares solution
                     dph_space_series = np.vstack([
                         np.zeros((1, ui['n_edge'])),
-                        lstsq(G[:,1:], np.angle(dph_space).T, rcond=None)[0]
+                        np.linalg.lstsq(G[:,1:].astype(np.float64), np.angle(dph_space).T.astype(np.float64), rcond=None)[0]
                     ])
 
                 dph_smooth_series = np.zeros((G.shape[1], ui['n_edge']), dtype=np.float32)
@@ -4260,9 +4258,9 @@ class StaMPSStep:
         pix_size = uw['pix_size'][0][0]
         n_ps = ps2['n_ps'][0][0]
         n_ifg = uw['n_ifg'][0][0]
-        rslc_folder = os.path.join(self.config["processing_parameters"]["current_result"], 'rslc')
-        rslc_files = [f for f in os.listdir(rslc_folder) if f.endswith('.rslc')]
-        days = [f'D{f.split(".")[0]}' for f in sorted(rslc_files)]
+        diff_folder = os.path.join(self.config["processing_parameters"]["current_result"], 'diff0')
+        diff_files = [f for f in os.listdir(diff_folder) if f.endswith('.base')]
+        days = [f'D{f.split(".")[0]}' for f in sorted(diff_files)]
 
         if subset_ifg_index is None:
             subset_ifg_index = list([int(i) for i in range(ph.shape[1])])
@@ -4571,7 +4569,7 @@ class StaMPSStep:
                     plt.grid(True)
                     plt.tight_layout()
                     plt.savefig(os.path.join(self.config["processing_parameters"]["current_result"],
-                                            self.patch_dir, f'6_{days[i1]}_bu.png'),
+                                            self.patch_dir, f'img_results/6_{days[i1]}_bu.png'),
                             dpi=300, bbox_inches='tight')
                     plt.close()
 
@@ -4622,7 +4620,7 @@ class StaMPSStep:
                         plt.grid(True)
                         plt.tight_layout()
                         plt.savefig(os.path.join(self.config["processing_parameters"]["current_result"],
-                                                self.patch_dir, f'6_{days[i1]}_au.png'),
+                                                self.patch_dir, f'img_results/6_{days[i1]}_au.png'),
                                 dpi=300, bbox_inches='tight')
                         plt.close()
 
@@ -5107,10 +5105,6 @@ class StaMPSStep:
         # Initialize variables
         n_points = phuw.shape[0]
         n_dates = phuw.shape[1]
-        
-        # Convert heights to km if in meters
-        if np.max(hgt) > 10:  # heights are in meters
-            hgt = hgt / 1000  # convert to km
             
         # Handle non-deforming area if specified
         if non_defo_flag == 'y':
@@ -5149,6 +5143,14 @@ class StaMPSStep:
             
         # Compute linear relation between phase and topography
         ph_tropo_linear = np.zeros((n_points, n_dates))
+
+        xy = self._llh2local(lonlat.T, np.mean(lonlat, axis=0)).T
+        xy = np.column_stack((np.arange(xy.shape[0])+1, xy))
+
+        ps = {}
+        ps['xy'] = xy
+        ps['n_ps'] = n_points
+        ps['n_ifg'] = n_dates
         
         for k in range(n_dates):
             # Remove NaN phases from consideration
@@ -5161,7 +5163,7 @@ class StaMPSStep:
             coeff = np.linalg.lstsq(A, phuw[valid_points, k], rcond=None)[0]
             
             # Compute delay for all points
-            ph_tropo_linear[:, k] = (hgt * coeff[0] + coeff[1]).flatten()
+            ph_tropo_linear[:, k] = np.column_stack([hgt.T, np.ones_like(hgt).T]) @ coeff
             
             # Set NaN phases back to NaN
             ph_tropo_linear[np.isnan(phuw[:, k]), k] = np.nan
@@ -5245,6 +5247,7 @@ class StaMPSStep:
         scla_method = self.parms['scla_method']
         subtr_tropo = self.parms['subtr_tropo']
         tropo_method = self.parms['tropo_method']
+        drop_ifg_index = self.parms['drop_ifg_index']
         
         if use_small_baselines:
             if small_baseline_flag != 'y':
@@ -5292,7 +5295,13 @@ class StaMPSStep:
         else:
             ph_ramp = np.array([])
 
-        unwrap_ifg_index = np.arange(ps['n_image'][0][0])
+        if self.parms['scla_deramp'] == 'y':
+            ph_all, ph_ramp = self._ps_deramp(ps, uw["ph_uw"])
+            uw["ph_uw"] = ph_all
+        else:
+            ph_ramp = np.array([])
+
+        unwrap_ifg_index = np.setdiff1d(np.arange(ps['n_ifg'][0][0]), drop_ifg_index)
         unwrap_ifg_index = np.setdiff1d(unwrap_ifg_index, scla_drop_index)
 
         if os.path.exists(apsname_old):
@@ -5335,11 +5344,19 @@ class StaMPSStep:
         else:
             G = np.column_stack((np.ones(ph.shape[1]), bprint, day))
 
-        if os.path.exists(ifgstdname):
-            ifgstd = sio.loadmat(ifgstdname)
-            ifg_vcm = np.diag((ifgstd["ifg_std"] * np.pi/180)**2).astype('float64')
+        unwrap_ifg_index = np.setdiff1d(unwrap_ifg_index, ps["master_ix"][0][0])
 
-        m = np.linalg.lstsq(G, ph.T, rcond=None)[0]
+        if os.path.exists(ifgstdname):
+            ifgstd = sio.loadmat(ifgstdname)["ifg_std"].ravel()
+            ifg_vcm = np.diag((ifgstd * np.pi/180)**2).astype('float64')
+        else:
+            ifg_vcm = np.eye(ps["n_ifg"][0][0])
+        ifg_vcm = ifg_vcm[np.ix_(unwrap_ifg_index, unwrap_ifg_index)]
+
+        L = np.linalg.cholesky(ifg_vcm)   # so V = L L^T
+        G_tilde = np.linalg.solve(L, G)         # L^{-1} G
+        ph_tilde = np.linalg.solve(L, ph.T)       # L^{-1} ph
+        m = np.linalg.lstsq(G_tilde, ph_tilde, rcond=None)[0]
         K_ps_uw = m[1,:]
 
         if scla_method == 'L1':
@@ -5371,13 +5388,9 @@ class StaMPSStep:
             olddate = datetime.fromtimestamp(olddatenum).strftime('%Y%m%d_%H%M%S')
             os.rename(sclaname, f'tmp_{os.path.basename(sclaname)[3:]}_{olddate}.mat')
 
-        if self.parms['subtr_tropo'] != 'y':
-            sio.savemat(sclaname, {'ph_scla': ph_scla, 'K_ps_uw': K_ps_uw, 
-                                'C_ps_uw': C_ps_uw, 'ph_ramp': ph_ramp, 
-                                'ifg_vcm': ifg_vcm})
-        else:
-            sio.savemat(sclaname, {'ph_scla': ph_scla, 'K_ps_uw': K_ps_uw, 
-                                'C_ps_uw': C_ps_uw, 'ifg_vcm': ifg_vcm})
+        sio.savemat(sclaname, {'ph_scla': ph_scla, 'K_ps_uw': K_ps_uw, 
+                            'C_ps_uw': C_ps_uw, 'ph_ramp': ph_ramp, 
+                            'ifg_vcm': ifg_vcm})
 
     def _ps_smooth_scla(self, use_small_baselines=False):
         print("   -> Smoothing SCLA...")
@@ -5615,6 +5628,128 @@ class StaMPSStep:
         scnname = os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'scn{psver}.mat')
         sio.savemat(scnname, {'ph_scn_slave': ph_scn_slave, 'ph_hpt': ph_hpt, 'ph_ramp': ph_ramp})
 
+    def _ps_setref(self, ps2):
+        """Find reference PS.
+        
+        Parameters
+        ----------
+        ps2 : dict, optional
+            Dictionary containing PS information. If not provided, loads from ps{psver}.mat
+            
+        Returns
+        -------
+        ref_ps : ndarray
+            Array of reference PS indices
+        """
+        if ps2 is None:
+            psver = 2
+            psname = os.path.join(self.config["processing_parameters"]["current_result"], 
+                                self.patch_dir, f'ps{psver}.mat')
+            ps2 = sio.loadmat(psname)
+        else:
+            psver = 2
+            psname = os.path.join(self.config["processing_parameters"]["current_result"], 
+                                self.patch_dir, f'ps{psver}.mat')
+            ps_temp = sio.loadmat(psname)
+            ps2['ll0'] = ps_temp['ll0']
+            ps2['n_ps'] = ps2['lonlat'].shape[0]
+
+        ref_lon = self.parms['ref_lon']
+        ref_lat = self.parms['ref_lat']
+        ref_centre_lonlat = self.parms['ref_centre_lonlat']
+        ref_radius = self.parms['ref_radius']
+
+        if ref_radius == -np.inf:
+            ref_ps = 0
+        else:
+            ref_ps = np.where((ps2['lonlat'][:,0] > ref_lon[0]) &
+                            (ps2['lonlat'][:,0] < ref_lon[1]) &
+                            (ps2['lonlat'][:,1] > ref_lat[0]) &
+                            (ps2['lonlat'][:,1] < ref_lat[1]))[0]
+            
+            if ref_radius < np.inf:
+                ref_xy = self._llh2local(ref_centre_lonlat.T, ps2['ll0']) * 1000
+                xy = self._llh2local(ps2['lonlat'][ref_ps,:].T, ps2['ll0']) * 1000
+                dist_sq = (xy[0,:] - ref_xy[0])**2 + (xy[1,:] - ref_xy[1])**2
+                ref_ps = ref_ps[dist_sq <= ref_radius**2]
+
+        if len(ref_ps) == 0:
+            if ps2 is not None:
+                print('None of your external data points have a reference, all are set as reference.')
+                ref_ps = np.arange(ps2['n_ps'][0][0])
+        
+        if ps2 is None:
+            if ref_ps == 0:
+                print('No reference set')
+            else:
+                print(f'{len(ref_ps)} ref PS selected')
+
+        return ref_ps
+
+    def _ps_plot_v_dao(self, ph_uw, ts_flag=False):
+        """Process v-dao case for phase plotting.
+        
+        Args:
+            ph_uw: Unwrapped phase data
+            
+        Returns:
+            Processed phase data and figure name
+        """
+        psver = 2
+        scla = sio.loadmat(os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'scla{psver}.mat'))
+        aps = sio.loadmat(os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'tca{psver}.mat'))
+        ps = sio.loadmat(os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'ps{psver}.mat'))
+        
+        # Get APS correction and figure name
+        aps_corr, fig_name_tca, aps_flag = self._ps_plot_tca(aps, self.parms["tropo_method"])
+        
+        fig_name = f'v-dao{fig_name_tca}'
+        
+        # Apply corrections
+        ph_uw = ph_uw - scla['ph_scla'] - aps_corr
+        
+        # Deramp interferograms
+        ph_uw, _ = self._ps_deramp(ps, ph_uw)
+
+        if ts_flag:
+            ph_uw = ph_uw - np.tile(scla['C_ps_uw'].astype('float32'), (ph_uw.shape[1], 1)).T
+        v_dao = np.zeros((ps['n_ps'][0][0], 1))
+        ref_ps = self._ps_setref(ps)
+        unwrap_ifg_index = np.setdiff1d(np.arange(ps['n_ifg'][0][0]), ps['master_ix'][0])
+        ph_uw = ph_uw[:, unwrap_ifg_index]
+        ph_uw = ph_uw - np.tile(np.nanmean(ph_uw[ref_ps,:],1), (ph_uw.shape[1], 1)).T
+
+        if not os.path.exists(os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'ifg_std{self.psver}.mat')):
+            sm_cov = np.eye(len(unwrap_ifg_index))
+        else:
+            ifg_std = sio.loadmat(os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'ifg_std{self.psver}.mat'))['ifg_std']
+            if 'ifg_std' in ifg_std:
+                ifg_std = (ifg_std['ifg_std'] * np.pi/180)**2
+                sm_cov = np.diag(ifg_std(unwrap_ifg_index))
+            else:
+                sm_cov = np.eye(len(unwrap_ifg_index))
+
+        G = np.column_stack((ps['day'][0][unwrap_ifg_index]-ps['day'][0][ps['master_ix'][0][0]], np.ones((len(ps['day'][0][unwrap_ifg_index]),1))))
+        lambda_ = self.parms['lambda']
+        disp = -ph_uw.astype('float64')*lambda_/(4*np.pi)*1000
+        L = np.linalg.cholesky(sm_cov)     # so V = L L^T
+        G_tilde = np.linalg.solve(L, G)         # L^{-1} G
+        ph_tilde = np.linalg.solve(L, disp.T)       # L^{-1} ph
+        m = np.linalg.lstsq(G_tilde, ph_tilde, rcond=None)[0].T 
+        v_dao = m[:, 0]*365.25
+        # Save v_dao to ph_disp in ps_plot_v-dao.mat
+        sio.savemat(os.path.join(self.config["processing_parameters"]["current_result"], 
+                                self.patch_dir, 'ps_plot_v-dao.mat'), 
+                   {'ph_disp': v_dao})
+        # Save ph_uw to ph_mm in ps_plot_ts_v-dao.mat
+        sio.savemat(os.path.join(self.config["processing_parameters"]["current_result"],
+                                self.patch_dir, 'ps_plot_ts_v-dao.mat'),
+                   {'ph_mm': disp,
+                    'day': ps['day'][0][unwrap_ifg_index]-ps['day'][0][ps['master_ix'][0][0]]})
+        
+        return v_dao, fig_name
+
+    ##################### STEPS #####################    
     def _stamps_1(self):
         print("-> Loading PS candidates...")
         self.parms.load()
@@ -5741,121 +5876,15 @@ class StaMPSStep:
         plt.grid(True)
         plt.tight_layout()
         plt.savefig(os.path.join(self.config["processing_parameters"]["current_result"],
-                                self.patch_dir, f'7_v_dao.png'),
+                                self.patch_dir, 'img_results/7_v_dao.png'),
                     dpi=300, bbox_inches='tight')
         plt.close()
-
-    def _ps_setref(self, ps2):
-        """Find reference PS.
-        
-        Parameters
-        ----------
-        ps2 : dict, optional
-            Dictionary containing PS information. If not provided, loads from ps{psver}.mat
-            
-        Returns
-        -------
-        ref_ps : ndarray
-            Array of reference PS indices
-        """
-        if ps2 is None:
-            psver = 2
-            psname = os.path.join(self.config["processing_parameters"]["current_result"], 
-                                self.patch_dir, f'ps{psver}.mat')
-            ps2 = sio.loadmat(psname)
-        else:
-            psver = 2
-            psname = os.path.join(self.config["processing_parameters"]["current_result"], 
-                                self.patch_dir, f'ps{psver}.mat')
-            ps_temp = sio.loadmat(psname)
-            ps2['ll0'] = ps_temp['ll0']
-            ps2['n_ps'] = ps2['lonlat'].shape[0]
-
-        ref_lon = self.parms['ref_lon']
-        ref_lat = self.parms['ref_lat']
-        ref_centre_lonlat = self.parms['ref_centre_lonlat']
-        ref_radius = self.parms['ref_radius']
-
-        if ref_radius == -np.inf:
-            ref_ps = 0
-        else:
-            ref_ps = np.where((ps2['lonlat'][:,0] > ref_lon[0]) &
-                            (ps2['lonlat'][:,0] < ref_lon[1]) &
-                            (ps2['lonlat'][:,1] > ref_lat[0]) &
-                            (ps2['lonlat'][:,1] < ref_lat[1]))[0]
-            
-            if ref_radius < np.inf:
-                ref_xy = self._llh2local(ref_centre_lonlat.T, ps2['ll0']) * 1000
-                xy = self._llh2local(ps2['lonlat'][ref_ps,:].T, ps2['ll0']) * 1000
-                dist_sq = (xy[0,:] - ref_xy[0])**2 + (xy[1,:] - ref_xy[1])**2
-                ref_ps = ref_ps[dist_sq <= ref_radius**2]
-
-        if len(ref_ps) == 0:
-            if ps2 is not None:
-                print('None of your external data points have a reference, all are set as reference.')
-                ref_ps = np.arange(ps2['n_ps'][0][0])
-        
-        if ps2 is None:
-            if ref_ps == 0:
-                print('No reference set')
-            else:
-                print(f'{len(ref_ps)} ref PS selected')
-
-        return ref_ps
-
-    def _ps_plot_v_dao(self, ph_uw, ts_flag=False):
-        """Process v-dao case for phase plotting.
-        
-        Args:
-            ph_uw: Unwrapped phase data
-            
-        Returns:
-            Processed phase data and figure name
-        """
-        psver = 2
-        scla = sio.loadmat(os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'scla{psver}.mat'))
-        aps = sio.loadmat(os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'tca{psver}.mat'))
-        ps = sio.loadmat(os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'ps{psver}.mat'))
-        
-        # Get APS correction and figure name
-        aps_corr, fig_name_tca, aps_flag = self._ps_plot_tca(aps, self.parms["tropo_method"])
-        
-        fig_name = f'v-dao{fig_name_tca}'
-        
-        # Apply corrections
-        ph_uw = ph_uw - scla['ph_scla'] - aps_corr
-        
-        # Deramp interferograms
-        ph_uw, _ = self._ps_deramp(ps, ph_uw)
-
-        if ts_flag:
-            ph_uw = ph_uw - np.tile(scla['C_ps_uw'].astype('float32'), (ph_uw.shape[1], 1)).T
-        v_dao = np.zeros((ps['n_ps'][0][0], 1))
-        ref_ps = self._ps_setref(ps)
-        unwrap_ifg_index = np.setdiff1d(np.arange(ps['n_ifg'][0][0]), ps['master_ix'][0])
-        ph_uw = ph_uw[:, unwrap_ifg_index]
-        ph_uw = ph_uw - np.tile(np.nanmean(ph_uw[ref_ps,:],1), (ph_uw.shape[1], 1)).T
-        G = np.column_stack((ps['day'][0][unwrap_ifg_index]-ps['day'][0][ps['master_ix'][0][0]], np.ones((len(ps['day'][0][unwrap_ifg_index]),1))))
-        lambda_ = self.parms['lambda']
-        disp = -ph_uw.astype('float64')*lambda_/(4*np.pi)*1000
-        m = np.linalg.lstsq(G, disp.T, rcond=None)[0].T
-        v_dao = m[:, 0]*365.25
-        # Save v_dao to ph_disp in ps_plot_v-dao.mat
-        sio.savemat(os.path.join(self.config["processing_parameters"]["current_result"], 
-                                self.patch_dir, 'ps_plot_v-dao.mat'), 
-                   {'ph_disp': v_dao})
-        # Save ph_uw to ph_mm in ps_plot_ts_v-dao.mat
-        sio.savemat(os.path.join(self.config["processing_parameters"]["current_result"],
-                                self.patch_dir, 'ps_plot_ts_v-dao.mat'),
-                   {'ph_mm': disp,
-                    'day': ps['day'][0][unwrap_ifg_index]-ps['day'][0][ps['master_ix'][0][0]]})
-        
-        return v_dao, fig_name
 
     def _stamps_8(self):
         if self.start_step <= 8 and self.end_step >= 8:
             self._ps_scn_filt()
 
+    ##################### RUN #####################    
     def run(self, start_step=None, end_step=None, patches_flag=False, plot_flag=False, aps_flag=False):
         if start_step is None:
             start_step = self.start_step
@@ -5881,9 +5910,11 @@ class StaMPSStep:
                 if patch_dir != self.config["processing_parameters"]["current_result"]:
                     self.patch_dir = patch_dir
                 
+                os.makedirs(os.path.join(self.config["processing_parameters"]["current_result"], patch_dir, 'img_results'), exist_ok=True)
+                
                 # Initialize or load no_ps_info.mat
                 self._initialize_ps_info()
-                if not os.path.exists(os.path.join(self.config["processing_parameters"]["current_result"], patch_dir, '0_mean_amp.png')):
+                if not os.path.exists(os.path.join(self.config["processing_parameters"]["current_result"], patch_dir, 'img_results', '0_mean_amp.png')):
                     self._initial_plot()
 
                 if self.start_step == 0:
