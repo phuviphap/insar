@@ -122,10 +122,10 @@
     },
     "maychai": {
       "project_definition": {
-        "project_folder": "/home/viphap/insar_maychai/insar",
+        "project_folder": "D:/projects/insar",
         "graphs_folder": "/home/viphap/insar_maychai/insar/modules/snap2stamps/graphs/",
         "log_folder": "/home/viphap/insar_maychai/insar/logs/",
-        "data_folder": "/home/viphap/insar_maychai/insar/data/",
+        "data_folder": "D:/projects/insar/data/",
         "master_folder": "/home/viphap/insar_maychai/insar/data/master/",
         "master": "/home/viphap/insar_maychai/insar/data/master/20250215/20250215_M.dim",
         "slaves_folder": "/home/viphap/insar_maychai/insar/data/slaves/",
@@ -153,7 +153,7 @@
         "max_perp": 150.0,
         "da_threshold": 0.4,
         "reest_flag": 1,
-        "current_result": "/home/viphap/insar_maychai/insar/results/INSAR_20250215_PSDS_v3",
+        "current_result": "D:/projects/insar/results/test",
         "ministack": 5,
         "unified": 0,
         "ptype": 0
@@ -208,8 +208,8 @@
       },
       "processing_parameters": {
         "iw1": "IW1",
-        "first_burst": 5,
-        "last_burst": 5,
+        "first_burst": "7",
+        "last_burst": "8",
         "old_master": "20201017",
         "max_perp": 150.0,
         "da_threshold": 0.4,
@@ -219,10 +219,10 @@
         "unified": 0
       },
       "aoi_bbox": {
-        "lon_min": 108.8721,
-        "lat_min": 15.1294,
-        "lon_max": 108.8996,
-        "lat_max": 15.1569
+        "lon_min": 106.6729,
+        "lat_min": 10.7291,
+        "lon_max": 106.8545,
+        "lat_max": 10.8857
       },
       "snap_gpt": {
         "gptbin_path": "/home/viphap/snap9/bin/gpt"
