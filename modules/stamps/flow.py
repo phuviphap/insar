@@ -35,6 +35,8 @@ class StaMPSStep:
         self.parms = parms
         self.config_parser = ConfigParser(os.path.join(project_path, 'config', 'config.json'))
         self.config = self.config_parser.get_project_config(self.parms.project_name)
+        self.config["processing_parameters"]["current_result"] = self.config["processing_parameters"]["current_result"] + "/process"
+        self.current_result = self.config["processing_parameters"]["current_result"]
         self._load_rslcpar()
 
         if platform.system() == 'Windows':
@@ -48,7 +50,7 @@ class StaMPSStep:
 
         self.patch_list_file = patch_list_file
         if self.patch_list_file is None:
-            self.patch_list_file = self.config["processing_parameters"]["current_result"] + '/patch.list'
+            self.patch_list_file = self.current_result.replace("process", "input") + '/patch.list'
 
         self.start_step = 1
         self.end_step = 8
@@ -101,14 +103,14 @@ class StaMPSStep:
     ########## Load initial gamma ##########
 
     def _initial_plot(self):
-        with open(os.path.join(self.config["processing_parameters"]["current_result"], 'len.txt'), 'r') as f:
+        with open(os.path.join(self.current_result.replace("process", "input"), 'len.txt'), 'r') as f:
             len = int(f.read())
 
-        with open(os.path.join(self.config["processing_parameters"]["current_result"], 'width.txt'), 'r') as f:
+        with open(os.path.join(self.current_result.replace("process", "input"), 'width.txt'), 'r') as f:
             width = int(f.read())
 
         try:
-            with open(os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, 'mean_amp.flt'), 'rb') as f:
+            with open(os.path.join(self.current_result, self.patch_dir, 'mean_amp.flt'), 'rb') as f:
                 data = f.read()
                 data = np.frombuffer(data[:len*width*4], dtype=np.float32)
                 data = data.reshape(len, width)
@@ -120,7 +122,7 @@ class StaMPSStep:
             point_num = []
             x = []
             y = []
-            with open(os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, 'pscands.1.ij'), 'r') as f:
+            with open(os.path.join(self.current_result, self.patch_dir, 'pscands.1.ij'), 'r') as f:
                 idx = [line.split('\n')[0] for line in f.readlines()]
                 for i in idx:
                     point_num.append(int(i.split(' ')[0]))
@@ -129,12 +131,12 @@ class StaMPSStep:
                 idx = np.column_stack((point_num, x, y))
                 
             try:
-                with open(os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, 'pscands.1.ll'), 'rb') as f:
+                with open(os.path.join(self.current_result, self.patch_dir, 'pscands.1.ll'), 'rb') as f:
                     lonlat = f.read()
                     lonlat = np.frombuffer(lonlat, dtype='>f4')
                     lonlat = lonlat.reshape(-1, 2)
             except:
-                with open(os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, 'pscands.1.ll'), 'r') as f:
+                with open(os.path.join(self.current_result, self.patch_dir, 'pscands.1.ll'), 'r') as f:
                     lonlat = np.loadtxt(f, dtype=np.float32).reshape(-1, 2)
 
             plt.figure(figsize=(10,6))
@@ -147,7 +149,7 @@ class StaMPSStep:
             plt.title('Mean Amplitude at PS Candidate Points')
             plt.xlabel('Longitude')
             plt.ylabel('Latitude')
-            plt.savefig(os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, 'img_results', '0_mean_amp.png'))
+            plt.savefig(os.path.join(self.current_result, self.patch_dir, 'img_results', '0_mean_amp.png'))
             plt.close()
     
     def _handle_patches(self, patches_flag=None):
@@ -160,8 +162,7 @@ class StaMPSStep:
                 patch_dirs = [line.strip() for line in f if line.strip()]
         else:
             # Find all PATCH_* directories except patch_noover.in
-            patch_dirs = [d for d in glob.glob('PATCH_*') 
-                        if os.path.isdir(d) and d != 'patch_noover.in']
+            patch_dirs = [d for d in glob.glob(f'{self.current_result}/PATCH_*')]
         
         if not patch_dirs:
             patches_flag = False
@@ -173,13 +174,13 @@ class StaMPSStep:
     
     def _update_psver(self, psver, patch_dir=None):
         self.psver = psver
-        sio.savemat(os.path.join(self.config["processing_parameters"]["current_result"], f'psver.mat'), {'psver': self.psver})
+        sio.savemat(os.path.join(self.current_result, f'psver.mat'), {'psver': self.psver})
         if patch_dir is not None:
-            sio.savemat(os.path.join(self.config["processing_parameters"]["current_result"], patch_dir, f'psver.mat'), {'psver': self.psver})
+            sio.savemat(os.path.join(self.current_result, patch_dir, f'psver.mat'), {'psver': self.psver})
 
     def _load_rslcpar(self):
-        master_date = self.config["processing_parameters"]["current_result"].split('_')[1]
-        with open(os.path.join(self.config["processing_parameters"]["current_result"], f'rslc/{master_date}.rslc.par').replace(os.sep, '/'), 'r') as file:
+        master_date = [os.path.basename(file) for file in os.listdir(self.current_result.replace("process", "raw/geo")) if file.endswith(".par")][0].split(".")[0]
+        with open(os.path.join(self.current_result.replace("process", "raw"), f'rslc/{master_date}.rslc.par'), 'r') as file:
             for line in file.readlines():
                 line = line.strip().split('\t')
                 if line[0].startswith('range_pixel_spacing'):
@@ -230,17 +231,17 @@ class StaMPSStep:
 
     def _initialize_ps_info(self):
         """Initialize or load no_ps_info.mat file"""
-        if not os.path.exists(os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, 'no_ps_info.mat')):
+        if not os.path.exists(os.path.join(self.current_result, self.patch_dir, 'no_ps_info.mat')):
             # Create zeros array for first 5 steps only
             self.stamps_step_no_ps = np.zeros((5, 1))
             # Save to mat file
-            sio.savemat(os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, 'no_ps_info.mat'), {'stamps_step_no_ps': self.stamps_step_no_ps})
+            sio.savemat(os.path.join(self.current_result, self.patch_dir, 'no_ps_info.mat'), {'stamps_step_no_ps': self.stamps_step_no_ps})
         else:
             # Load existing file
-            self.stamps_step_no_ps = sio.loadmat(os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, 'no_ps_info.mat'))['stamps_step_no_ps']
+            self.stamps_step_no_ps = sio.loadmat(os.path.join(self.current_result, self.patch_dir, 'no_ps_info.mat'))['stamps_step_no_ps']
     
     def _save_ps_info(self):
-        sio.savemat(os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, 'no_ps_info.mat'), {'stamps_step_no_ps': self.stamps_step_no_ps})
+        sio.savemat(os.path.join(self.current_result, self.patch_dir, 'no_ps_info.mat'), {'stamps_step_no_ps': self.stamps_step_no_ps})
 
     def _llh2local(self, llh, origin):
         """
@@ -304,23 +305,14 @@ class StaMPSStep:
     def _ps_load_initial_gamma(self):
         """Load initial gamma data"""
         self.parms.load()
-        phname = os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, 'pscands.1.ph')
-        ijname = os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, 'pscands.1.ij')
-        llname = os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, 'pscands.1.ll')
-        # xyname = os.path.join(self.config["processing_parameters"]["current_result"], patch_dir, 'pscands.1.xy')
-        hgtname = os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, 'pscands.1.hgt')
-        daname = os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, 'pscands.1.da')
-        # rscname = os.path.join(self.config["processing_parameters"]["current_result"], 'rsc.txt')
-        pscname = os.path.join(self.config["processing_parameters"]["current_result"], 'pscphase.in')
+        phname = os.path.join(self.current_result, self.patch_dir, 'pscands.1.ph')
+        ijname = os.path.join(self.current_result, self.patch_dir, 'pscands.1.ij')
+        llname = os.path.join(self.current_result, self.patch_dir, 'pscands.1.ll')
+        hgtname = os.path.join(self.current_result, self.patch_dir, 'pscands.1.hgt')
+        daname = os.path.join(self.current_result, self.patch_dir, 'pscands.1.da')
+        pscname = os.path.join(self.current_result.replace("process", "input"), 'pscphase.in')
 
         self._update_psver(1, self.patch_dir)
-        
-        # Read RSC file
-        # try:
-        #     with open(rscname, 'r') as f:
-        #         rslcpar = f.readline().strip()
-        # except FileNotFoundError:
-        #     raise FileNotFoundError(f"{rscname} does not exist")
 
         # Read PSC file
         try:
@@ -491,7 +483,7 @@ class StaMPSStep:
         xy[:, 0] = np.arange(n_ps)
 
         # Plot phase data for all interferograms with lon/lat coordinates
-        if not os.path.exists(os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, 'img_results', f'1_phase_all_ifgs.png')):
+        if not os.path.exists(os.path.join(self.current_result, self.patch_dir, 'img_results', f'1_phase_all_ifgs.png')):
             n_rows = int(np.ceil(np.sqrt(n_ifg)))
             n_cols = int(np.ceil(n_ifg / n_rows))
             plt.figure(figsize=(8*n_cols, 4*n_rows))
@@ -506,13 +498,13 @@ class StaMPSStep:
                 plt.ylabel('Latitude')
             
             plt.tight_layout()
-            plt.savefig(os.path.join(self.config["processing_parameters"]["current_result"], 
+            plt.savefig(os.path.join(self.current_result, 
                                     self.patch_dir, 'img_results', f'1_phase_all_ifgs.png'))
             plt.clf()
             plt.close()
 
         # Save results
-        sio.savemat(os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'ps{self.psver}.mat'), {
+        sio.savemat(os.path.join(self.current_result, self.patch_dir, f'step1/ps{self.psver}.mat'), {
             'ij': ij,
             'lonlat': lonlat,
             'xy': xy,
@@ -530,19 +522,19 @@ class StaMPSStep:
         })
 
         # Save psver
-        sio.savemat(os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, 'psver.mat'), {'psver': self.psver})
+        sio.savemat(os.path.join(self.current_result, self.patch_dir, 'psver.mat'), {'psver': self.psver})
 
         # Save phase data
-        sio.savemat(os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'ph{self.psver}.mat'), {'ph': ph})
+        sio.savemat(os.path.join(self.current_result, self.patch_dir, f'step1/ph{self.psver}.mat'), {'ph': ph})
 
         # Save baseline data
-        sio.savemat(os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'bp{self.psver}.mat'), {'bperp_mat': bperp_mat})
+        sio.savemat(os.path.join(self.current_result, self.patch_dir, f'step1/bp{self.psver}.mat'), {'bperp_mat': bperp_mat})
 
         # Save look angle data
         la = inci[sort_ix]
         la = np.delete(la, ix_nan, axis=0)
         la = np.delete(la, ix_0, axis=0)
-        sio.savemat(os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'la{self.psver}.mat'), {'la': la})
+        sio.savemat(os.path.join(self.current_result, self.patch_dir, f'step1/la{self.psver}.mat'), {'la': la})
 
         # Handle DA file if it exists
         if os.path.exists(daname):
@@ -550,7 +542,7 @@ class StaMPSStep:
             D_A = D_A[sort_ix]
             D_A = np.delete(D_A, ix_nan, axis=0)
             D_A = np.delete(D_A, ix_0, axis=0)
-            sio.savemat(os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'da{self.psver}.mat'), {'D_A': D_A})
+            sio.savemat(os.path.join(self.current_result, self.patch_dir, f'step1/da{self.psver}.mat'), {'D_A': D_A})
 
         # Handle height file if it exists
         if os.path.exists(hgtname):
@@ -559,7 +551,7 @@ class StaMPSStep:
                 hgt = hgt[sort_ix]
                 hgt = np.delete(hgt, ix_nan, axis=0)
                 hgt = np.delete(hgt, ix_0, axis=0)
-                sio.savemat(os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'hgt{self.psver}.mat'), {'hgt': hgt})
+                sio.savemat(os.path.join(self.current_result, self.patch_dir, f'step1/hgt{self.psver}.mat'), {'hgt': hgt})
 
     ########## Estimate PS coherence, phase, and range error ##########
     
@@ -754,13 +746,13 @@ class StaMPSStep:
         self.low_pass = np.fft.fftshift(self.low_pass)
 
         # Load data
-        psname = f'{patch_dir}/ps{self.psver}.mat'
-        laname = f'{patch_dir}/la{self.psver}.mat'
-        incname = f'{patch_dir}/inc{self.psver}.mat'
-        pmname = f'{patch_dir}/pm{self.psver}.mat'
-        daname = f'{patch_dir}/da{self.psver}.mat'
-        phname = f'{patch_dir}/ph{self.psver}.mat'
-        bpname = f'{patch_dir}/bp{self.psver}.mat'
+        psname = f'{patch_dir}/step1/ps{self.psver}.mat'
+        laname = f'{patch_dir}/step1/la{self.psver}.mat'
+        incname = f'{patch_dir}/step1/inc{self.psver}.mat'
+        pmname = f'{patch_dir}/step2/pm{self.psver}.mat'
+        daname = f'{patch_dir}/step1/da{self.psver}.mat'
+        phname = f'{patch_dir}/step1/ph{self.psver}.mat'
+        bpname = f'{patch_dir}/step1/bp{self.psver}.mat'
 
         ps = sio.loadmat(psname)
         bp = sio.loadmat(bpname)
@@ -1036,12 +1028,12 @@ class StaMPSStep:
         else:
             self.low_coh_thresh = 31
 
-        psname = os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'ps{self.psver}.mat')
-        phname = os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'ph{self.psver}.mat')
-        pmname = os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'pm{self.psver}.mat')
-        selectname = os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'select{self.psver}.m')
-        daname = os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'da{self.psver}.mat')
-        bpname = os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'bp{self.psver}.mat')
+        psname = os.path.join(self.current_result, self.patch_dir, f'step1/ps{self.psver}.mat')
+        phname = os.path.join(self.current_result, self.patch_dir, f'step1/ph{self.psver}.mat')
+        pmname = os.path.join(self.current_result, self.patch_dir, f'step2/pm{self.psver}.mat')
+        selectname = os.path.join(self.current_result, self.patch_dir, f'step3/select{self.psver}.mat')
+        daname = os.path.join(self.current_result, self.patch_dir, f'step1/da{self.psver}.mat')
+        bpname = os.path.join(self.current_result, self.patch_dir, f'step1/bp{self.psver}.mat')
 
         ps = sio.loadmat(psname)
         ifg_index = []
@@ -1107,24 +1099,11 @@ class StaMPSStep:
                 # Convert to numpy arrays and ensure proper shapes
                 mask = (D_A > D_A_max[i]) & (D_A <= D_A_max[i+1])
                 coh_chunk = pm['coh_ps'][mask]
-                
-                # Handle empty slices
-                # if np.sum(mask) == 0:
-                #     D_A_mean[i] = np.nan
-                #     min_coh[i] = np.nan
-                #     continue
                     
                 D_A_mean[i] = np.mean(D_A[mask])
                 coh_chunk = coh_chunk[coh_chunk != 0]
                 Na = np.array([np.sum(np.digitize(coh_chunk, pm['coh_bins'].flatten()) == i) for i in range(1, len(pm['coh_bins'].flatten())+1)])
                 Nr = Nr_dist * np.sum(Na[:self.low_coh_thresh]) / np.sum(Nr_dist[:self.low_coh_thresh])
-                # if i == len(D_A_max) - 2 and plot_flag:
-                #     plt.figure()
-                #     plt.plot(edges[:-1], Na, 'g')
-                #     plt.plot(edges[:-1], Nr, 'r')
-                #     plt.legend(['data', 'random'])
-                #     plt.title('Before Gamma Reestimation')
-                #     plt.show()
                 
                 Na[Na==0] = 1  # avoid divide by zero
                 if select_method.upper() == 'PERCENT':
@@ -1165,16 +1144,6 @@ class StaMPSStep:
         coh_thresh = np.array(coh_thresh, ndmin=1)
         coh_thresh[coh_thresh < 0] = 0
         print(f'   -> Initial gamma threshold: {min(coh_thresh)} at D_A={min(D_A_mean)[0]} to {max(coh_thresh)} at D_A={max(D_A_mean)[0]}')
-        
-        # plot_flag = True
-        # if plot_flag:
-        #     plt.figure()
-        #     plt.plot(D_A_mean.flatten(), min_coh.flatten(), '*')
-        #     if not coh_thresh_coeffs is None:
-        #         plt.plot(np.polyval(coh_thresh_coeffs, D_A_mean.flatten()), min_coh.flatten(), 'r')
-        #     plt.ylabel('\gamma_{thresh}')
-        #     plt.xlabel('D_A')
-        #     plt.show()
 
         # Initial PS selection
         self.ix = np.where(pm['coh_ps'] > coh_thresh)[0]
@@ -1302,14 +1271,6 @@ class StaMPSStep:
                 Na = np.array([np.sum(np.digitize(coh_chunk, pm['coh_bins'][0]) == i) for i in range(1, len(pm['coh_bins'][0])+1)])
                 Nr = Nr_dist * np.sum(Na[:self.low_coh_thresh]) / np.sum(Nr_dist[:self.low_coh_thresh])
                 
-                # if i == len(D_A_max) - 2 & plot_flag:
-                #     plt.figure()
-                #     plt.plot(edges[:-1], Na, 'g')
-                #     plt.plot(edges[:-1], Nr, 'r')
-                #     plt.legend(['data', 'random'])
-                #     plt.title('After Gamma Reestimation')
-                #     plt.show()
-                
                 Na[Na == 0] = 1  # avoid divide by zero
                 if select_method.upper() == 'PERCENT':
                     percent_rand = np.flip(np.cumsum(np.flip(Nr)) / np.cumsum(np.flip(Na)))
@@ -1365,27 +1326,18 @@ class StaMPSStep:
             coh_ps2 = pm['coh_ps'][self.ix]
             keep_ix = np.ones(len(self.ix), dtype=bool)
 
-        if not os.path.exists(os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, 'no_ps_info.mat')):
+        if not os.path.exists(os.path.join(self.current_result, self.patch_dir, 'no_ps_info.mat')):
             stamps_step_no_ps = np.zeros((5, 1))
         else:
-            stamps_step_no_ps = sio.loadmat(os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, 'no_ps_info.mat'))['stamps_step_no_ps']
+            stamps_step_no_ps = sio.loadmat(os.path.join(self.current_result, self.patch_dir, 'no_ps_info.mat'))['stamps_step_no_ps']
             stamps_step_no_ps[2:] = 0
         
         if np.sum(keep_ix) == 0:
             print(' -> No PS points left. Updating the stamps log for this\n')
             stamps_step_no_ps[2] = 1
-        sio.savemat(os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, 'no_ps_info.mat'), {'stamps_step_no_ps': stamps_step_no_ps})
-
-        # if plot_flag:
-        #     plt.figure()
-        #     plt.plot(D_A_mean, min_coh, '*')
-        #     if not coh_thresh_coeffs is None:
-        #         plt.plot(D_A_mean, np.polyval(coh_thresh_coeffs, D_A_mean), 'r')
-        #     plt.ylabel('\gamma_{thresh}')
-        #     plt.xlabel('D_A')
-        #     plt.show()
+        sio.savemat(os.path.join(self.current_result, self.patch_dir, 'no_ps_info.mat'), {'stamps_step_no_ps': stamps_step_no_ps})
         
-        sio.savemat(os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'select{self.psver}.mat'),
+        sio.savemat(os.path.join(self.current_result, self.patch_dir, selectname),
                     {'ix': self.ix,
                      'keep_ix': keep_ix,
                      'ph_patch2': ph_patch2,
@@ -1406,9 +1358,9 @@ class StaMPSStep:
         """Plot phase patch for each interferogram"""
         try:
             # Load data
-            selected = sio.loadmat(os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'select{self.psver}.mat'))
+            selected = sio.loadmat(os.path.join(self.current_result, self.patch_dir, f'step3/select{self.psver}.mat'))
             ix = selected['ix'][0]
-            ps = sio.loadmat(os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'ps{self.psver}.mat'))
+            ps = sio.loadmat(os.path.join(self.current_result, self.patch_dir, f'step1/ps{self.psver}.mat'))
             lonlat = ps['lonlat']
 
             # Get number of interferograms
@@ -1436,7 +1388,7 @@ class StaMPSStep:
                 plt.title(f'Interferogram {i+1}')
 
             plt.tight_layout()
-            plt.savefig(os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'img_results/3_ps_select_{self.psver}.png'))
+            plt.savefig(os.path.join(self.current_result, self.patch_dir, f'img_results/3_ps_select_{self.psver}.png'))
             plt.close()
         except:
             pass
@@ -1468,14 +1420,14 @@ class StaMPSStep:
             no_weed_noisy = False
         
         self._update_psver(1, self.patch_dir)
-        psname = f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/ps{self.psver}.mat'
-        pmname = f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/pm{self.psver}.mat'
-        phname = f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/ph{self.psver}.mat'
-        selectname = f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/select{self.psver}.mat'
-        hgtname = f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/hgt{self.psver}.mat'
-        laname = f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/la{self.psver}.mat'
-        incname = f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/inc{self.psver}.mat'
-        bpname = f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/bp{self.psver}.mat'
+        psname = f'{self.current_result}/{self.patch_dir}/step1/ps{self.psver}.mat'
+        pmname = f'{self.current_result}/{self.patch_dir}/step2/pm{self.psver}.mat'
+        phname = f'{self.current_result}/{self.patch_dir}/step1/ph{self.psver}.mat'
+        selectname = f'{self.current_result}/{self.patch_dir}/step3/select{self.psver}.mat'
+        hgtname = f'{self.current_result}/{self.patch_dir}/step1/hgt{self.psver}.mat'
+        laname = f'{self.current_result}/{self.patch_dir}/step1/la{self.psver}.mat'
+        incname = f'{self.current_result}/{self.patch_dir}/step1/inc{self.psver}.mat'
+        bpname = f'{self.current_result}/{self.patch_dir}/step1/bp{self.psver}.mat'
         psothername = 'ps_other'
         pmothername = 'pm_other'
         selectothername = 'select_other'
@@ -1749,7 +1701,7 @@ class StaMPSStep:
         self._save_ps_info()
             
         # Save the results
-        weedname = f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/weed{self.psver}.mat'
+        weedname = f'{self.current_result}/{self.patch_dir}/step4/weed{self.psver}.mat'
         sio.savemat(weedname, {'ix_weed': ix_weed, 'ix_weed2': ix_weed2, 'ps_std': ps_std, 'ps_max': ps_max, 'ifg_index': ifg_index})
 
         coh_ps = coh_ps2[ix_weed.flatten()]
@@ -1761,7 +1713,7 @@ class StaMPSStep:
         else:
             ph_res = ph_res2
 
-        pmname = f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/pm{self.psver+1}.mat'
+        pmname = f'{self.current_result}/{self.patch_dir}/step4/pm{self.psver+1}.mat'
         sio.savemat(pmname, {'ph_patch': ph_patch, 'ph_res': ph_res, 'coh_ps': coh_ps, 'K_ps': K_ps, 'C_ps': C_ps})
         del ph_patch
         del ph_res
@@ -1776,14 +1728,14 @@ class StaMPSStep:
 
         ph2 = ph2[ix_weed.flatten(), :]
         ph = ph2
-        phname = f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/ph{self.psver+1}.mat'
+        phname = f'{self.current_result}/{self.patch_dir}/step4/ph{self.psver+1}.mat'
         sio.savemat(phname, {'ph': ph})
         del ph
 
         xy2 = xy2[ix_weed.flatten(), :]
         ij2 = ij2[ix_weed.flatten(), :]
         lonlat2 = lonlat2[ix_weed.flatten(), :]
-        psname = f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/ps{self.psver+1}.mat'
+        psname = f'{self.current_result}/{self.patch_dir}/step4/ps{self.psver+1}.mat'
         save_dict = {
             'xy': xy2,
             'ij': ij2,
@@ -1802,7 +1754,7 @@ class StaMPSStep:
 
         if os.path.exists(hgtname):
             hgt = hgt[ix_weed]
-            hgtname = f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/hgt{self.psver+1}.mat'
+            hgtname = f'{self.current_result}/{self.patch_dir}/step4/hgt{self.psver+1}.mat'
             sio.savemat(hgtname, {'hgt': hgt})
             del hgt
 
@@ -1810,24 +1762,24 @@ class StaMPSStep:
             la = sio.loadmat(laname)
             la = la['la'].reshape(-1, 1)[ix2]
             if all_da_flag:
-                laothername = f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/la_other{self.psver+1}.mat'
+                laothername = f'{self.current_result}/{self.patch_dir}/step4/la_other{self.psver+1}.mat'
                 lao = sio.loadmat(laothername)
                 la = np.concatenate([la, lao['la_other'][ix_other]])
                 del lao
             la = la[ix_weed]
-            sio.savemat(f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/la{self.psver+1}.mat', {'la': la})
+            sio.savemat(f'{self.current_result}/{self.patch_dir}/step4/la{self.psver+1}.mat', {'la': la})
             del la
 
         if os.path.exists(incname):
             inc = sio.loadmat(incname)
             inc = inc['inc'][ix2]
             if all_da_flag:
-                incothername = f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/inc_other{self.psver+1}.mat'
+                incothername = f'{self.current_result}/{self.patch_dir}/step4/inc_other{self.psver+1}.mat'
                 inco = sio.loadmat(incothername)
                 inc = np.concatenate([inc, inco['inc_other'][ix_other]])
                 del inco
             inc = inc[ix_weed]
-            sio.savemat(f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/inc{self.psver+1}.mat', {'inc': inc})
+            sio.savemat(f'{self.current_result}/{self.patch_dir}/step4/inc{self.psver+1}.mat', {'inc': inc})
             del inc
 
         if os.path.exists(bpname):
@@ -1839,28 +1791,28 @@ class StaMPSStep:
                 bperp_mat = np.concatenate([bperp_mat, bpo['bperp_other'][ix_other, :]])
                 del bpo
             bperp_mat = bperp_mat[ix_weed.flatten(), :]
-            sio.savemat(f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/bp{self.psver+1}.mat', {'bperp_mat': bperp_mat})
+            sio.savemat(f'{self.current_result}/{self.patch_dir}/step4/bp{self.psver+1}.mat', {'bperp_mat': bperp_mat})
             del bperp_mat
 
-        if os.path.exists(f'scla_smooth{self.psver+1}.mat'):
-            os.remove(f'scla_smooth{self.psver+1}.mat')
-        if os.path.exists(f'scla{self.psver+1}.mat'):
-            os.remove(f'scla{self.psver+1}.mat')
-        if os.path.exists(f'scla_smooth_sb{self.psver+1}.mat'):
-            os.remove(f'scla_smooth_sb{self.psver+1}.mat')
-        if os.path.exists(f'scla_sb{self.psver+1}.mat'):
-            os.remove(f'scla_sb{self.psver+1}.mat')
-        if os.path.exists(f'aps{self.psver+1}.mat'):
-            os.remove(f'aps{self.psver+1}.mat')
-        if os.path.exists(f'scn{self.psver+1}.mat'):
-            os.remove(f'scn{self.psver+1}.mat')
+        if os.path.exists(f'{self.current_result}/{self.patch_dir}/step7/scla_smooth{self.psver+1}.mat'):
+            os.remove(f'{self.current_result}/{self.patch_dir}/step7/scla_smooth{self.psver+1}.mat')
+        if os.path.exists(f'{self.current_result}/{self.patch_dir}/step7/scla{self.psver+1}.mat'):
+            os.remove(f'{self.current_result}/{self.patch_dir}/step7/scla{self.psver+1}.mat')
+        if os.path.exists(f'{self.current_result}/{self.patch_dir}/step7/scla_smooth_sb{self.psver+1}.mat'):
+            os.remove(f'{self.current_result}/{self.patch_dir}/step7/scla_smooth_sb{self.psver+1}.mat')
+        if os.path.exists(f'{self.current_result}/{self.patch_dir}/step7/scla_sb{self.psver+1}.mat'):
+            os.remove(f'{self.current_result}/{self.patch_dir}/step7/scla_sb{self.psver+1}.mat')
+        if os.path.exists(f'{self.current_result}/{self.patch_dir}/step7/aps{self.psver+1}.mat'):
+            os.remove(f'{self.current_result}/{self.patch_dir}/step7/aps{self.psver+1}.mat')
+        if os.path.exists(f'{self.current_result}/{self.patch_dir}/step7/scn{self.psver+1}.mat'):
+            os.remove(f'{self.current_result}/{self.patch_dir}/step7/scn{self.psver+1}.mat')
 
         self._update_psver(self.psver + 1, self.patch_dir)
 
         """Plot phase patch for each interferogram"""
         # Load data
-        ph = sio.loadmat(f"{self.config['processing_parameters']['current_result']}/{self.patch_dir}/ph{self.psver}.mat")['ph']
-        ps = sio.loadmat(f"{self.config['processing_parameters']['current_result']}/{self.patch_dir}/ps{self.psver}.mat")
+        ph = sio.loadmat(f"{self.current_result}/{self.patch_dir}/step4/ph{self.psver}.mat")['ph']
+        ps = sio.loadmat(f"{self.current_result}/{self.patch_dir}/step4/ps{self.psver}.mat")
         lonlat = ps['lonlat']
 
         # Get number of interferograms
@@ -1884,21 +1836,20 @@ class StaMPSStep:
             plt.title(f'Interferogram {i+1}')
 
         plt.tight_layout()
-        plt.savefig(f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/img_results/4_ps_ph_{self.psver}.png')
+        plt.savefig(f'{self.current_result}/{self.patch_dir}/img_results/4_ps_ph_{self.psver}.png')
         plt.close()
 
     ########## Correct PS phase ##########
     
     def _ps_correct_phase(self):
         print("   -> Correcting PS phase for look angle error...")
-        small_baseline_flag = self.parms.get('small_baseline_flag')
 
         self._update_psver(2, self.patch_dir)
-        psname = f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/ps{self.psver}.mat'
-        phname = f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/ph{self.psver}.mat'
-        pmname = f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/pm{self.psver}.mat'
-        rcname = f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/rc{self.psver}.mat'
-        bpname = f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/bp{self.psver}.mat'
+        psname = f'{self.current_result}/{self.patch_dir}/step4/ps{self.psver}.mat'
+        phname = f'{self.current_result}/{self.patch_dir}/step4/ph{self.psver}.mat'
+        pmname = f'{self.current_result}/{self.patch_dir}/step4/pm{self.psver}.mat'
+        rcname = f'{self.current_result}/{self.patch_dir}/step5/rc{self.psver}.mat'
+        bpname = f'{self.current_result}/{self.patch_dir}/step4/bp{self.psver}.mat'
 
         ps = sio.loadmat(psname)
         pm = sio.loadmat(pmname)
@@ -1936,7 +1887,7 @@ class StaMPSStep:
 
         """Plot phase patch for each interferogram"""
         # Get number of interferograms
-        ps2 = sio.loadmat(f"{self.config['processing_parameters']['current_result']}/{self.patch_dir}/ps{self.psver}.mat")
+        ps2 = sio.loadmat(f"{self.current_result}/{self.patch_dir}/step4/ps{self.psver}.mat")
         lonlat = ps2['lonlat']
         n_ifg = ph.shape[1]
 
@@ -1959,7 +1910,7 @@ class StaMPSStep:
                 plt.title(f'Interferogram {i+1}')
 
             plt.tight_layout()
-            plt.savefig(f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/img_results/5_ps_ph_rc_{self.psver}.png')
+            plt.savefig(f'{self.current_result}/{self.patch_dir}/img_results/5_ps_ph_rc_{self.psver}.png')
             plt.close()
         if 'ph_reref' in locals():
             plt.figure(figsize=(10*n_cols, 6*n_rows))
@@ -1976,7 +1927,7 @@ class StaMPSStep:
                 plt.title(f'Interferogram {i+1}')
 
             plt.tight_layout()
-            plt.savefig(f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/img_results/5_ps_ph_reref_{self.psver}.png')
+            plt.savefig(f'{self.current_result}/{self.patch_dir}/img_results/5_ps_ph_reref_{self.psver}.png')
             plt.close()
 
     ########## Merge patches ##########
@@ -1991,22 +1942,22 @@ class StaMPSStep:
         min_weight = 1 / merge_stdev ** 2
         max_coh = np.abs(np.sum(np.exp(1j * np.random.randn(1000, 1) * phase_accuracy))) / 1000
 
-        psname = f'ps{self.psver}.mat'
-        phname = f'ph{self.psver}.mat'
-        rcname = f'rc{self.psver}.mat'
-        pmname = f'pm{self.psver}.mat'
-        phuwname = f'phuw{self.psver}.mat'
-        sclaname = f'scla{self.psver}.mat'
-        sclasbname = f'scla_sb{self.psver}.mat'
-        scnname = f'scn{self.psver}.mat'
-        bpname = f'bp{self.psver}.mat'
-        laname = f'la{self.psver}.mat'
-        incname = f'inc{self.psver}.mat'
-        hgtname = f'hgt{self.psver}.mat'
+        psname = f'step4/ps{self.psver}.mat'
+        phname = f'step4/ph{self.psver}.mat'
+        rcname = f'step5/rc{self.psver}.mat'
+        pmname = f'step4/pm{self.psver}.mat'
+        phuwname = f'step5/phuw{self.psver}.mat'
+        sclaname = f'step5/scla{self.psver}.mat'
+        sclasbname = f'step5/scla_sb{self.psver}.mat'
+        scnname = f'step5/scn{self.psver}.mat'
+        bpname = f'step4/bp{self.psver}.mat'
+        laname = f'step4/la{self.psver}.mat'
+        incname = f'step4/inc{self.psver}.mat'
+        hgtname = f'step4/hgt{self.psver}.mat'
         
         if len(self.patch_dirs) > 1:
-            if os.path.exists(f"{self.config['processing_parameters']['current_result']}/patch.list"):
-                with open(f"{self.config['processing_parameters']['current_result']}/patch.list", 'r') as f:
+            if os.path.exists(f"{self.current_result.replace('process', 'input')}/patch.list"):
+                with open(f"{self.current_result.replace('process', 'input')}/patch.list", 'r') as f:
                     dirname = [line.strip() for line in f.readlines()]
         else:
             dirname = [self.patch_dir]
@@ -2015,16 +1966,16 @@ class StaMPSStep:
         remove_ix = np.array([], dtype=np.bool_)
 
         for i in tqdm(range(n_patch), desc="      -> Processing patches"):    
-            if not os.path.exists(f"{self.config['processing_parameters']['current_result']}/{dirname[i]}"):
+            if not os.path.exists(f"{self.current_result}/{dirname[i]}"):
                 continue
-            self.ps = sio.loadmat(f"{self.config['processing_parameters']['current_result']}/{dirname[i]}/{psname}")
+            self.ps = sio.loadmat(f"{self.current_result}/{dirname[i]}/{psname}")
             n_ifg = self.ps['n_ifg'][0][0]
             if 'n_image' in self.ps:
                 n_image = self.ps['n_image'][0][0]
             else:
                 n_image = self.ps['n_ifg'][0][0]
                 
-            patch_ij = open(f"{self.config['processing_parameters']['current_result']}/{dirname[i]}/patch_noover.in", 'r').read().splitlines()
+            patch_ij = open(f"{self.current_result}/{dirname[i]}/patch_noover.in", 'r').read().splitlines()
             patch_ij = [int(x) for x in patch_ij]
             ix = (
                 (self.ps['ij'][:, 1] >= patch_ij[2] - 1) &
@@ -2557,11 +2508,11 @@ class StaMPSStep:
         small_baseline_flag = self.parms.get('small_baseline_flag')
         patch_dir = os.path.join(self.config['processing_parameters']['current_result'], self.patch_dir)
         psver = self.psver
-        psname = f'ps{psver}.mat'
-        phname = f'ph{psver}.mat'
-        pmname = f'pm{psver}.mat'
-        bpname = f'bp{psver}.mat'
-        ifgstdname = f'ifgstd{psver}.mat'
+        psname = f'step4/ps{psver}.mat'
+        phname = f'step4/ph{psver}.mat'
+        pmname = f'step4/pm{psver}.mat'
+        bpname = f'step4/bp{psver}.mat'
+        ifgstdname = f'step5/ifgstd{psver}.mat'
 
         ps = sio.loadmat(os.path.join(patch_dir, psname))
         pm = sio.loadmat(os.path.join(patch_dir, pmname))
@@ -2636,8 +2587,8 @@ class StaMPSStep:
         
         # Plot phase patch for each interferogram
         # Load data
-        ph = sio.loadmat(f"{self.config['processing_parameters']['current_result']}/{self.patch_dir}/ph{self.psver}.mat")['ph']
-        ps = sio.loadmat(f"{self.config['processing_parameters']['current_result']}/{self.patch_dir}/ps{self.psver}.mat")
+        ph = sio.loadmat(f"{self.config['processing_parameters']['current_result']}/{self.patch_dir}/step4/ph{self.psver}.mat")['ph']
+        ps = sio.loadmat(f"{self.config['processing_parameters']['current_result']}/{self.patch_dir}/step4/ps{self.psver}.mat")
         lonlat = ps['lonlat']
 
         # Get number of interferograms
@@ -3141,7 +3092,7 @@ class StaMPSStep:
             if options['goldfilt_flag'].lower() == 'y' or options['lowfilt_flag'].lower() == 'y':
                 # Load PS2 data for lat/lon coordinates
                 ps2_file = os.path.join(self.config["processing_parameters"]["current_result"], 
-                                      self.patch_dir, 'ps2.mat')
+                                      self.patch_dir, 'step4/ps2.mat')
                 ps2 = sio.loadmat(ps2_file)
                 
                 # Get lat/lon from PS2
@@ -3223,7 +3174,7 @@ class StaMPSStep:
             ])
 
         sio.savemat(os.path.join(self.config["processing_parameters"]["current_result"], 
-                                self.patch_dir, 'uw_grid.mat'),
+                                self.patch_dir, 'step6/uw_grid.mat'),
                    {'ph': ph, 'ph_in': ph_in, 'ph_lowpass': ph_lowpass,
                     'ph_uw_predef': ph_uw_predef, 'ph_in_predef': ph_in_predef,
                     'xy': xy, 'ij': ij, 'nzix': nzix,
@@ -3236,7 +3187,7 @@ class StaMPSStep:
     def _uw_interp(self):
         print('      -> Interpolating grid...')
 
-        uw = sio.loadmat(f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/uw_grid.mat', squeeze_me=True)
+        uw = sio.loadmat(f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/step6/uw_grid.mat', squeeze_me=True)
         n_ps = int(uw['n_ps'])
         nzix = uw['nzix']
         nrow, ncol = nzix.shape
@@ -3286,7 +3237,7 @@ class StaMPSStep:
 
         print(f"         Number of unique edges in grid: {len(edgs_final)}")
 
-        sio.savemat(f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/uw_interp.mat', {
+        sio.savemat(f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/step6/uw_interp.mat', {
             'edgs': edgs_final,
             'n_edge': len(edgs_final),
             'rowix': rowix,
@@ -3640,8 +3591,8 @@ class StaMPSStep:
     def _uw_sb_unwrap_space_time(self, day, ifgday_ix, bperp, options):
         print('      -> Unwrapping in time-space...')
         start_time = time.perf_counter()
-        uw = sio.loadmat(f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/uw_grid.mat', squeeze_me=True)
-        ui = sio.loadmat(f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/uw_interp.mat', squeeze_me=True)
+        uw = sio.loadmat(f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/step6/uw_grid.mat', squeeze_me=True)
+        ui = sio.loadmat(f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/step6/uw_interp.mat', squeeze_me=True)
 
         n_ifg = int(uw['n_ifg'])
         n_ps = int(uw['n_ps'])
@@ -3907,7 +3858,7 @@ class StaMPSStep:
             if temp_flag:
                 dph_space_uw = dph_space_uw + Kt * options['temp'].T
             dph_noise = np.array([], dtype=np.complex128)
-            sio.savemat(f'{self.config["processing_parameters"]["current_result"]}/uw_space_time.mat', {'dph_space_uw': dph_space_uw, 'spread': spread, 'dph_noise': dph_noise})
+            sio.savemat(f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/step6/uw_space_time.mat', {'dph_space_uw': dph_space_uw, 'spread': spread, 'dph_noise': dph_noise})
         elif options['unwrap_method'] == '3D_NO_DEF':
             dph_noise = np.angle(dph_space)
             dph_space_uw = np.angle(dph_space)
@@ -3915,7 +3866,7 @@ class StaMPSStep:
                 dph_space_uw = dph_space_uw + K * bperp.T
             if temp_flag:
                 dph_space_uw = dph_space_uw + Kt * options['temp'].T
-            sio.savemat(f'{self.config["processing_parameters"]["current_result"]}/uw_space_time.mat', {'dph_space_uw': dph_space_uw, 'dph_noise': dph_noise, 'spread': spread})
+            sio.savemat(f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/step6/uw_space_time.mat', {'dph_space_uw': dph_space_uw, 'dph_noise': dph_noise, 'spread': spread})
         else:
             print(f'         -> Smoothing in time (elapsed time={round(time.perf_counter() - start_time)}s)')
             if options['unwrap_method'] == '3D_FULL':
@@ -4053,7 +4004,7 @@ class StaMPSStep:
                     dph_noise[not_small_ix,:] = np.nan
                     
                 else: # 3D
-                    uw = sio.loadmat(f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/uw_grid.mat')
+                    uw = sio.loadmat(f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/step6/uw_grid.mat')
                     ph_noise = np.angle(uw['ph'] * np.conj(uw['ph_lowpass']))
                     del uw
                     
@@ -4124,7 +4075,7 @@ class StaMPSStep:
 
                                         # Save checkpoint every 1000 edges
                                         if completed_edges % 1000 == 0:
-                                            sio.savemat(f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/uw_unwrap_time.mat',
+                                            sio.savemat(f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/step6/uw_unwrap_time.mat',
                                                       {'G': G, 'dph_space': dph_space, 'dph_smooth_series': dph_smooth_series})
 
                             total_chunks_processed += len(wave_chunks)
@@ -4149,7 +4100,7 @@ class StaMPSStep:
                 ifreq_ij = np.full((n_ps, n_ifg), np.nan, dtype=np.float32)
                 jfreq_ij = np.full((n_ps, n_ifg), np.nan, dtype=np.float32)
                 ifgw = np.zeros((nrow, ncol))
-                uw = sio.loadmat(f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/uw_grid.mat')
+                uw = sio.loadmat(f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/step6/uw_grid.mat')
 
                 for i in range(n_ifg):
                     ifgw[nzix] = uw['ph'][:, i]
@@ -4196,7 +4147,7 @@ class StaMPSStep:
             else:
                 shaky_ix = np.array([])
                 
-            sio.savemat(f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/uw_space_time.mat', {'dph_space_uw': dph_space_uw, 'dph_noise': dph_noise, 'G': G, 'spread': spread, 'ifreq_ij': ifreq_ij, 'jfreq_ij': jfreq_ij, 'shaky_ix': shaky_ix, 'predef_ix': predef_ix})
+            sio.savemat(f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/step6/uw_space_time.mat', {'dph_space_uw': dph_space_uw, 'dph_noise': dph_noise, 'G': G, 'spread': spread, 'ifreq_ij': ifreq_ij, 'jfreq_ij': jfreq_ij, 'shaky_ix': shaky_ix, 'predef_ix': predef_ix})
 
     def _writecpx(self, filename, data, precision='float32', endian='native'):
         interleaved = np.empty(data.shape + (2,), dtype=precision)
@@ -4245,12 +4196,12 @@ class StaMPSStep:
 
         # Load required data files
         try:
-            uw = sio.loadmat(f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/uw_grid.mat')
-            ui = sio.loadmat(f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/uw_interp.mat')
-            ut = sio.loadmat(f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/uw_space_time.mat', squeeze_me=True)
+            uw = sio.loadmat(f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/step6/uw_grid.mat')
+            ui = sio.loadmat(f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/step6/uw_interp.mat')
+            ut = sio.loadmat(f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/step6/uw_space_time.mat', squeeze_me=True)
         except Exception as e:
             raise RuntimeError(f"Failed to load required MAT files: {e}")
-        ps2 = sio.loadmat(os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, 'ps2.mat'))
+        ps2 = sio.loadmat(os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, 'step4/ps2.mat'))
 
         ph = uw['ph']
         grid_ij = uw['grid_ij']
@@ -4258,7 +4209,7 @@ class StaMPSStep:
         pix_size = uw['pix_size'][0][0]
         n_ps = ps2['n_ps'][0][0]
         n_ifg = uw['n_ifg'][0][0]
-        diff_folder = os.path.join(self.config["processing_parameters"]["current_result"], 'diff0')
+        diff_folder = os.path.join(self.config["processing_parameters"]["current_result"].replace("process", "raw"), 'diff0')
         diff_files = [f for f in os.listdir(diff_folder) if f.endswith('.base')]
         days = [f'D{f.split(".")[0]}' for f in sorted(diff_files)]
 
@@ -4365,7 +4316,7 @@ class StaMPSStep:
                     rowix[np.abs(rowix).astype(int) == chunk] = np.nan
                     colix[np.abs(colix).astype(int) == chunk] = np.nan
 
-        sio.savemat(f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/uw_nostats_ix.mat', {'rowix': rowix, 'colix': colix})
+        sio.savemat(f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/step6/uw_nostats_ix.mat', {'rowix': rowix, 'colix': colix})
         # else:
         #     no_stats_data = sio.loadmat(f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/uw_nostats_ix.mat', squeeze_me=True)
         #     rowix = no_stats_data['rowix']
@@ -4411,17 +4362,17 @@ class StaMPSStep:
 
         # Create SNAPHU configuration template (write once, reuse)
         snaphu_config_template = (
-            f"INFILE  {self.config['processing_parameters']['current_result']}/{self.patch_dir}/snaphu.in\n"
-            f"OUTFILE {self.config['processing_parameters']['current_result']}/{self.patch_dir}/snaphu.out\n"
-            f"COSTINFILE {self.config['processing_parameters']['current_result']}/{self.patch_dir}/snaphu.costinfile\n"
+            f"INFILE  {self.config['processing_parameters']['current_result']}/{self.patch_dir}/step6/snaphu.in\n"
+            f"OUTFILE {self.config['processing_parameters']['current_result']}/{self.patch_dir}/step6/snaphu.out\n"
+            f"COSTINFILE {self.config['processing_parameters']['current_result']}/{self.patch_dir}/step6/snaphu.costinfile\n"
             "STATCOSTMODE  DEFO\n"
             "INFILEFORMAT  COMPLEX_DATA\n"
             "OUTFILEFORMAT FLOAT_DATA\n"
             f"NPROC {self.config['computing_resources']['cpu']}\n"
-            f"LOGFILE {self.config['processing_parameters']['current_result']}/{self.patch_dir}/snaphu.log\n"
+            f"LOGFILE {self.config['processing_parameters']['current_result']}/{self.patch_dir}/step6/snaphu.log\n"
         )
         
-        snaphu_config_path = f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/snaphu.conf'
+        snaphu_config_path = f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/step6/snaphu.conf'
         Path(snaphu_config_path).write_text(snaphu_config_template)
         
         def nearest_index(vals, grid):
@@ -4546,7 +4497,7 @@ class StaMPSStep:
                     colcost[:, 0::4] = offgrid_col  # offset
 
                     # Write cost file
-                    with open(f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/snaphu.costinfile', 'wb') as fid:
+                    with open(f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/step6/snaphu.costinfile', 'wb') as fid:
                         fid.write(rowcost.astype(np.int16).tobytes())
                         fid.write(colcost.astype(np.int16).tobytes())
 
@@ -4573,7 +4524,7 @@ class StaMPSStep:
                             dpi=300, bbox_inches='tight')
                     plt.close()
 
-                    self._writecpx(f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/snaphu.in', ifgw)
+                    self._writecpx(f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/step6/snaphu.in', ifgw)
                     
                     # Execute SNAPHU with error handling
                     original_dir = os.getcwd()
@@ -4596,7 +4547,7 @@ class StaMPSStep:
                     finally:
                         os.chdir(original_dir)
                     # Read and process results
-                    output_file = f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/snaphu.out'
+                    output_file = f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/step6/snaphu.out'
                     if not os.path.exists(output_file):
                         raise FileNotFoundError(f"SNAPHU output file not found: {output_file}")
                         
@@ -4677,7 +4628,7 @@ class StaMPSStep:
             uw['ph_in_predef'] = uw['ph_in_predef'] + np.tile(meandiff, (n_ps, 1))
             ph_uw[predef_ix] = uw['ph_in_predef'][predef_ix]
 
-        sio.savemat(f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/uw_phaseuw.mat', {'ph_uw': ph_uw, 'msd': msd, 'lonlat': np.column_stack([ps_lons_v, ps_lats_v])})
+        sio.savemat(f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/step6/uw_phaseuw.mat', {'ph_uw': ph_uw, 'msd': msd, 'lonlat': np.column_stack([ps_lons_v, ps_lats_v])})
 
         return ph_uw, msd
     
@@ -4780,15 +4731,15 @@ class StaMPSStep:
         self._update_psver(2, self.patch_dir)
 
         # Load PS version
-        psname = os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'ps{self.psver}.mat')
-        rcname = os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'rc{self.psver}.mat')
-        pmname = os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'pm{self.psver}.mat')
-        bpname = os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'bp{self.psver}.mat')
+        psname = os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'step4/ps{self.psver}.mat')
+        rcname = os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'step5/rc{self.psver}.mat')
+        pmname = os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'step4/pm{self.psver}.mat')
+        bpname = os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'step4/bp{self.psver}.mat')
 
         if small_baseline_flag != 'y':
-            sclaname = f'scla_smooth{self.psver}'
-            apsname = f'tca{self.psver}'
-            phuwname = f'phuw{self.psver}.mat'
+            sclaname = f'step7/scla_smooth{self.psver}.mat'
+            apsname = f'step6/tca{self.psver}.mat'
+            phuwname = f'step5/phuw{self.psver}.mat'
 
         # Load PS data
         ps = sio.loadmat(psname)
@@ -4962,12 +4913,11 @@ class StaMPSStep:
         ph_uw[:, np.setdiff1d(np.arange(ps['n_ifg'][0][0]), unwrap_ifg_index)] = 0
 
         # Save results
-        uuw = sio.loadmat(os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'uw_phaseuw.mat'))
-        sio.savemat(os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, phuwname), {'ph_uw': ph_uw, 'msd': msd, 'lonlat': uuw['lonlat']})
+        uuw = sio.loadmat(os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'step6/uw_phaseuw.mat'))
+        sio.savemat(os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, phuwname.replace('step5', 'step6')), {'ph_uw': ph_uw, 'msd': msd, 'lonlat': uuw['lonlat']})
 
     def _aps_parms(self):
         """Set APS parameters to default values if not already set"""
-        parent_flag = 0
         self.aps_parmfile = os.path.join(self.config["processing_parameters"]["current_result"], "parms_aps.json")
         
         # Load existing parameters if file exists
@@ -5057,10 +5007,10 @@ class StaMPSStep:
             'drop_ifg_index': [],
             
             # File paths
-            'phuw_matfile': os.path.join(self.config["processing_parameters"]["current_result"], "PATCH_1", f'phuw{self.psver+1}.mat'),
-            'hgt_matfile': os.path.join(self.config["processing_parameters"]["current_result"], "PATCH_1", f'hgt{self.psver+1}.mat'),
-            'll_matfile': os.path.join(self.config["processing_parameters"]["current_result"], "PATCH_1", f'ps{self.psver+1}.mat'),
-            'bperp_matfile': os.path.join(self.config["processing_parameters"]["current_result"], "PATCH_1", f'ps{self.psver+1}.mat'),
+            'phuw_matfile': os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'step6/phuw{self.psver+1}.mat'),
+            'hgt_matfile': os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'step4/hgt{self.psver+1}.mat'),
+            'll_matfile': os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'step4/ps{self.psver+1}.mat'),
+            'bperp_matfile': os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'step4/ps{self.psver+1}.mat'),
         }
         
         # Update parameters with defaults if not already set
@@ -5090,16 +5040,16 @@ class StaMPSStep:
         save_path = os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir)
         
         # Load phase data
-        phuw_file = os.path.join(save_path, f'phuw{psver}.mat' if small_baseline_flag != 'y' else f'phuw_sb{psver}.mat')
+        phuw_file = os.path.join(save_path, f'step6/phuw{psver}.mat' if small_baseline_flag != 'y' else f'step5/phuw_sb{psver}.mat')
         phuw = sio.loadmat(phuw_file)['ph_uw']
         
         # Load lonlat data
-        ll_file = os.path.join(save_path, f'ps{psver}.mat')
+        ll_file = os.path.join(save_path, f'step4/ps{psver}.mat')
         ps_data = sio.loadmat(ll_file)
         lonlat = ps_data['lonlat'] if 'lonlat' in ps_data else None
         
         # Load height data
-        hgt_file = os.path.join(save_path, f'hgt{psver}.mat')
+        hgt_file = os.path.join(save_path, f'step4/hgt{psver}.mat')
         hgt = sio.loadmat(hgt_file)['hgt']
         
         # Initialize variables
@@ -5108,7 +5058,7 @@ class StaMPSStep:
             
         # Handle non-deforming area if specified
         if non_defo_flag == 'y':
-            non_defo_file = os.path.join(save_path, 'non_defo.mat')
+            non_defo_file = os.path.join(save_path, 'step6/non_defo.mat')
             if os.path.exists(non_defo_file):
                 non_defo = sio.loadmat(non_defo_file)
                 poly = non_defo['poly']
@@ -5126,7 +5076,7 @@ class StaMPSStep:
         # Correct for DEM error if specified
         if powerlaw_DEM_corr == 'y' and n_dates > 5:
             # Load perpendicular baseline information
-            bperp_file = os.path.join(save_path, f'bp{psver}.mat')
+            bperp_file = os.path.join(save_path, f'step4/bp{psver}.mat')
             bperp = sio.loadmat(bperp_file)['bperp']
             if bperp.shape[1] > 1:
                 bperp = bperp.T
@@ -5169,7 +5119,7 @@ class StaMPSStep:
             ph_tropo_linear[np.isnan(phuw[:, k]), k] = np.nan
             
         # Save the results
-        save_name = os.path.join(save_path, f'tca{psver}.mat' if small_baseline_flag != 'y' else f'tca_sb{psver}.mat')
+        save_name = os.path.join(save_path, f'step6/tca{psver}.mat' if small_baseline_flag != 'y' else f'step6/tca_sb{psver}.mat')
         sio.savemat(save_name, {'ph_tropo_linear': ph_tropo_linear})
             
     def _ps_deramp(self, ps, ph_all, degree=1):
@@ -5258,28 +5208,28 @@ class StaMPSStep:
             scla_drop_index = self.parms['sb_scla_drop_index']
             
         self.psver = 2
-        psname = os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'ps{self.psver}.mat')
-        bpname = os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'bp{self.psver}.mat')
-        meanvname = os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'mv{self.psver}.mat')
-        ifgstdname = os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'ifgstd{self.psver}.mat')
+        psname = os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'step4/ps{self.psver}.mat')
+        bpname = os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'step4/bp{self.psver}.mat')
+        meanvname = os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'step7/mv{self.psver}.mat')
+        ifgstdname = os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'step5/ifgstd{self.psver}.mat')
         
         if not use_small_baselines:
-            phuwname = os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'phuw{self.psver}.mat')
-            sclaname = os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'scla{self.psver}.mat')
-            apsname_old = os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'aps{self.psver}.mat')
-            apsname = os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'tca{self.psver}.mat')
+            phuwname = os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'step6/phuw{self.psver}.mat')
+            sclaname = os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'step5/scla{self.psver}.mat')
+            apsname_old = os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'step6/aps{self.psver}.mat')
+            apsname = os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'step6/tca{self.psver}.mat')
         else:
-            phuwname = os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'phuw_sb{self.psver}.mat')
-            sclaname = os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'scla_sb{self.psver}.mat')
-            apsname_old = os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'aps_sb{self.psver}.mat')
-            apsname = os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'tca_sb{self.psver}.mat')
+            phuwname = os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'step6/phuw_sb{self.psver}.mat')
+            sclaname = os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'step5/scla_sb{self.psver}.mat')
+            apsname_old = os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'step6/aps_sb{self.psver}.mat')
+            apsname = os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'step6/tca_sb{self.psver}.mat')
         
         if not use_small_baselines:
             if os.path.exists(meanvname):
                 os.unlink(meanvname)
 
         ps = sio.loadmat(psname)
-        if os.path.exists(os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'bp{self.psver}.mat')):
+        if os.path.exists(os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'step4/bp{self.psver}.mat')):
             bp = sio.loadmat(bpname)
         else:
             bperp = ps['bperp']
@@ -5381,29 +5331,29 @@ class StaMPSStep:
         else:
             C_ps_uw = np.zeros(ps["n_ps"][0][0])
 
-        oldscla = glob.glob(f"{sclaname}.mat")
+        oldscla = glob.glob(f"{self.config['processing_parameters']['current_result']}/{self.patch_dir}/step5/{sclaname}.mat")
         if oldscla:
             oldscla = oldscla[0]
             olddatenum = os.path.getmtime(oldscla)
             olddate = datetime.fromtimestamp(olddatenum).strftime('%Y%m%d_%H%M%S')
-            os.rename(sclaname, f'tmp_{os.path.basename(sclaname)[3:]}_{olddate}.mat')
+            os.rename(sclaname.replace('step5', 'step7'), f'tmp_{os.path.basename(sclaname)[3:]}_{olddate}.mat')
 
-        sio.savemat(sclaname, {'ph_scla': ph_scla, 'K_ps_uw': K_ps_uw, 
+        sio.savemat(sclaname.replace('step5', 'step7'), {'ph_scla': ph_scla, 'K_ps_uw': K_ps_uw, 
                             'C_ps_uw': C_ps_uw, 'ph_ramp': ph_ramp, 
                             'ifg_vcm': ifg_vcm})
 
     def _ps_smooth_scla(self, use_small_baselines=False):
         print("   -> Smoothing SCLA...")
         psver = 2
-        psname = os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'ps{psver}.mat')
-        bpname = os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'bp{psver}.mat')
+        psname = os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'step4/ps{psver}.mat')
+        bpname = os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'step4/bp{psver}.mat')
         
         if not use_small_baselines:
-            sclaname = os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'scla{psver}.mat')
-            sclasmoothname = os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'scla_smooth{psver}.mat')
+            sclaname = os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'step7/scla{psver}.mat')
+            sclasmoothname = os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'step7/scla_smooth{psver}.mat')
         else:
-            sclaname = os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'scla_sb{psver}.mat')
-            sclasmoothname = os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'scla_smooth_sb{psver}.mat')
+            sclaname = os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'step7/scla_sb{psver}.mat')
+            sclasmoothname = os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'step7/scla_smooth_sb{psver}.mat')
 
         ps = sio.loadmat(psname)
         scla = sio.loadmat(sclaname)
@@ -5479,8 +5429,8 @@ class StaMPSStep:
         small_baseline_flag = self.parms['small_baseline_flag']
 
         # Load data files
-        ps = sio.loadmat(os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'ps{psver}.mat'))
-        uw = sio.loadmat(os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'phuw{psver}.mat'))
+        ps = sio.loadmat(os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'step4/ps{psver}.mat'))
+        uw = sio.loadmat(os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'step6/phuw{psver}.mat'))
 
         if small_baseline_flag == 'y':
             unwrap_ifg_index = np.arange(ps['n_image'][0][0])
@@ -5494,7 +5444,7 @@ class StaMPSStep:
 
         ph_all = uw['ph_uw'][:,unwrap_ifg_index].astype('float32')
         
-        sclaname = os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'scla{psver}.mat')
+        sclaname = os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'step7/scla{psver}.mat')
         if os.path.exists(sclaname):
             scla = sio.loadmat(sclaname)
             ph_all = ph_all - scla['ph_scla'][:,unwrap_ifg_index].astype('float32')
@@ -5540,7 +5490,7 @@ class StaMPSStep:
                 ph_all[:,i3] = ph_all[:,i3] - ph_this_ramp
                 ph_ramp[:,i] = ph_this_ramp
 
-            scnname = os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'scn{psver}.mat')
+            scnname = os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'step8/scn{psver}.mat')
             sio.savemat(scnname, {'ph_ramp': ph_ramp})
 
         # Smooth in time using gaussian moving window
@@ -5625,7 +5575,7 @@ class StaMPSStep:
         ph_scn_slave[:,unwrap_ifg_index] = ph_scn
         ph_scn_slave[:,master_ix] = 0
 
-        scnname = os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'scn{psver}.mat')
+        scnname = os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'step8/scn{psver}.mat')
         sio.savemat(scnname, {'ph_scn_slave': ph_scn_slave, 'ph_hpt': ph_hpt, 'ph_ramp': ph_ramp})
 
     def _ps_setref(self, ps2):
@@ -5644,12 +5594,12 @@ class StaMPSStep:
         if ps2 is None:
             psver = 2
             psname = os.path.join(self.config["processing_parameters"]["current_result"], 
-                                self.patch_dir, f'ps{psver}.mat')
+                                self.patch_dir, f'step4/ps{psver}.mat')
             ps2 = sio.loadmat(psname)
         else:
             psver = 2
             psname = os.path.join(self.config["processing_parameters"]["current_result"], 
-                                self.patch_dir, f'ps{psver}.mat')
+                                self.patch_dir, f'step4/ps{psver}.mat')
             ps_temp = sio.loadmat(psname)
             ps2['ll0'] = ps_temp['ll0']
             ps2['n_ps'] = ps2['lonlat'].shape[0]
@@ -5696,9 +5646,9 @@ class StaMPSStep:
             Processed phase data and figure name
         """
         psver = 2
-        scla = sio.loadmat(os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'scla{psver}.mat'))
-        aps = sio.loadmat(os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'tca{psver}.mat'))
-        ps = sio.loadmat(os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'ps{psver}.mat'))
+        scla = sio.loadmat(os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'step7/scla{psver}.mat'))
+        aps = sio.loadmat(os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'step6/tca{psver}.mat'))
+        ps = sio.loadmat(os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'step4/ps{psver}.mat'))
         
         # Get APS correction and figure name
         aps_corr, fig_name_tca, aps_flag = self._ps_plot_tca(aps, self.parms["tropo_method"])
@@ -5719,10 +5669,10 @@ class StaMPSStep:
         ph_uw = ph_uw[:, unwrap_ifg_index]
         ph_uw = ph_uw - np.tile(np.nanmean(ph_uw[ref_ps,:],1), (ph_uw.shape[1], 1)).T
 
-        if not os.path.exists(os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'ifg_std{self.psver}.mat')):
+        if not os.path.exists(os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'step5/ifg_std{self.psver}.mat')):
             sm_cov = np.eye(len(unwrap_ifg_index))
         else:
-            ifg_std = sio.loadmat(os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'ifg_std{self.psver}.mat'))['ifg_std']
+            ifg_std = sio.loadmat(os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'step5/ifg_std{self.psver}.mat'))['ifg_std']
             if 'ifg_std' in ifg_std:
                 ifg_std = (ifg_std['ifg_std'] * np.pi/180)**2
                 sm_cov = np.diag(ifg_std(unwrap_ifg_index))
@@ -5739,11 +5689,11 @@ class StaMPSStep:
         v_dao = m[:, 0]*365.25
         # Save v_dao to ph_disp in ps_plot_v-dao.mat
         sio.savemat(os.path.join(self.config["processing_parameters"]["current_result"], 
-                                self.patch_dir, 'ps_plot_v-dao.mat'), 
+                                self.patch_dir, 'step7/ps_plot_v-dao.mat'), 
                    {'ph_disp': v_dao})
         # Save ph_uw to ph_mm in ps_plot_ts_v-dao.mat
         sio.savemat(os.path.join(self.config["processing_parameters"]["current_result"],
-                                self.patch_dir, 'ps_plot_ts_v-dao.mat'),
+                                self.patch_dir, 'step7/ps_plot_ts_v-dao.mat'),
                    {'ph_mm': disp,
                     'day': ps['day'][0][unwrap_ifg_index]-ps['day'][0][ps['master_ix'][0][0]]})
         
@@ -5841,7 +5791,7 @@ class StaMPSStep:
         if self.start_step <= 6 and self.end_step >= 6:
             if aps_flag:
                 try:
-                    os.remove(os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'scla_smooth2.mat'))
+                    os.remove(os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'step7/scla_smooth2.mat'))
                 except:
                     pass
             self._ps_unwrap()
@@ -5859,10 +5809,10 @@ class StaMPSStep:
                 self._ps_smooth_scla()
 
         psver = 2
-        uw = sio.loadmat(os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'phuw{psver}.mat'))
-        ps = sio.loadmat(os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'ps{psver}.mat'))
+        uw = sio.loadmat(os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'step6/phuw{psver}.mat'))
+        ps = sio.loadmat(os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'step4/ps{psver}.mat'))
         
-        uuw = sio.loadmat(os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'uw_phaseuw.mat'))
+        uuw = sio.loadmat(os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'step6/uw_phaseuw.mat'))
         lonlat = uuw['lonlat']
         v_dao, fig_name = self._ps_plot_v_dao(uw['ph_uw'])
 
@@ -5907,14 +5857,16 @@ class StaMPSStep:
         # Process each patch
         if self.stamps_PART1_flag:
             for patch_dir in self.patch_dirs:
-                if patch_dir != self.config["processing_parameters"]["current_result"]:
+                if patch_dir != self.current_result:
                     self.patch_dir = patch_dir
+                for key in self.control_flow.keys():
+                    os.makedirs(os.path.join(self.current_result, patch_dir, f'step{key}'), exist_ok=True)
                 
-                os.makedirs(os.path.join(self.config["processing_parameters"]["current_result"], patch_dir, 'img_results'), exist_ok=True)
+                os.makedirs(os.path.join(self.current_result, patch_dir, 'img_results'), exist_ok=True)
                 
                 # Initialize or load no_ps_info.mat
                 self._initialize_ps_info()
-                if not os.path.exists(os.path.join(self.config["processing_parameters"]["current_result"], patch_dir, 'img_results', '0_mean_amp.png')):
+                if not os.path.exists(os.path.join(self.current_result, patch_dir, 'img_results', '0_mean_amp.png')):
                     self._initial_plot()
 
                 if self.start_step == 0:
@@ -5923,14 +5875,14 @@ class StaMPSStep:
                     # Step 3 find a ps_select file
                     # Step 2 find a pm file
                     # Step 1 find a ps file
-                    if os.path.exists(os.path.join(self.config["processing_parameters"]["current_result"], patch_dir, 'weed1.mat')):
+                    if os.path.exists(os.path.join(self.current_result, patch_dir, 'step4/weed1.mat')):
                         self.start_step = 5
                         self._update_psver(2, self.patch_dir)
-                    elif os.path.exists(os.path.join(self.config["processing_parameters"]["current_result"], patch_dir, 'select1.mat')):
+                    elif os.path.exists(os.path.join(self.current_result, patch_dir, 'step3/select1.mat')):
                         self.start_step = 4
-                    elif os.path.exists(os.path.join(self.config["processing_parameters"]["current_result"], patch_dir, 'pm1.mat')):
+                    elif os.path.exists(os.path.join(self.current_result, patch_dir, 'step1/pm1.mat')):
                         self.start_step = 3
-                    elif os.path.exists(os.path.join(self.config["processing_parameters"]["current_result"], patch_dir, 'ps1.mat')):
+                    elif os.path.exists(os.path.join(self.current_result, patch_dir, 'step41/ps1.mat')):
                         self.start_step = 2
                     else:
                         self.start_step = 1
@@ -5950,13 +5902,15 @@ class StaMPSStep:
             if len(self.patch_dirs) > 1:
                 for patch_dir in self.patch_dirs:
                     self.patch_dir = patch_dir
+                    for key in self.control_flow.keys():
+                        os.makedirs(os.path.join(self.current_result, patch_dir, f'step{key}'), exist_ok=True)
                     if patches_flag:
                         # Create new patch list file
-                        with open(f'{self.config["processing_parameters"]["current_result"]}/patch.list_new', 'w') as f:
+                        with open(f'{self.current_result.replace("process", "input")}/patch.list_new', 'w') as f:
                             # Process patches in reverse order
                             for patch_dir in reversed(self.patch_dirs):
                                 # Check PS information file
-                                ps_info_file = os.path.join(self.config["processing_parameters"]["current_result"], patch_dir, 'no_ps_info.mat')
+                                ps_info_file = os.path.join(self.current_result, patch_dir, 'no_ps_info.mat')
                                 
                                 # Assume to keep patch by default for backward compatibility
                                 keep_patch = True
@@ -5970,13 +5924,13 @@ class StaMPSStep:
                                     f.write(f"{patch_dir}\n")
                         
                         # Update patch list files
-                        if os.path.exists(os.path.join(self.config["processing_parameters"]["current_result"], 'patch.list')):
-                            if os.path.exists(os.path.join(self.config["processing_parameters"]["current_result"], 'patch.list_old')):
-                                os.remove(os.path.join(self.config["processing_parameters"]["current_result"], 'patch.list_old'))
+                        if os.path.exists(os.path.join(self.current_result.replace("process", "input"), 'patch.list')):
+                            if os.path.exists(os.path.join(self.current_result.replace("process", "input"), 'patch.list_old')):
+                                os.remove(os.path.join(self.current_result.replace("process", "input"), 'patch.list_old'))
                             time.sleep(1)
-                            os.rename(os.path.join(self.config["processing_parameters"]["current_result"], 'patch.list'), os.path.join(self.config["processing_parameters"]["current_result"], 'patch.list_old'))
+                            os.rename(os.path.join(self.current_result.replace("process", "input"), 'patch.list'), os.path.join(self.current_result.replace("process", "input"), 'patch.list_old'))
                         time.sleep(1)
-                        os.rename(os.path.join(self.config["processing_parameters"]["current_result"], 'patch.list_new'), os.path.join(self.config["processing_parameters"]["current_result"], 'patch.list'))
+                        os.rename(os.path.join(self.current_result.replace("process", "input"), 'patch.list_new'), os.path.join(self.current_result.replace("process", "input"), 'patch.list'))
 
                     for step in range(5, self.end_step + 1):
                         if step == 6:
@@ -5986,8 +5940,8 @@ class StaMPSStep:
             else:
                 self.patch_dir = "PATCH_1"
                 # Create new patch list file
-                with open(f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/patch.list_new', 'w') as f:
-                    ps_info_file = os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, 'no_ps_info.mat')
+                with open(f'{self.current_result.replace("process", "input")}/patch.list_new', 'w') as f:
+                    ps_info_file = os.path.join(self.current_result, self.patch_dir, 'no_ps_info.mat')
                     keep_patch = True
                     if os.path.exists(ps_info_file):
                         ps_info = sio.loadmat(ps_info_file)
@@ -5999,13 +5953,13 @@ class StaMPSStep:
                         f.write(f"{self.patch_dir}\n")
                     
                 # Update patch list files
-                if os.path.exists(os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, 'patch.list')):
-                    if os.path.exists(os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, 'patch.list_old')):
-                        os.remove(os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, 'patch.list_old'))
+                if os.path.exists(os.path.join(self.current_result.replace("process", "input"), 'patch.list')):
+                    if os.path.exists(os.path.join(self.current_result.replace("process", "input"), 'patch.list_old')):
+                        os.remove(os.path.join(self.current_result.replace("process", "input"), 'patch.list_old'))
                     time.sleep(1)
-                    os.rename(os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, 'patch.list'), os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, 'patch.list_old'))
+                    os.rename(os.path.join(self.current_result.replace("process", "input"), 'patch.list'), os.path.join(self.current_result.replace("process", "input"), 'patch.list_old'))
                 time.sleep(1)
-                os.rename(os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, 'patch.list_new'), os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, 'patch.list'))
+                os.rename(os.path.join(self.current_result.replace("process", "input"), 'patch.list_new'), os.path.join(self.current_result.replace("process", "input"), 'patch.list'))
 
                 for step in range(self.start_step, self.end_step + 1):
                     if step == 6:
@@ -6040,16 +5994,16 @@ def run_normal():
     parms.load()
     stamps_step = StaMPSStep(parms)
     
-    stamps_step.run(1, 1)
-    stamps_step.run(2, 2)
-    stamps_step.run(3, 3, plot_flag=False)
-    stamps_step.run(4, 4)
-    stamps_step.run(5, 5, False)
-    stamps_step.run(6, 6, True, aps_flag=True)
+    # stamps_step.run(1, 1)
+    # stamps_step.run(2, 2)
+    # stamps_step.run(3, 3, plot_flag=False)
+    # stamps_step.run(4, 4)
+    # stamps_step.run(5, 5, False)
+    # stamps_step.run(6, 6, True, aps_flag=True)
     stamps_step.run(7, 7, False)
-    stamps_step.run(6, 6, True)
-    stamps_step.run(7, 7, True)
-    stamps_step.run(8, 8, True)
+    # stamps_step.run(6, 6, True)
+    # stamps_step.run(7, 7, True)
+    # stamps_step.run(8, 8, True)
 
 if __name__ == "__main__":
     run_normal()

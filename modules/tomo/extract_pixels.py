@@ -148,12 +148,12 @@ class MTExtractCands:
             
             # Process candidates
             if docands:
-                if os.path.exists(f"{self.work_dir}/selsbc.in"):
+                if os.path.exists(f"{self.work_dir}/input/selsbc.in"):
                     # Select SB candidates
                     cmd = [
                         str(self.selsbc_path).replace('\\', '/'),
-                        f"{self.work_dir}/selsbc.in",
-                        "patch.in",
+                        f"{self.work_dir}/input/selsbc.in",
+                        f"{self.work_dir}/input/patch.in",
                         "pscands.1.ij",
                         "pscands.1.da",
                         "mean_amp.flt",
@@ -166,8 +166,8 @@ class MTExtractCands:
                     # Select PS candidates
                     cmd = [
                         str(self.selpsc_path).replace('\\', '/'),
-                        f"{self.work_dir}/selpsc.in",
-                        "patch.in",
+                        f"{self.work_dir}/input/selpsc.in",
+                        f"{self.work_dir}/input/patch.in",
                         "pscands.1.ij",
                         "pscands.1.da",
                         "mean_amp.flt",
@@ -178,49 +178,22 @@ class MTExtractCands:
                         cmd.append(maskfile)
                         
                 with open(self.log_file, 'a') as log:
-                    log.write(f"\n=== Processing {patch} with {'selsbc_patch' if os.path.exists(f'{self.work_dir}/selsbc.in') else 'selpsc_patch'} ===\n")
+                    log.write(f"\n=== Processing {patch} with {'selsbc_patch' if os.path.exists(f'{self.work_dir}/input/selsbc.in') else 'selpsc_patch'} ===\n")
                     subprocess.run(' '.join(cmd), shell=True, stdout=log, stderr=log)
                     
             # Process lon/lat
             if dolonlat:
-                # cmd = [
-                #     str(self.psclonlat).replace('\\', '/'),
-                #     f"{self.work_dir}/psclonlat.in",
-                #     "pscands.1.ij",
-                #     "pscands.1.ll"
-                # ]
-                # with open(self.log_file, 'a') as log:
-                #     log.write(f"\n=== Processing {patch} with psclonlat ===\n")
-                #     subprocess.run(' '.join(cmd), shell=True, stdout=log, stderr=log)
-                pslonlat = PSLonLat(f"{self.work_dir}/psclonlat.in", "pscands.1.ij", "pscands.1.ll", self.log_file)
+                pslonlat = PSLonLat(f"{self.work_dir}/input/psclonlat.in", "pscands.1.ij", "pscands.1.ll", self.log_file)
                 pslonlat.run()
                     
             # Process DEM
             if dodem:
-                # cmd = [
-                #     str(self.pscdem).replace('\\', '/'),
-                #     f"{self.work_dir}/pscdem.in",
-                #     "pscands.1.ij",
-                #     "pscands.1.hgt"
-                # ]
-                # with open(self.log_file, 'a') as log:
-                #     log.write(f"\n=== Processing {patch} with pscdem ===\n")
-                #     subprocess.run(' '.join(cmd), shell=True, stdout=log, stderr=log)
-                pscdem = PSCDEM(f"{self.work_dir}/pscdem.in", "pscands.1.ij", "pscands.1.hgt", log_file=self.log_file)
+                pscdem = PSCDEM(f"{self.work_dir}/input/pscdem.in", "pscands.1.ij", "pscands.1.hgt", log_file=self.log_file)
                 pscdem.run()
                     
             # Process phase
             if dophase:
-                # cmd = [
-                #     str(self.pscphase).replace('\\', '/'),
-                #     f"{self.work_dir}/pscphase.in",
-                #     "pscands.1.ij",
-                #     "pscands.1.ph"
-                # ]
-                # with open(self.log_file, 'a') as log:
-                #     log.write(f"\n=== Processing {patch} with pscphase ===\n")
-                #     subprocess.run(' '.join(cmd), shell=True, stdout=log, stderr=log)
-                pscphase = PSCPhase(f"{self.work_dir}/pscphase.in", "pscands.1.ij", "pscands.1.ph", self.log_file)
+                pscphase = PSCPhase(f"{self.work_dir}/input/pscphase.in", "pscands.1.ij", "pscands.1.ph", self.log_file)
                 pscphase.run()
             os.chdir("..")        
             return True
@@ -239,10 +212,10 @@ class MTExtractCands:
             bool: True if all processing succeeded, False otherwise
         """
         # Read patch list
-        patch_list_file = f"{self.work_dir}/patch.list"
+        patch_list_file = f"{self.work_dir}/input/patch.list"
         try:
             with open(patch_list_file, 'r') as f:
-                patches = [f"{str(self.work_dir)}/{line.strip()}" for line in f if line.strip()]
+                patches = [f"{str(self.work_dir)}/process/{line.strip()}" for line in f if line.strip()]
         except FileNotFoundError:
             self.logger.error(f"Patch list file {patch_list_file} not found")
             return False
@@ -337,7 +310,7 @@ if __name__ == "__main__":
         "patch_list",
         type=str,
         nargs="?",
-        default="patch.list",
+        default="input/patch.list",
         help="Path to patch list file"
     )
     parser.add_argument(

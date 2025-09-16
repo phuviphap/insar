@@ -3,6 +3,7 @@
     "BBOX": [],
     "DIRECTION": "DESCENDING",
     "FRAME": null,
+    "IW1": null,
     "MAX_DATE": null,
     "DOWNLOAD_RANGE": [null, null],
     "REEST": 1,
@@ -31,6 +32,6 @@
     "unwrap_time_win": 30,
     "unwrap_gold_n_win": 8,
     "scla_deramp": "y",
-    "subtr_tropo": "y",
+    "subtr_tropo": "n",
     "scn_time_win": 30
 } 

@@ -184,7 +184,7 @@ class Parms:
         
     def save(self):
         """Save parameters to file"""
-        parmfile = Path(self.work_dir) / 'parms.json'
+        parmfile = Path(self.work_dir) / 'process/parms.json'
         
         try:
             # Convert datetime to string for JSON serialization

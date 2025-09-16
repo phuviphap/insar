@@ -59,6 +59,7 @@ class StaMPSExporter:
         else:
             self.outputexportfolder = f"{self.config['project_definition']['stamp_folder']}{self.project_result}INSAR_{tail[:8]}_{self.core}_v1"
 
+        self.outputexportfolder = os.path.join(self.outputexportfolder, "raw")
         os.makedirs(self.outputexportfolder, exist_ok=True)
 
     def _setup_logging(self):

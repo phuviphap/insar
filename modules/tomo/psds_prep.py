@@ -67,15 +67,17 @@ class PSDS_Prep:
         self.width = None
         self.length = None
         self.rsc_file = None
+
+        os.makedirs(self.work_dir / "input", exist_ok=True)
         
     def find_rsc_file(self):
         """Find the RSC file based on processing type"""
         if self.sb_flag:
-            rsc_files = list(self.data_dir.glob(f"SMALL_BASELINES/*/{self.master_date}.*slc.par"))
+            rsc_files = list(self.data_dir.glob(f"raw/SMALL_BASELINES/*/{self.master_date}.*slc.par"))
             if rsc_files:
                 self.rsc_file = str(rsc_files[-1]).replace('\\', '/')
         else:
-            rsc_files = list(self.data_dir.glob(f"*slc/{self.master_date}.*slc.par"))
+            rsc_files = list(self.data_dir.glob(f"raw/*slc/{self.master_date}.*slc.par"))
             if rsc_files:
                 self.rsc_file = str(rsc_files[0]).replace('\\', '/')
                 
@@ -96,17 +98,18 @@ class PSDS_Prep:
             
     def create_patches(self):
         """Create patch directories and configuration files"""
+        os.makedirs(self.work_dir / "process", exist_ok=True)
         width_p = self.width // self.rg_patches
         length_p = self.length // self.az_patches
         
         # Remove existing patch directories
-        for patch_dir in self.work_dir.glob("PATCH_*"):
+        for patch_dir in self.work_dir.glob("process/PATCH_*"):
             if patch_dir.is_dir():
                 import shutil
                 shutil.rmtree(patch_dir)
                 
         # Create patch list file
-        with open(self.work_dir / "patch.list", 'w') as f:
+        with open(self.work_dir / "input/patch.list", 'w') as f:
             pass
             
         patch_num = 0
@@ -126,28 +129,28 @@ class PSDS_Prep:
                 end_az = min(self.length, end_az1 + self.az_overlap)
                 
                 # Create patch directory
-                patch_dir = self.work_dir / f"PATCH_{patch_num}"
+                patch_dir = self.work_dir / f"process/PATCH_{patch_num}"
                 patch_dir.mkdir(exist_ok=True)
                 
                 # Write patch configuration files
-                with open(patch_dir / "patch.in", 'w') as f:
+                with open(self.work_dir / "input" / "patch.in", 'w') as f:
                     f.write(f"{start_rg}\n{end_rg}\n{start_az}\n{end_az}\n")
                     
-                with open(patch_dir / "patch_noover.in", 'w') as f:
+                with open(self.work_dir / "input" / "patch_noover.in", 'w') as f:
                     f.write(f"{start_rg1}\n{end_rg1}\n{start_az1}\n{end_az1}\n")
                     
-                with open(self.work_dir / "patch.list", 'a') as f:
+                with open(self.work_dir / "input" / "patch.list", 'a') as f:
                     f.write(f"PATCH_{patch_num}\n")
                     
     def prepare_psds_files(self):
         """Prepare PSDs files for processing"""
         # Write width to pscphase.in
-        with open(self.work_dir / "pscphase.in", 'w') as f:
+        with open(self.work_dir / "input" / "pscphase.in", 'w') as f:
             f.write(f"{self.width}\n")
             if self.sb_flag:
-                psds_files = list(self.data_dir.glob("SMALL_BASELINES/*/*.psds"))
+                psds_files = list(self.data_dir.glob("raw/SMALL_BASELINES/*/*.psds"))
             else:
-                psds_files = list(self.data_dir.glob("diff0/*.psds"))
+                psds_files = list(self.data_dir.glob("raw/diff0/*.psds"))
             psds_files = list(sorted(psds_files, key = lambda x: int(x.stem.split('_')[-1])))
             for psds_file in psds_files:
                 psds_file = str(psds_file).replace('\\', '/')
@@ -157,18 +160,18 @@ class PSDS_Prep:
                     f.write("    "+psds_file+"\n")
                 
         # Write width to pscdem.in
-        with open(self.work_dir / "pscdem.in", 'w') as f:
+        with open(self.work_dir / "input" / "pscdem.in", 'w') as f:
             f.write(f"{self.width}\n")
-            dem_files = list(self.data_dir.glob("geo/*dem.rdc"))
+            dem_files = list(self.data_dir.glob("raw/geo/*dem.rdc"))
             for dem_file in dem_files:
                 dem_file = str(dem_file).replace('\\', '/')
                 f.write(f"{dem_file}\n")
 
         # Write width to psclonlat.in
-        with open(self.work_dir / "psclonlat.in", 'w') as f:
+        with open(self.work_dir / "input" / "psclonlat.in", 'w') as f:
             f.write(f"{self.width}\n")
-            lon_files = list(self.data_dir.glob("geo/*.lon"))
-            lat_files = list(self.data_dir.glob("geo/*.lat"))
+            lon_files = list(self.data_dir.glob("raw/geo/*.lon"))
+            lat_files = list(self.data_dir.glob("raw/geo/*.lat"))
             for lon_file in lon_files:
                 lon_file = str(lon_file).replace('\\', '/')
                 f.write(f"{lon_file}\n")
@@ -185,7 +188,7 @@ class PSDS_Prep:
         self.get_dimensions()
         
         # Write processor type
-        with open(self.work_dir / "processor.txt", 'w') as f:
+        with open(self.work_dir / "input" / "processor.txt", 'w') as f:
             f.write("snap\n")
 
         # Write initial parameters
@@ -193,14 +196,14 @@ class PSDS_Prep:
         parms.initialize()
 
         # Calibrate amplitudes
-        selfile = self.work_dir / "selsbc.in" if self.sb_flag else self.work_dir / "selpsc.in"
+        selfile = self.work_dir / "input" / "selsbc.in" if self.sb_flag else self.work_dir / "input" / "selpsc.in"
         if os.path.exists(selfile):
             os.remove(selfile)
-        with open(self.work_dir / "calamp.in", 'w') as f:
-            for file in glob.glob(f"{self.data_dir}/*slc/*.psar"):
+        with open(self.work_dir / "input" / "calamp.in", 'w') as f:
+            for file in glob.glob(f"{self.data_dir}/raw/*slc/*.psar"):
                 file = file.replace('\\', '/')
                 f.write(f"{file}\n")
-        command = f"{self.calamp_path} {self.work_dir}/calamp.in {self.width} {self.work_dir}/calamp.out f 1 {self.maskfile}"
+        command = f"{self.calamp_path} {self.work_dir}/input/calamp.in {self.width} {self.work_dir}/input/calamp.out f 1 {self.maskfile}"
         
         # Run calamp and log its output
         with open(self.log_file, 'w') as log:
@@ -237,21 +240,21 @@ class PSDS_Prep:
                 sys.exit(1)
             
         # Write dimensions to files
-        with open(self.work_dir / "width.txt", 'w') as f:
+        with open(self.work_dir / "input/width.txt", 'w') as f:
             f.write(f"{self.width}\n")
-        with open(self.work_dir / "len.txt", 'w') as f:
+        with open(self.work_dir / "input/len.txt", 'w') as f:
             f.write(f"{self.length}\n")
-        with open(self.work_dir / "rsc.txt", 'w') as f:
+        with open(self.work_dir / "input/rsc.txt", 'w') as f:
             f.write(f"{self.rsc_file}\n")
         with open(self.work_dir / selfile, 'w') as f:
             f.write(f"{self.da_thresh}\n")
             f.write(f"{self.width}\n")
-            with open(self.work_dir / "calamp.out", 'r') as f2:
+            with open(self.work_dir / "input/calamp.out", 'r') as f2:
                 for line in f2.readlines():
                     if platform.system() == "Linux":
                         f.write(line)
                     else:
-                        f.write("      " + line)
+                        f.write("         " + line)
             
         self.create_patches()
         self.prepare_psds_files()
