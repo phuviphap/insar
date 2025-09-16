@@ -184,6 +184,7 @@ class Parms:
         
     def save(self):
         """Save parameters to file"""
+        os.makedirs(Path(self.work_dir) / 'process', exist_ok=True)
         parmfile = Path(self.work_dir) / 'process/parms.json'
         
         try:
@@ -208,7 +209,7 @@ class Parms:
             
     def load(self):
         """Load parameters from file"""
-        parmfile = Path(self.work_dir) / 'parms.json'
+        parmfile = Path(self.work_dir) / 'process/parms.json'
         
         if parmfile.exists():
             try:
