@@ -37,6 +37,7 @@ class StaMPSEXE:
         config_path = os.path.join(os.path.dirname(__file__), 'config', 'config.json')
         self.config_parser = ConfigParser(config_path)
         self.config = self.config_parser.get_project_config(self.project_name)
+        self.config['processing_parameters']['current_result'] = self.config['processing_parameters']['current_result'] + '/process'
         
         # Set attributes from config
         for section, values in self.config.items():
@@ -59,8 +60,8 @@ class StaMPSEXE:
     def _load_rslcpar(self):
         parms = Parms(self.project_name)
         parms.load()
-        master_date = self.config['processing_parameters']['current_result'].split('/')[-1].split('_')[1]
-        with open(os.path.join(self.config['processing_parameters']['current_result'], f'rslc/{master_date}.rslc.par'), 'r') as file:
+        master_date = os.path.basename(self.config['processing_parameters']['current_result'].replace('/process', '')).split('_')[1]
+        with open(os.path.join(self.config['processing_parameters']['current_result'].replace('process', 'raw'), f'rslc/{master_date}.rslc.par'), 'r') as file:
             for line in file.readlines():
                 line = line.strip().split('\t')
                 if line[0].startswith('range_pixel_spacing'):
@@ -257,8 +258,8 @@ class StaMPSEXE:
         rs = parms.get('sar_to_earth_center')
         lambda_val = parms.get('lambda')
         
-        ij = sio.loadmat(os.path.join(self.config["processing_parameters"]["current_result"], identity, 'ps2.mat'))['ij']
-        K_ps_uw = sio.loadmat(os.path.join(self.config["processing_parameters"]["current_result"], identity, 'scla2.mat'))['K_ps_uw']
+        ij = sio.loadmat(os.path.join(self.config["processing_parameters"]["current_result"], identity, 'step4/ps2.mat'))['ij']
+        K_ps_uw = sio.loadmat(os.path.join(self.config["processing_parameters"]["current_result"], identity, 'step7/scla2.mat'))['K_ps_uw']
         
         range_pixel = ij[:, 2].reshape(-1, 1)
         del ij
@@ -268,12 +269,12 @@ class StaMPSEXE:
         self.dem_err = self.dem_err.reshape(-1, 1)
         
         # Save result
-        sio.savemat(os.path.join(self.config["processing_parameters"]["current_result"], identity, 'dem_err.mat'), {"dem_err": self.dem_err})
+        sio.savemat(os.path.join(self.config["processing_parameters"]["current_result"], identity, 'step8/dem_err.mat'), {"dem_err": self.dem_err})
         
     def ps_lonlat_err(self, identity):
         parms = Parms(self.project_name)
         parms.load()
-        la = sio.loadmat(os.path.join(self.config["processing_parameters"]["current_result"], identity, 'la2.mat'))['la']
+        la = sio.loadmat(os.path.join(self.config["processing_parameters"]["current_result"], identity, 'step4/la2.mat'))['la']
         heading = parms.get('heading')
         re = parms.get('earth_radius_below_sensor')
         theta = (180 - heading) * np.pi / 180
@@ -282,21 +283,21 @@ class StaMPSEXE:
         Dlon = np.arccos(1 - (Dx**2) / (2 * re**2)) * 180 / np.pi
         Dlat = np.arccos(1 - (Dy**2) / (2 * re**2)) * 180 / np.pi
         self.lonlat_err = np.array([Dlon, Dlat])
-        sio.savemat(os.path.join(self.config["processing_parameters"]["current_result"], identity, 'lonlat_err.mat'), {"lonlat_err": self.lonlat_err})
+        sio.savemat(os.path.join(self.config["processing_parameters"]["current_result"], identity, 'step8/lonlat_err.mat'), {"lonlat_err": self.lonlat_err})
 
     def ps_export_gis(self, csv_filename, shapefile_name, lon_rg=None, lat_rg=None, ortho=None, identity=None):
         if not os.path.exists("data/geom/"):
             os.makedirs("data/geom/")
         # Load necessary data
-        ph_disp = sio.loadmat(os.path.join(self.config["processing_parameters"]["current_result"], identity, 'ps_plot_v-dao.mat'))['ph_disp'].flatten()
-        ts_data = sio.loadmat(os.path.join(self.config["processing_parameters"]["current_result"], identity, 'ps_plot_ts_v-dao.mat'))
+        ph_disp = sio.loadmat(os.path.join(self.config["processing_parameters"]["current_result"], identity, 'step7/ps_plot_v-dao.mat'))['ph_disp'].flatten()
+        ts_data = sio.loadmat(os.path.join(self.config["processing_parameters"]["current_result"], identity, 'step7/ps_plot_ts_v-dao.mat'))
         ph_mm = ts_data['ph_mm']
-        ps2_data = sio.loadmat(os.path.join(self.config["processing_parameters"]["current_result"], identity, 'ps2.mat'))
+        ps2_data = sio.loadmat(os.path.join(self.config["processing_parameters"]["current_result"], identity, 'step4/ps2.mat'))
         lonlat = ps2_data['lonlat']
         ll0 = ps2_data['ll0']
         xy = ps2_data['xy']
-        coh_ps = sio.loadmat(os.path.join(self.config["processing_parameters"]["current_result"], identity, 'pm2.mat'))['coh_ps'].flatten()
-        hgt = sio.loadmat(os.path.join(self.config["processing_parameters"]["current_result"], identity, 'hgt2.mat'))['hgt'].flatten()
+        coh_ps = sio.loadmat(os.path.join(self.config["processing_parameters"]["current_result"], identity, 'step4/pm2.mat'))['coh_ps'].flatten()
+        hgt = sio.loadmat(os.path.join(self.config["processing_parameters"]["current_result"], identity, 'step4/hgt2.mat'))['hgt'].flatten()
         ph_mm = np.hstack((ph_mm[:, :ps2_data["master_ix"][0][0]], np.zeros((ph_mm.shape[0], 1)), ph_mm[:, ps2_data["master_ix"][0][0]:]))
         
         # Filter data based on region of interest
@@ -320,7 +321,7 @@ class StaMPSEXE:
         hgt = [round(float(x), 8) for x in hgt]
         coh = [round(float(x), 8) for x in coh_ps]
         vlos = [round(float(x), 8) for x in ph_disp]
-        rslc_folder = os.path.join(self.config["processing_parameters"]["current_result"], 'rslc')
+        rslc_folder = os.path.join(self.config["processing_parameters"]["current_result"].replace('process', 'raw'), 'rslc')
         rslc_files = [f for f in os.listdir(rslc_folder) if f.endswith('.rslc')]
         days = [f'D{f.split(".")[0]}' for f in sorted(rslc_files)]
         

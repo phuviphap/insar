@@ -4736,10 +4736,9 @@ class StaMPSStep:
         pmname = os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'step4/pm{self.psver}.mat')
         bpname = os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'step4/bp{self.psver}.mat')
 
-        if small_baseline_flag != 'y':
-            sclaname = f'step7/scla_smooth{self.psver}.mat'
-            apsname = f'step6/tca{self.psver}.mat'
-            phuwname = f'step5/phuw{self.psver}.mat'
+        sclaname = f'step7/scla_smooth{self.psver}.mat'
+        apsname = f'step6/tca{self.psver}.mat'
+        phuwname = f'step5/phuw{self.psver}.mat'
 
         # Load PS data
         ps = sio.loadmat(psname)
@@ -4805,9 +4804,9 @@ class StaMPSStep:
             print('      -> Code to hold good values skipped')
 
         # Handle SCLA subtraction
-        if small_baseline_flag != 'y' and os.path.exists(f'{os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, sclaname)}.mat'):
+        if small_baseline_flag != 'y' and os.path.exists(f'{os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, sclaname)}'):
             print('      -> Subtracting SCLA and Master AOE...')
-            scla = sio.loadmat(f'{os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, sclaname)}.mat')
+            scla = sio.loadmat(f'{os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, sclaname)}')
             if scla['K_ps_uw'].shape[1] == ps['n_ps'][0][0]:
                 self.scla_subtracted_sw = True
                 with np.errstate(divide='ignore', invalid='ignore'):
@@ -4819,9 +4818,9 @@ class StaMPSStep:
             else:
                 print('      -> Wrong number of PS in SCLA - subtraction skipped...')
         # Handle APS subtraction
-        if os.path.exists(f'{os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, apsname)}.mat') and subtr_tropo == 'y':
+        if os.path.exists(f'{os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, apsname)}') and subtr_tropo == 'y':
             print('      -> Subtracting Slave APS...')
-            aps = sio.loadmat(f'{os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, apsname)}.mat')
+            aps = sio.loadmat(f'{os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, apsname)}')
             aps_corr = self._ps_plot_tca(aps, aps_name)[0]
             ph_w = ph_w * np.exp(-1j * aps_corr)
 
@@ -4883,7 +4882,7 @@ class StaMPSStep:
         # Add back SCLA and master AOE if subtracted
         if self.scla_subtracted_sw and small_baseline_flag != 'y':
             print('      -> Adding back SCLA and master AOE...')
-            scla = sio.loadmat(os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'{sclaname}.mat'))
+            scla = sio.loadmat(os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'{sclaname}'))
             with np.errstate(divide='ignore', invalid='ignore'):
                 ph_uw = ph_uw + (np.tile(scla['K_ps_uw'], (ps['n_ifg'][0][0], 1)).T * bperp_mat)
                 ph_uw = ph_uw + np.tile(scla['C_ps_uw'], (ps['n_ifg'][0][0], 1)).T
@@ -4891,22 +4890,22 @@ class StaMPSStep:
                 ph_uw = ph_uw + scla['ph_ramp']
 
         # Add back APS if subtracted
-        if os.path.exists(os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'{apsname}.mat')) and subtr_tropo == 'y':
+        if os.path.exists(os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'{apsname}')) and subtr_tropo == 'y':
             print('      -> Adding back slave APS...')
-            aps = sio.loadmat(os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'{apsname}.mat'))
+            aps = sio.loadmat(os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'{apsname}'))
             aps_corr = self._ps_plot_tca(aps, aps_name)[0]
             ph_uw = ph_uw + aps_corr
 
         # Handle patch phase
         if unwrap_patch_phase == 'y':
-            pm = sio.loadmat(os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'{pmname}.mat'))
+            pm = sio.loadmat(os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'{pmname}'))
             ph_w = pm['ph_patch'] / np.abs(pm['ph_patch'])
             del pm
             if small_baseline_flag != 'y':
                 ph_w = np.hstack([ph_w[:, :ps['master_ix'][0][0]],
                                 np.zeros((ps['n_ps'][0][0], 1)),
                                 ph_w[:, ps['master_ix'][0][0]:]])
-            rc = sio.loadmat(os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'{rcname}.mat'))
+            rc = sio.loadmat(os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'{rcname}'))
             ph_uw = ph_uw + np.angle(rc['ph_rc'] * np.conj(ph_w))
 
         # Set non-unwrapped interferograms to zero
