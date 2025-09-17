@@ -4181,15 +4181,15 @@ class StaMPSStep:
     def _uw_stat_costs(self, unwrap_method='3D', variance=None, subset_ifg_index=None):
         print('      -> Phase stats and costs...')
 
-        # Dynamic parameter configuration from config
+        # Dynamic parameter configuration from config - use MATLAB defaults
         try:
             cost_params = self.config.get('unwrapping', {})
-            costscale = cost_params.get('costscale', 50)  # Reduced from 100 for smoother unwrapping
-            nshortcycle = cost_params.get('nshortcycle', 150)  # Reduced from 200 for better cost scaling
+            costscale = cost_params.get('costscale', 50)  # Standard MATLAB value
+            nshortcycle = cost_params.get('nshortcycle', 200)  # Standard MATLAB value  
             maxshort = cost_params.get('maxshort', 32000)
         except Exception as e:
-            costscale = 100
-            nshortcycle = 300
+            costscale = 50
+            nshortcycle = 200  # Use standard MATLAB default
             maxshort = 32000
         
         print(f'         -> Cost parameters: scale={costscale}, nshortcycle={nshortcycle}, maxshort={maxshort}')
@@ -4246,34 +4246,14 @@ class StaMPSStep:
             sigsq_noise /= 10
             dph_smooth = ut['dph_space_uw']
         else:
-            dph_noise = ut['dph_noise']
-
-            # Mask rows with at least one valid value
-            valid_rows = ~np.all(np.isnan(dph_noise), axis=1)
-
-            sigsq_noise = np.full(dph_noise.shape[0], np.nan, dtype=float)
-
-            if np.any(valid_rows):
-                # Standard deviation per PS
-                std_per_ps = np.nanstd(dph_noise[valid_rows], axis=1, ddof=0)
-
-                # MAD per PS
-                med_per_ps = np.nanmedian(dph_noise[valid_rows], axis=1, keepdims=True)
-                mad_per_ps = np.nanmedian(np.abs(dph_noise[valid_rows] - med_per_ps), axis=1)
-
-                # Hybrid estimate
-                hybrid = 0.7 * std_per_ps + 0.3 * (1.4826 * mad_per_ps)
-
-                # Variance scaling (cycles² → radians²)
-                sigsq_noise[valid_rows] = (hybrid / (2 * np.pi)) ** 2
-            
-            dph_smooth = ut['dph_space_uw'] - dph_noise
+            with np.errstate(divide='ignore', invalid='ignore'):
+                sigsq_noise = (np.std(ut['dph_noise'], axis=1, ddof=0) / (2 * np.pi)) ** 2
+            dph_smooth = ut['dph_space_uw'] - ut['dph_noise']
 
         # Clean up memory
         if 'dph_noise' in ut:
             del ut['dph_noise']
             
-        # if not os.path.exists(f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/uw_nostats_ix.mat'):
         nostats_ix = np.where(np.isnan(sigsq_noise))[0]
         
         # Adaptive CPU usage
@@ -4317,25 +4297,13 @@ class StaMPSStep:
                     colix[np.abs(colix).astype(int) == chunk] = np.nan
 
         sio.savemat(f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/step6/uw_nostats_ix.mat', {'rowix': rowix, 'colix': colix})
-        # else:
-        #     no_stats_data = sio.loadmat(f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/uw_nostats_ix.mat', squeeze_me=True)
-        #     rowix = no_stats_data['rowix']
-        #     colix = no_stats_data['colix']
-        #     del no_stats_data
-        # Calculate sigma squared with improved numerical stability and adaptive scaling
+        # Calculate sigma squared - standard MATLAB approach
         with np.errstate(divide='ignore', invalid='ignore'):
-            # Adaptive cost scaling based on noise levels
-            noise_scale = np.sqrt(np.maximum(sigsq_noise, 1e-10))  # Avoid division by zero
+            # Standard cost formula
+            sigsq = np.round((sigsq_noise * (nshortcycle ** 2) * n_edges) / costscale).astype(np.int16)
 
-            # Enhanced cost formula with better noise weighting
-            base_cost = (sigsq_noise * (nshortcycle ** 2)) / costscale
-
-            # Apply adaptive scaling: lower cost for higher quality edges
-            adaptive_factor = 1.0 / (1.0 + noise_scale / np.median(noise_scale))
-            sigsq = np.round(base_cost * n_edges * adaptive_factor).astype(np.int16)
-
-        # Ensure minimum cost values with better bounds
-        sigsq = np.clip(sigsq, 1, maxshort // 4)  # Prevent excessively high costs
+        # Standard bounds checking
+        sigsq = np.clip(sigsq, 1, maxshort)
 
         # Pre-allocate cost arrays with memory-efficient data types
         print(f'         -> Allocating cost arrays: {(nrow-1)*ncol*4 + nrow*(ncol-1)*4} elements')
@@ -4420,23 +4388,13 @@ class StaMPSStep:
         with tqdm(subset_ifg_index, desc='         -> Processing IFGs', unit='IFGs') as pbar:
             for i1 in pbar:
                 try:
-                    # Calculate spread and total cost with improved scaling
+                    # Calculate spread and total cost - standard MATLAB approach
                     spread_raw = ut['spread'][:, i1].toarray()  # keep 2D
                     n_ps, n_ifg = spread_raw.shape
 
-                    # Enhanced spread calculation with temporal smoothing
-                    spread_magnitude = np.abs(spread_raw)
-
-                    # Apply temporal smoothing to reduce noise spikes
-                    spread_smoothed = np.convolve(spread_magnitude.ravel(),
-                                                np.ones(5)/5, mode='same').reshape(spread_magnitude.shape)
-
-                    # Adaptive spread scaling based on local statistics
-                    spread_median = np.median(spread_smoothed, axis=0)
-                    spread_scale = spread_smoothed / (spread_median + 1e-10)
-
+                    # Standard spread calculation (no temporal smoothing)
                     spread = np.round(
-                        (spread_scale * (nshortcycle**2)) / (8 * costscale) * n_edges[:, None]  # Reduced divisor from 6 to 8
+                        (np.abs(spread_raw) * (nshortcycle**2)) / (6 * costscale) * n_edges[:, None]  # Standard MATLAB divisor
                     ).astype(np.int16)
                     spread = spread.ravel()
                     sigsqtot = sigsq + spread
@@ -4466,17 +4424,9 @@ class StaMPSStep:
                     colstdgrid[valid_col_mask] = sigsqtot[np.abs(colix[valid_col_mask].astype(int))]
                     colcost[:, 1::4] = colstdgrid  # sigsq
 
-                    # Calculate offset cycles with improved numerical stability and smoothing
+                    # Calculate offset cycles - standard MATLAB approach
                     phase_diff = ut['dph_space_uw'][:, i1] - dph_smooth[:, i1]
-
-                    # Apply phase unwrapping stability check
-                    phase_diff = np.angle(np.exp(1j * phase_diff))
-
-                    # Smooth offset cycles to reduce discontinuities
                     offset_cycle = phase_diff / (2 * np.pi)
-
-                    # Apply median filtering to reduce outliers
-                    offset_cycle = np.convolve(offset_cycle, np.ones(5)/5, mode='same')
                     offset_cycle = np.nan_to_num(offset_cycle, nan=0.0, posinf=0.0, neginf=0.0)
                     
                     # Vectorized offset grid calculation
@@ -4575,32 +4525,19 @@ class StaMPSStep:
                                 dpi=300, bbox_inches='tight')
                         plt.close()
 
-                        # Calculate MSD with improved numerical stability and outlier handling
-                        ifg_diff1 = np.diff(ifguw, axis=0).ravel()
-                        ifg_diff2 = np.diff(ifguw, axis=1).ravel()
+                        # Row-wise differences (MATLAB: ifguw(1:end-1,:) - ifguw(2:end,:))
+                        ifg_diff1 = ifguw[:-1, :] - ifguw[1:, :]
+                        ifg_diff1 = ifg_diff1[ifg_diff1 != 0]
 
-                        # Combine differences and filter outliers
-                        all_diffs = np.concatenate([ifg_diff1, ifg_diff2])
+                        # Col-wise differences (MATLAB: ifguw(:,1:end-1) - ifguw(:,2:end))
+                        ifg_diff2 = ifguw[:, :-1] - ifguw[:, 1:]
+                        ifg_diff2 = ifg_diff2[ifg_diff2 != 0]
 
-                        # Remove zeros and apply statistical filtering
-                        valid_diffs = all_diffs[all_diffs != 0]
-
-                        if len(valid_diffs) > 10:  # Need minimum samples for robust calculation
-                            # Use robust statistics: remove extreme outliers (beyond 3 sigma)
-                            diff_mean = np.mean(valid_diffs)
-                            diff_std = np.std(valid_diffs)
-                            outlier_mask = np.abs(valid_diffs - diff_mean) <= 3 * diff_std
-                            filtered_diffs = valid_diffs[outlier_mask]
-
-                            if len(filtered_diffs) > 0:
-                                # Calculate MSD with Huber loss for robustness
-                                squared_diffs = filtered_diffs ** 2
-                                msd[i1] = np.mean(squared_diffs)
-                            else:
-                                msd[i1] = np.mean(valid_diffs ** 2)
+                        # MSD (avoid division by zero)
+                        if ifg_diff1.size + ifg_diff2.size > 0:
+                            msd[i1] = (np.sum(ifg_diff1**2) + np.sum(ifg_diff2**2)) / (ifg_diff1.size + ifg_diff2.size)
                         else:
-                            # Fallback for small datasets
-                            msd[i1] = np.mean(valid_diffs ** 2) if len(valid_diffs) > 0 else 0.0
+                            msd[i1] = np.nan
                             
                         # Store unwrapped phase
                         ph_uw[:, i1] = ps_ifguw.ravel()
@@ -5039,7 +4976,7 @@ class StaMPSStep:
         save_path = os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir)
         
         # Load phase data
-        phuw_file = os.path.join(save_path, f'step6/phuw{psver}.mat' if small_baseline_flag != 'y' else f'step5/phuw_sb{psver}.mat')
+        phuw_file = os.path.join(save_path, f'step6/phuw{psver}.mat' if small_baseline_flag != 'y' else f'step6/phuw_sb{psver}.mat')
         phuw = sio.loadmat(phuw_file)['ph_uw']
         
         # Load lonlat data
@@ -5214,12 +5151,12 @@ class StaMPSStep:
         
         if not use_small_baselines:
             phuwname = os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'step6/phuw{self.psver}.mat')
-            sclaname = os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'step5/scla{self.psver}.mat')
+            sclaname = os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'step7/scla{self.psver}.mat')
             apsname_old = os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'step6/aps{self.psver}.mat')
             apsname = os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'step6/tca{self.psver}.mat')
         else:
             phuwname = os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'step6/phuw_sb{self.psver}.mat')
-            sclaname = os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'step5/scla_sb{self.psver}.mat')
+            sclaname = os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'step7/scla_sb{self.psver}.mat')
             apsname_old = os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'step6/aps_sb{self.psver}.mat')
             apsname = os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'step6/tca_sb{self.psver}.mat')
         
