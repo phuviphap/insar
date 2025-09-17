@@ -153,7 +153,7 @@
         "max_perp": 150.0,
         "da_threshold": 0.4,
         "reest_flag": 1,
-        "current_result": "D:/projects/insar/results/test",
+        "current_result": "D:/projects/insar/results/INSAR_20250522_PSDS_v4",
         "ministack": 5,
         "unified": 0,
         "ptype": 0
@@ -326,23 +326,23 @@
         "frame": 522
       },
       "processing_parameters": {
-        "iw1": "IW1",
+        "iw1": "IW2",
         "first_burst": 5,
         "last_burst": 5,
         "old_master": null,
         "max_perp": 600.0,
         "da_threshold": 0.4,
         "reest_flag": 1,
-        "current_result": "D:/projects/insar/results/INSAR_20231024_PSDS_v2",
+        "current_result": "D:/projects/insar/results/INSAR_20241018_PSDS_v1",
         "ministack": 5,
         "unified": 0,
         "ptype": 0
       },
       "aoi_bbox": {
-        "lon_min": 106.691059,
-        "lat_min": 20.837039,
-        "lon_max": 106.776203,
-        "lat_max": 20.899435
+        "lon_min": 105.7237,
+        "lat_min": 21.0091,
+        "lon_max": 105.8527,
+        "lat_max": 21.0628
       },
       "snap_gpt": {
         "gptbin_path": "C:/Program Files/snap/bin/gpt.exe"
