@@ -4185,11 +4185,11 @@ class StaMPSStep:
         try:
             cost_params = self.config.get('unwrapping', {})
             costscale = cost_params.get('costscale', 50)  # Standard MATLAB value
-            nshortcycle = cost_params.get('nshortcycle', 200)  # Standard MATLAB value  
+            nshortcycle = cost_params.get('nshortcycle', 150)  # Standard MATLAB value  
             maxshort = cost_params.get('maxshort', 32000)
         except Exception as e:
             costscale = 50
-            nshortcycle = 200  # Use standard MATLAB default
+            nshortcycle = 150  # Use standard MATLAB default
             maxshort = 32000
         
         print(f'         -> Cost parameters: scale={costscale}, nshortcycle={nshortcycle}, maxshort={maxshort}')
