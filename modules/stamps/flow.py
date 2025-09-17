@@ -3956,9 +3956,9 @@ class StaMPSStep:
 
                         dph_smooth_ifg[:, ix_true[keep_ix]] = dph_smooth_sub[:, keep_ix]
 
-                # Final noise filtering
+                # Final noise filtering with circular std
                 dph_noise = np.angle(dph_space * np.exp(-1j * dph_smooth_ifg))
-                noisy_rows = np.std(dph_noise, axis=1) > 2
+                noisy_rows = np.std(dph_noise, axis=1) > 2.3
                 dph_noise[noisy_rows, :] = np.nan
                 
             else:
