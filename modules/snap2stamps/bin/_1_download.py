@@ -52,9 +52,11 @@ class Download:
         
         # Initialize monthly data tracking
         self.monthly_data = {}
+        self.download_status = {}  # Track download status for each file
         
         # Initialize monthly data from existing processed data
         self._initialize_monthly_data()
+        
         
         # Handle date filtering based on download_on parameter
         if self.download_on[0] is not None or self.download_on[1] is not None:
@@ -145,6 +147,34 @@ class Download:
         
         return None
 
+    def _verify_download_completeness(self, file_path, expected_size):
+        """Verify that a downloaded file is complete and not corrupted."""
+        try:
+            if not os.path.exists(file_path):
+                return False, "File does not exist"
+            
+            actual_size = os.path.getsize(file_path)
+            if actual_size != expected_size:
+                return False, f"Size mismatch: {actual_size}/{expected_size} bytes"
+            
+            # Additional checks for zip files
+            if file_path.endswith('.zip'):
+                try:
+                    import zipfile
+                    with zipfile.ZipFile(file_path, 'r') as zip_file:
+                        # Test if zip file is valid
+                        zip_file.testzip()
+                    return True, "Valid zip file"
+                except zipfile.BadZipFile:
+                    return False, "Corrupted zip file"
+                except Exception as e:
+                    return False, f"Zip verification failed: {str(e)}"
+            
+            return True, "File verified"
+            
+        except Exception as e:
+            return False, f"Verification error: {str(e)}"
+
     def _get_all_available_products(self):
         """Get all available products (existing processed + new search results) for master selection."""
         all_products = []
@@ -170,6 +200,7 @@ class Download:
         self.logger.info(f"Total available products for master selection: {len(all_products)} (existing: {len([p for p in all_products if p in self.search_result])}, new: {len(self.search_result)})")
         
         return all_products
+
 
     def _organize_by_months(self, search_results):
         """Organize search results by months and apply monthly limits."""
@@ -385,17 +416,48 @@ class Download:
                     self.download_status[file_name] = "Complete"
                     self.progress_bar.set_description(f"Downloaded: {len([s for s in self.download_status.values() if s == 'Complete'])}/{len(self.search_result)}")
             return file_name
-        if file_id[17:25] in self.processed_files:
-            self._log_status("-> Processed data detected. Skipping this product...")
-            with self.progress_lock:
-                self.downloaded_bytes += expected_size
-                if self.progress_bar:
-                    self.progress_bar.update(expected_size)
-                    self.download_status[file_name] = "Skipped (Already Processed)"
-                    self.progress_bar.set_description(f"Downloaded: {len([s for s in self.download_status.values() if s == 'Complete'])}/{len(self.search_result)}")
-            return file_name
+        # Check if file is already processed (only skip if it's actually complete)
+        date_str = file_id[17:25]
+        if date_str in self.processed_files:
+            # Check if the file actually exists and is complete in the processed folders
+            master_folder = os.path.join(self.config["project_definition"]["master_folder"], date_str)
+            slave_folder = os.path.join(self.config["project_definition"]["slaves_folder"], date_str)
+            
+            # Check if file exists in master folder
+            master_file_path = os.path.join(master_folder, file_name)
+            if os.path.exists(master_file_path) and os.path.getsize(master_file_path) == expected_size:
+                self._log_status("-> Master file already processed. Skipping this product...")
+                with self.progress_lock:
+                    self.downloaded_bytes += expected_size
+                    if self.progress_bar:
+                        self.progress_bar.update(expected_size)
+                        self.download_status[file_name] = "Skipped (Already Processed)"
+                        self.progress_bar.set_description(f"Downloaded: {len([s for s in self.download_status.values() if s == 'Complete'])}/{len(self.search_result)}")
+                return file_name
+            
+            # Check if file exists in slave folder
+            slave_file_path = os.path.join(slave_folder, file_name)
+            if os.path.exists(slave_file_path) and os.path.getsize(slave_file_path) == expected_size:
+                self._log_status("-> Slave file already processed. Skipping this product...")
+                with self.progress_lock:
+                    self.downloaded_bytes += expected_size
+                    if self.progress_bar:
+                        self.progress_bar.update(expected_size)
+                        self.download_status[file_name] = "Skipped (Already Processed)"
+                        self.progress_bar.set_description(f"Downloaded: {len([s for s in self.download_status.values() if s == 'Complete'])}/{len(self.search_result)}")
+                return file_name
+            
+            # If we reach here, the date is in processed_files but the file is not actually complete
+            # This means it's a partial download that needs to be resumed
+            self._log_status(f"-> Partial download detected for {file_name}. Resuming...")
         url = result.properties["url"]
         headers = {"Range": f"bytes={current_size}-"} if current_size > 0 else {}
+        
+        if current_size > 0:
+            self._log_status(f"Resuming download: {file_name} from byte {current_size}")
+        else:
+            self._log_status(f"Starting new download: {file_name}")
+            
         try:
             with self.session.get(url, headers=headers, stream=True) as response:
                 response.raise_for_status()
@@ -418,13 +480,27 @@ class Download:
                         if os.path.exists(file_path):
                             os.remove(file_path)
                         os.rename(temp_file_path, file_path)
-                    # Update download cache
-                    self._update_download_cache(file_id)
-                    with self.progress_lock:
-                        self.download_status[file_name] = "Complete"
-                        if self.progress_bar:
-                            self.progress_bar.set_description(f"Downloaded: {len([s for s in self.download_status.values() if s == 'Complete'])}/{len(self.search_result)}")
-                    return file_name
+                    
+                    # Verify download completeness
+                    is_complete, verification_msg = self._verify_download_completeness(file_path, expected_size)
+                    if is_complete:
+                        # Update download cache
+                        self._update_download_cache(file_id)
+                        with self.progress_lock:
+                            self.download_status[file_name] = "Complete"
+                            if self.progress_bar:
+                                self.progress_bar.set_description(f"Downloaded: {len([s for s in self.download_status.values() if s == 'Complete'])}/{len(self.search_result)}")
+                        self._log_status(f"Successfully downloaded and verified: {file_name} ({verification_msg})")
+                        return file_name
+                    else:
+                        self._log_status(f"Download verification failed: {file_name} - {verification_msg}")
+                        # Clean up incomplete file
+                        try:
+                            if os.path.exists(file_path):
+                                os.remove(file_path)
+                        except:
+                            pass
+                        return None
                 else:
                     self._log_status(f"Incomplete download: {file_name} ({downloaded}/{expected_size} bytes)")
                     return None
@@ -492,6 +568,9 @@ class Download:
         # Select median master from ALL available products
         master_result, slave_results = self._select_median_master(all_available_products)
         
+        # Note: Incomplete downloads are now handled in the search phase
+        # The search results already include products that need to be resumed
+        
         # Now organize only the NEW products by months and apply monthly limits
         monthly_products = self._organize_by_months(self.search_result)
         
@@ -522,6 +601,9 @@ class Download:
                      bar_format='{desc}: {percentage:3.1f}%|{bar:20}| {n_fmt}/{total_fmt}',
                      desc="Downloading products by months...", position=0, leave=True) as self.progress_bar:
                 
+                # Note: Incomplete downloads are now handled in the search phase
+                # The search results already include products that need to be resumed
+                
                 # Download master first (if it's a new product)
                 self._log_status("=== Processing Master Product ===")
                 if master_result in self.search_result:
@@ -542,7 +624,7 @@ class Download:
                 # Download slaves by months (only new products)
                 self._log_status("=== Downloading Slave Products by Month ===")
                 successful_slaves = 0
-                total_slaves = len(slave_results)
+                total_new_products = len(all_filtered_products)
                 
                 # Process each month
                 for month_key in sorted(monthly_products.keys()):
@@ -817,28 +899,104 @@ class SLC_Search:
         return filtered_results
 
     def _get_incomplete_products(self):
-        """Get list of incomplete products from raw data folder."""
+        """Get list of incomplete products from raw data folder, master folder, and slaves folder."""
         incomplete_products = []
-        if not os.path.exists(self.config["project_definition"]["raw_data_folder"]):
-            return incomplete_products
-
-        for file in os.listdir(self.config["project_definition"]["raw_data_folder"]):
-            if not file.endswith('.zip'):
-                continue
-                
-            file_path = os.path.join(self.config["project_definition"]["raw_data_folder"], file)
-            if self._is_file_incomplete(file_path):
-                # Get the full file ID from filename
-                file_id = file.split('.')[0]  # Remove .zip extension
-                date = self._extract_date_from_name(file_id)
-                incomplete_products.append({
-                    'file_id': file_id,
-                    'date': date,
-                    'path': file_path
-                })
         
-        self.logger.info(f"Found {len(incomplete_products)} incomplete products in raw data folder")
+        # Scan raw data folder for incomplete .zip files
+        if os.path.exists(self.config["project_definition"]["raw_data_folder"]):
+            for file in os.listdir(self.config["project_definition"]["raw_data_folder"]):
+                if not file.endswith('.zip'):
+                    continue
+                    
+                file_path = os.path.join(self.config["project_definition"]["raw_data_folder"], file)
+                if self._is_file_incomplete(file_path):
+                    # Get the full file ID from filename
+                    file_id = file.split('.')[0]  # Remove .zip extension
+                    date = self._extract_date_from_name(file_id)
+                    incomplete_products.append({
+                        'file_id': file_id,
+                        'date': date,
+                        'path': file_path,
+                        'type': 'raw'
+                    })
+        
+        # Scan master folder for .tmp files
+        master_folder = self.config["project_definition"]["master_folder"]
+        if os.path.exists(master_folder):
+            for date_folder in os.listdir(master_folder):
+                date_path = os.path.join(master_folder, date_folder)
+                if os.path.isdir(date_path):
+                    for file in os.listdir(date_path):
+                        if file.endswith('.tmp'):
+                            file_id = file.replace('.tmp', '')
+                            date = self._extract_date_from_name(date_folder)
+                            incomplete_products.append({
+                                'file_id': file_id,
+                                'date': date,
+                                'path': os.path.join(date_path, file),
+                                'type': 'master'
+                            })
+        
+        # Scan slaves folder for .tmp files
+        slaves_folder = self.config["project_definition"]["slaves_folder"]
+        if os.path.exists(slaves_folder):
+            for date_folder in os.listdir(slaves_folder):
+                date_path = os.path.join(slaves_folder, date_folder)
+                if os.path.isdir(date_path):
+                    for file in os.listdir(date_path):
+                        if file.endswith('.tmp'):
+                            file_id = file.replace('.tmp', '')
+                            date = self._extract_date_from_name(date_folder)
+                            incomplete_products.append({
+                                'file_id': file_id,
+                                'date': date,
+                                'path': os.path.join(date_path, file),
+                                'type': 'slave'
+                            })
+        
+        self.logger.info(f"Found {len(incomplete_products)} incomplete products across all folders (raw, master, slaves)")
         return incomplete_products
+
+    def _scan_for_tmp_files(self):
+        """Scan master and slaves folders for .tmp files that need to be resumed."""
+        tmp_products = []
+        
+        # Scan master folder for .tmp files
+        master_folder = self.config["project_definition"]["master_folder"]
+        if os.path.exists(master_folder):
+            for date_folder in os.listdir(master_folder):
+                date_path = os.path.join(master_folder, date_folder)
+                if os.path.isdir(date_path):
+                    for file in os.listdir(date_path):
+                        if file.endswith('.tmp'):
+                            file_id = file.replace('.tmp', '')
+                            tmp_products.append({
+                                'file_id': file_id,
+                                'date': date_folder,
+                                'path': os.path.join(date_path, file),
+                                'type': 'master'
+                            })
+                            self.logger.info(f"Found .tmp file in master folder: {file}")
+        
+        # Scan slaves folder for .tmp files
+        slaves_folder = self.config["project_definition"]["slaves_folder"]
+        if os.path.exists(slaves_folder):
+            for date_folder in os.listdir(slaves_folder):
+                date_path = os.path.join(slaves_folder, date_folder)
+                if os.path.isdir(date_path):
+                    for file in os.listdir(date_path):
+                        if file.endswith('.tmp'):
+                            file_id = file.replace('.tmp', '')
+                            tmp_products.append({
+                                'file_id': file_id,
+                                'date': date_folder,
+                                'path': os.path.join(date_path, file),
+                                'type': 'slave'
+                            })
+                            self.logger.info(f"Found .tmp file in slaves folder: {file}")
+        
+        self.logger.info(f"Found {len(tmp_products)} .tmp files to resume")
+        return tmp_products
 
     def _extract_date_from_name(self, name):
         """Extract date from folder or file name. Returns None if no valid date found."""
@@ -912,26 +1070,36 @@ class SLC_Search:
             print(f"  Raw folder does not exist: {raw_folder}")
 
     def _get_processed_products(self):
-        """Get list of already processed products from master and slaves folders."""
+        """Get list of already processed products from master and slaves folders (excluding .tmp files)."""
         processed_products = set()
         master_products = set()
         slave_products = set()
         
-        # Check master folder
+        # Check master folder (only include dates without .tmp files)
         if os.path.exists(self.config["project_definition"]["master_folder"]):
             for folder in os.listdir(self.config["project_definition"]["master_folder"]):
                 date = self._extract_date_from_name(folder)
                 if date:
-                    processed_products.add(date)
-                    master_products.add(date)
+                    # Check if this date folder has any .tmp files
+                    date_path = os.path.join(self.config["project_definition"]["master_folder"], folder)
+                    if os.path.isdir(date_path):
+                        has_tmp_files = any(f.endswith('.tmp') for f in os.listdir(date_path))
+                        if not has_tmp_files:
+                            processed_products.add(date)
+                            master_products.add(date)
             
-        # Check slaves folder
+        # Check slaves folder (only include dates without .tmp files)
         if os.path.exists(self.config["project_definition"]["slaves_folder"]):
             for folder in os.listdir(self.config["project_definition"]["slaves_folder"]):
                 date = self._extract_date_from_name(folder)
                 if date:
-                    processed_products.add(date)
-                    slave_products.add(date)
+                    # Check if this date folder has any .tmp files
+                    date_path = os.path.join(self.config["project_definition"]["slaves_folder"], folder)
+                    if os.path.isdir(date_path):
+                        has_tmp_files = any(f.endswith('.tmp') for f in os.listdir(date_path))
+                        if not has_tmp_files:
+                            processed_products.add(date)
+                            slave_products.add(date)
         
         # Show detailed breakdown
         # print(f"-> Product inventory:")
@@ -967,30 +1135,40 @@ class SLC_Search:
         # Check if existing dates are actually complete
         incomplete_existing = set()
         for date in existing_dates:
-            # Check if the date exists in both master and slaves, or if it's incomplete
-            master_exists = False
-            slave_exists = False
+            # Check if the date exists and is complete (no .tmp files)
+            master_complete = False
+            slave_complete = False
             
-            # Check master folder
+            # Check master folder for complete files (no .tmp files)
             master_folder = self.config["project_definition"]["master_folder"]
             if os.path.exists(master_folder):
                 for folder in os.listdir(master_folder):
                     if self._extract_date_from_name(folder) == date:
-                        master_exists = True
+                        date_path = os.path.join(master_folder, folder)
+                        if os.path.isdir(date_path):
+                            # Check if there are any .tmp files in this date folder
+                            has_tmp_files = any(f.endswith('.tmp') for f in os.listdir(date_path))
+                            if not has_tmp_files:
+                                master_complete = True
                         break
             
-            # Check slaves folder
+            # Check slaves folder for complete files (no .tmp files)
             slaves_folder = self.config["project_definition"]["slaves_folder"]
             if os.path.exists(slaves_folder):
                 for folder in os.listdir(slaves_folder):
                     if self._extract_date_from_name(folder) == date:
-                        slave_exists = True
+                        date_path = os.path.join(slaves_folder, folder)
+                        if os.path.isdir(date_path):
+                            # Check if there are any .tmp files in this date folder
+                            has_tmp_files = any(f.endswith('.tmp') for f in os.listdir(date_path))
+                            if not has_tmp_files:
+                                slave_complete = True
                         break
             
-            # If it exists in neither folder, it's actually missing
-            if not master_exists and not slave_exists:
+            # If it's not complete in both folders, it's actually missing/incomplete
+            if not master_complete and not slave_complete:
                 incomplete_existing.add(date)
-                print(f"    Warning: Date {date} marked as processed but not found in folders!")
+                print(f"    Warning: Date {date} marked as processed but has .tmp files or is incomplete!")
         
         if incomplete_existing:
             print(f"  Incomplete existing: {len(incomplete_existing)} dates - {sorted(incomplete_existing)}")
@@ -1021,23 +1199,46 @@ class SLC_Search:
     def search(self):
         """
         Perform search in steps:
-        1. Find incomplete products
-        2. Search for all products in time range
-        3. Analyze what's actually missing by checking both master and slaves folders
-        4. Filter results based on actual missing products
-        5. Return final download list
+        1. Scan for .tmp files in master and slaves folders
+        2. Search for those .tmp products using single search with date expansion
+        3. Search for all products in time range
+        4. Analyze what's actually missing by checking both master and slaves folders
+        5. Filter results based on actual missing products
+        6. Return final download list
         """
         # Debug: Show folder contents
         # self._debug_folder_contents()
         
-        # Step 1: Get incomplete products from raw folder
+        # Step 1: Scan for .tmp files in master and slaves folders
+        tmp_products = self._scan_for_tmp_files()
+        tmp_dates = set(p['date'] for p in tmp_products if p['date'])
+        
+        # Step 2: Search for .tmp products using single search with date expansion
+        tmp_results = []
+        for product in tmp_products:
+            if not product['date']:
+                continue
+            # Only include .tmp products within the download_on range if specified
+            if self.download_on[0] is not None and product['date'] < self.download_on[0]:
+                continue
+            if self.download_on[1] is not None and product['date'] > self.download_on[1]:
+                continue
+            results = self._search_for_product(product['date'])
+            for result in results:
+                if result.properties['fileID'] == product['file_id']:
+                    tmp_results.append(result)
+                    break
+        
+        self.logger.info(f"Found {len(tmp_results)} matching products for .tmp files")
+        
+        # Step 3: Get incomplete products from raw folder (legacy support)
         incomplete_products = self._get_incomplete_products()
         incomplete_dates = set(p['date'] for p in incomplete_products if p['date'])
         
-        # Step 2: Get already processed products
+        # Step 4: Get already processed products
         processed_dates = self._get_processed_products()
         
-        # Step 3: Search for incomplete products first
+        # Step 5: Search for incomplete products from raw folder (legacy support)
         incomplete_results = []
         for product in incomplete_products:
             if not product['date']:
@@ -1083,7 +1284,14 @@ class SLC_Search:
         scheduled_fileids = set()
         final_results = []
         
-        # First add incomplete products that need to be resumed
+        # First add .tmp file products that need to be resumed
+        for result in tmp_results:
+            fileid = result.properties['fileID']
+            if fileid not in scheduled_fileids:
+                final_results.append(result)
+                scheduled_fileids.add(fileid)
+        
+        # Then add incomplete products that need to be resumed (legacy support)
         for result in incomplete_results:
             fileid = result.properties['fileID']
             if fileid not in scheduled_fileids:
@@ -1131,7 +1339,7 @@ class SLC_Search:
             json.dump(lake_data, file, indent=4)
         
         # Final summary
-        missing_products = len([r for r in final_results if r not in incomplete_results])
+        missing_products = len([r for r in final_results if r not in tmp_results and r not in incomplete_results])
         search_range_str = "full date range" if self.download_on[0] is None and self.download_on[1] is None else f"specified range {self.start_date.strftime('%Y%m%d')} to {self.end_date.strftime('%Y%m%d')}"
         
         # Debug: Show what was filtered out
@@ -1143,14 +1351,17 @@ class SLC_Search:
         
         summary = f"""
             Search Results Summary ({search_range_str}):
+            - .tmp files found: {len(tmp_products)}
+            - Matching products for .tmp files: {len(tmp_results)}
             - Incomplete products found: {len(incomplete_products)}
             - Matching products for incomplete: {len(incomplete_results)}
             - Total products in date range: {len(all_results)}
             - Actually missing dates: {len(missing_dates)}
             - Missing products found: {missing_products}
             - Final products to download: {len(final_results)}
+            * Resume .tmp files: {len(tmp_results)}
             * Resume incomplete: {len(incomplete_results)}
-            * New downloads: {len(final_results) - len(incomplete_results)}
+            * New downloads: {missing_products}
             """
         # print(summary)
         self.logger.info(summary)
