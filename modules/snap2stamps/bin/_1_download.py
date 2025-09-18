@@ -626,6 +626,17 @@ class Download:
                 successful_slaves = 0
                 total_new_products = len(all_filtered_products)
                 
+                # Calculate total slaves (excluding master if it's new)
+                total_slaves = 0
+                for month_products in monthly_products.values():
+                    if master_result in self.search_result:
+                        # Master is new, exclude it from slave count
+                        month_slaves = [p for p in month_products if p != master_result]
+                    else:
+                        # Master is existing, all products are slaves
+                        month_slaves = month_products
+                    total_slaves += len(month_slaves)
+                
                 # Process each month
                 for month_key in sorted(monthly_products.keys()):
                     month_products = monthly_products[month_key]
