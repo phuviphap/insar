@@ -5,6 +5,7 @@ import psutil
 import platform
 from typing import Optional, Dict, Any, List, Union
 import distro
+import subprocess
 
 class ConfigParser:
     def __init__(self, config_path: str):
@@ -116,6 +117,10 @@ class Initialize:
             ubuntu_version = distro.version()
             if ubuntu_version.startswith("18."):
                 gpt = os.path.split(os.path.abspath(__file__))[0].split('insar')[0] + 'snap/bin/gpt'
+            elif not os.path.exists("/usr/local/snap/bin/gpt"):
+                username = subprocess.check_output(["whoami"]).decode('utf-8').strip()
+                gpt = f"/home/{username}/snap/bin/gpt"
+                print(f"GPT path: {gpt}")
             else:
                 gpt = "/usr/local/snap/bin/gpt"
         
