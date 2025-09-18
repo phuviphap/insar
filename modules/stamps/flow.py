@@ -18,7 +18,7 @@ from matplotlib import pyplot as plt
 from numpy.fft import fft2, fftshift, ifft2, ifftshift
 from scipy import sparse
 from scipy.interpolate import griddata
-from scipy.signal import convolve, convolve2d, windows
+from scipy.signal import convolve, convolve2d, windows, lfilter, resample_poly
 from scipy.spatial import Delaunay, cKDTree
 from sklearn.utils import resample
 from tqdm import tqdm
@@ -209,6 +209,8 @@ class StaMPSStep:
         self.parms.save()
     
     def _fetch_baseline(self, basename):
+        if not 'raw' in basename:
+            basename = basename.replace("diff0", "raw/diff0")
         with open(basename, 'r') as f:
             values = []
             for line in f.readlines():
@@ -589,7 +591,7 @@ class StaMPSStep:
         wphase = np.angle(cpxphase)
 
         # Calculate trial phases
-        trial_mult = np.arange(-np.ceil(8 * n_trial_wraps), np.ceil(8 * n_trial_wraps) + 1) + asym * 8 * n_trial_wraps
+        trial_mult = np.arange(-int(np.ceil(8 * n_trial_wraps)), int(np.ceil(8 * n_trial_wraps))) + asym * 8 * n_trial_wraps
         n_trials = len(trial_mult)
         trial_phase = bperp / bperp_range * np.pi / 4
         trial_phase_mat = np.exp(-1j * trial_phase[:, np.newaxis] * trial_mult[np.newaxis, :])
@@ -668,7 +670,7 @@ class StaMPSStep:
         ph_grid[np.isnan(ph_grid)] = 0
 
         # Create Gaussian window filter
-        gausswin_7 = scipy.signal.windows.gaussian(7, std=2.5)
+        gausswin_7 = windows.gaussian(7, std=1.2)
         B = np.outer(gausswin_7, gausswin_7.T)
 
         n_win_ex = n_win + n_pad
@@ -696,11 +698,11 @@ class StaMPSStep:
                 
                 ph_bit[:n_win, :n_win] = ph_grid[i1:i2, j1:j2]
                 
-                ph_fft = scipy.fft.fft2(ph_bit)
+                ph_fft = fft2(ph_bit)
                 H = np.abs(ph_fft)
                 
                 # Smooth response
-                H = scipy.fft.ifftshift(scipy.ndimage.convolve(scipy.fft.fftshift(H), B, mode='constant'))
+                H = ifftshift(convolve(fftshift(H), B, mode='constant'))
                 
                 meanH = np.median(H)
                 if meanH != 0:
@@ -710,7 +712,7 @@ class StaMPSStep:
                 H = H - 1  # set all values under median to zero
                 H[H < 0] = 0  # set all values under median to zero
                 G = H * beta + low_pass
-                ph_filt = scipy.fft.ifft2(ph_fft * G)
+                ph_filt = ifft2(ph_fft * G)
                 ph_filt = ph_filt[:n_win, :n_win] * wf2
                 
                 if np.isnan(ph_filt[0, 0]):
@@ -743,7 +745,7 @@ class StaMPSStep:
         freq_i = np.arange(-(self.n_win-1)/self.grid_size/self.n_win/2, (self.n_win-1)/self.grid_size/self.n_win/2+1/self.grid_size/self.n_win, 1/self.grid_size/self.n_win)
         butter_i = 1 / (1 + (freq_i/freq0)**(2*5))
         self.low_pass = np.outer(butter_i, butter_i)
-        self.low_pass = np.fft.fftshift(self.low_pass)
+        self.low_pass = fftshift(self.low_pass)
 
         # Load data
         psname = f'{patch_dir}/step1/ps{self.psver}.mat'
@@ -928,18 +930,16 @@ class StaMPSStep:
                         Prand[Prand > 1] = 1
 
                         # Smooth with Gaussian filter
-                        gwin = np.expand_dims(np.hanning(7), axis=0)
-                        Prand_padded = np.concatenate([np.ones(7), Prand])
-                        Prand = convolve(Prand_padded, gwin.flatten(), mode='valid') / np.sum(gwin)
+                        gwin = windows.gaussian(7, std=1.2)
+                        Prand = lfilter(gwin, [1],np.concatenate([np.ones(7), Prand])) / np.sum(gwin)
+                        Prand = Prand[7:]
 
                         # Interpolate to 1000 samples
-                        x = np.linspace(0, len(Prand)-1, len(Prand))
-                        x_new = np.linspace(0, len(Prand)-1, 91)  # Match MATLAB's 91 points
-                        Prand = np.interp(x_new, x, Prand)
+                        Prand = resample_poly(np.concatenate([[1], Prand]), 10, 1)
+                        Prand = Prand[:-9]
 
                         # Assign probabilities to each PS
-                        coh_ps_idx = np.clip(np.round(coh_ps * 1000).astype(int), 0, len(Prand)-1)
-                        Prand_ps = Prand[coh_ps_idx]
+                        Prand_ps = Prand[np.round(coh_ps * 1000).astype(int)+1]
 
                         # Compute weighting
                         weighting = (1 - Prand_ps) ** 2
@@ -986,12 +986,12 @@ class StaMPSStep:
             low_pass = np.zeros(ph.shape)
         
         ph[np.isnan(ph)] = 0
-        gausswin_7 = scipy.signal.windows.gaussian(7, std=2.5)
+        gausswin_7 = windows.gaussian(7, std=1.2)
         B = np.outer(gausswin_7, gausswin_7.T)
 
-        ph_fft = scipy.fft.fft2(ph)
+        ph_fft = fft2(ph)
         H = np.abs(ph_fft)
-        H = scipy.fft.ifftshift(scipy.ndimage.convolve(scipy.fft.fftshift(H), B, mode='constant'))
+        H = ifftshift(convolve(fftshift(H), B, mode='constant'))
         
         meanH = np.median(H)
         if meanH != 0:
@@ -1001,7 +1001,7 @@ class StaMPSStep:
         H = H - 1  # set all values under median to zero
         H[H < 0] = 0  # set all values under median to zero
         G = H * beta + low_pass
-        ph_out = scipy.fft.ifft2(ph_fft * G)
+        ph_out = ifft2(ph_fft * G)
         
         return ph_out
 
@@ -2899,16 +2899,16 @@ class StaMPSStep:
             ph_out_low = None
 
         # Create windowing function
-        x = np.arange(1, n_win//2 + 1)
+        x = np.arange(0, n_win//2)
         X, Y = np.meshgrid(x, x)
         X = X + Y
         wind_func = np.block([[X, np.fliplr(X)], [np.flipud(X), np.flipud(np.fliplr(X))]])
 
         # Replace NaNs with zeros
-        ph = np.nan_to_num(ph)
+        ph = np.nan_to_num(ph, nan=0)
         
         # Create smoothing kernel
-        B = np.outer(windows.gaussian(7, std=2.5), windows.gaussian(7, std=2.5))
+        B = np.outer(windows.gaussian(7, std=1.2), windows.gaussian(7, std=1.2))
         ph_bit = np.zeros((n_win + n_pad, n_win + n_pad), dtype=complex)
 
         # Create lowpass filter
@@ -3607,8 +3607,7 @@ class StaMPSStep:
         n_image = day.shape[0]
         nrow, ncol = ui['Z'].shape
 
-        day_pos_ix = np.where(day.flatten() > 0)[0]
-        I = np.argmin(day[day_pos_ix])
+        day_pos_ix = np.where(day.flatten() != 0)[0]
         dph_space = uw['ph'][ui['edgs'][:, 2], :] * np.conj(uw['ph'][ui['edgs'][:, 1], :])
         dph_space = dph_space.astype(np.complex128)
         if predef_flag:
@@ -3630,19 +3629,19 @@ class StaMPSStep:
             G[i, int(ifgday_ix[i, 0])] = -1
             G[i, int(ifgday_ix[i, 1])] = 1
         
-        nzc_ix = np.any(np.abs(G) != 0, axis=0)  # Non-zero columns
+        nzc_ix = np.sum(np.abs(G), axis=0) != 0  # Non-zero columns
         day = day[nzc_ix]
         n_image = day.shape[0]
         G = G[:, nzc_ix]
 
-        zc_ix = np.where(~nzc_ix)[0]
+        zc_ix = np.where(nzc_ix==False)[0]
         zc_ix = np.sort(zc_ix)[::-1]  # Descending sort
 
         for idx in zc_ix:
             ifgday_ix[ifgday_ix > idx] -= 1
         n = G.shape[1]
 
-        if len(options['temp']) != 0:
+        if np.size(options['temp']) != 0:
             temp_flag = True
         else:
             temp_flag = False
@@ -3652,8 +3651,8 @@ class StaMPSStep:
     
             ix = np.abs(bperp) < options['max_bperp_for_temp_est']
             temp_sub = options['temp'][ix]
-            temp_range = np.max(options['temp']) - np.min(options['temp'])
-            temp_range_sub = np.max(temp_sub) - np.min(temp_sub)
+            temp_range = np.amax(options['temp']) - np.amin(options['temp'])
+            temp_range_sub = np.amax(temp_sub) - np.amin(temp_sub)
             dph_sub = dph_space[:, ix]  # only ifgs using ith image
             
             n_temp_wraps = options['n_temp_wraps'] * (temp_range_sub / temp_range)
@@ -3737,7 +3736,7 @@ class StaMPSStep:
             bperp_range = np.amax(bperp) - np.amin(bperp)
             ix = np.where(np.abs(np.diff(ifgday_ix, axis=1)) == 1)[0]
             if len(ix) >= len(day) - 1:
-                print('         -> Using sequential daisy chain of interferograms')
+                print('         -> Single image sequential daisy chain of interferograms')
                 dph_sub = dph_space[:, ix]
                 bperp_sub = bperp[ix]
                 bperp_range_sub = np.amax(bperp_sub) - np.amin(bperp_sub)
@@ -3747,7 +3746,7 @@ class StaMPSStep:
                 max_ifgs_per_image = np.amax(ifgs_per_image)
                 max_ix = np.argmax(ifgs_per_image)
                 if max_ifgs_per_image >= len(day) - 2:
-                    print('         -> Using sequential daisy chain of interferograms')
+                    print('         -> Multiple image sequential daisy chain of interferograms')
                     # Select interferograms using the chosen master image
                     ix = G[:, max_ix] != 0
                     gsub = G[ix, max_ix]
@@ -3780,33 +3779,32 @@ class StaMPSStep:
                     dph_sub = dph_sub[:, sort_ix]
                     bperp_sub = bperp_sub[sort_ix]
                     # Compute perpendicular baseline differences between sequential image pairs
-                    bperp_diff = np.diff(bperp_sub, axis=0)
-                    bperp_range_sub = np.amax(bperp_diff) - np.amin(bperp_diff)
+                    bperp_sub = np.diff(bperp_sub, axis=0)
+                    bperp_range_sub = np.amax(bperp_sub) - np.amin(bperp_sub)
                     n_trial_wraps = options['n_trial_wraps'] * (bperp_range_sub / bperp_range)
-                    n_trial_wraps = n_trial_wraps.ravel()[0]
                     n_sub = len(day_sub)
 
                     # Sequential phase differences between adjacent acquisitions
-                    dph_seq = dph_sub[:, 1:] * np.conj(dph_sub[:, :-1])
+                    dph_sub = dph_sub[:, 1:] * np.conj(dph_sub[:, :-1])
 
                     # Normalize to unit magnitude
                     with np.errstate(divide='ignore', invalid='ignore'):
-                        dph_seq /= np.abs(dph_seq)
+                        dph_sub /= np.abs(dph_sub)
                 else:
                     dph_sub = dph_space
                     bperp_sub = bperp
                     bperp_range_sub = bperp_range
                     
-            trial_mult = np.arange(-np.ceil(8 * n_trial_wraps), np.ceil(8 * n_trial_wraps)).astype(int)
+            trial_mult = np.arange(-int(np.ceil(8 * n_trial_wraps).item()), int(np.ceil(8 * n_trial_wraps).item()))
             n_trials = len(trial_mult)
             trial_phase = bperp_sub / bperp_range_sub * np.pi / 4
-            trial_phase_mat = np.exp(-1j * np.outer(trial_phase, trial_mult))
+            trial_phase_mat = np.exp(-1j * trial_phase[:, np.newaxis] * trial_mult[np.newaxis, :])
             K = np.zeros(ui['n_edge'], dtype=np.float32)
             coh = np.zeros(ui['n_edge'], dtype=np.float32)
             
             for i in tqdm(range(ui['n_edge']), desc='         -> Reestimating edges info', unit="edges"):
-                cpxphase = dph_sub[i, :].conj().T
-                cpxphase_mat = np.tile(cpxphase, (n_trials, 1)).T
+                cpxphase = dph_sub[i, :].reshape(-1, 1)
+                cpxphase_mat = np.tile(cpxphase, (1, n_trials))
                 phaser = trial_phase_mat * cpxphase_mat
                 phaser_sum = np.sum(phaser, axis=0)
                 coh_trial = np.abs(phaser_sum) / np.sum(np.abs(cpxphase))
@@ -3819,19 +3817,19 @@ class StaMPSStep:
                     peak_start_ix = 0
                 rising_ix = np.where(np.diff(coh_trial[coh_max_ix:]) > 0)[0]
                 if rising_ix.shape[0] > 0:
-                    peak_end_ix = rising_ix[0] + coh_max_ix
+                    peak_end_ix = rising_ix[0] + coh_max_ix-1
                 else:
                     peak_end_ix = n_trials
                 coh_trial[peak_start_ix:peak_end_ix + 1] = 0
-                if coh_max - np.max(coh_trial) > 0.1:
+                if coh_max - np.amax(coh_trial) > 0.1:
                     K0 = np.pi / 4 / bperp_range_sub * trial_mult[coh_max_ix]
-                    resphase = cpxphase * np.exp(-1j * (K0 * bperp_sub))
+                    resphase = cpxphase.ravel() * np.exp(-1j * (K0 * bperp_sub))
                     offset_phase = np.sum(resphase)
                     resphase = np.angle(resphase * np.conj(offset_phase))
-                    weighting = np.abs(cpxphase)
-                    mopt = np.sum(weighting * bperp_sub * weighting * resphase) / np.sum(weighting * bperp_sub * weighting * bperp_sub)
-                    K[i] = K0 + mopt
-                    phase_residual = cpxphase * np.exp(-1j * (K[i] * bperp_sub))
+                    weighting = np.abs(cpxphase).ravel()
+                    mopt = np.linalg.lstsq((weighting * bperp_sub).reshape(-1, 1), weighting * resphase, rcond=None)[0]
+                    K[i] = K0 + mopt.item()
+                    phase_residual = cpxphase.ravel() * np.exp(-1j * (K[i] * bperp_sub))
                     mean_phase_residual = np.sum(phase_residual)
                     coh[i] = np.abs(mean_phase_residual) / np.sum(np.abs(phase_residual))
                     
@@ -3916,8 +3914,8 @@ class StaMPSStep:
 
                             if GG.shape[0] > 1:
                                 L = np.linalg.cholesky(np.diag(weight_factor.ravel()))     # so V = L L^T
-                                GG_tilde = np.linalg.solve(L, GG)         # L^{-1} G
-                                dph_mean_adj_tilde = np.linalg.solve(L, dph_mean_adj.T)       # L^{-1} ph
+                                GG_tilde = GG * weight_factor         # L^{-1} G
+                                dph_mean_adj_tilde = dph_mean_adj.T * weight_factor      # L^{-1} ph
                                 m = np.linalg.lstsq(GG_tilde, dph_mean_adj_tilde, rcond=None)[0]
                             else:
                                 m = np.zeros((GG.shape[0], ui['n_edge']))
@@ -3958,7 +3956,7 @@ class StaMPSStep:
 
                 # Final noise filtering with circular std
                 dph_noise = np.angle(dph_space * np.exp(-1j * dph_smooth_ifg))
-                noisy_rows = np.std(dph_noise, axis=1) > 2.3
+                noisy_rows = np.std(dph_noise, axis=1) > 1.2
                 dph_noise[noisy_rows, :] = np.nan
                 
             else:
