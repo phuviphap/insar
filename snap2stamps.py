@@ -119,8 +119,9 @@ class Manager:
                 print("-> Note: This step also includes burst finding and splitting for all products")
                 download_success = downloader.download(self.config['project_definition']['raw_data_folder'])
                 if not download_success:
-                    print("ERROR: Download and processing stage failed! Stopping workflow.")
-                    return False
+                    print("WARNING: Some downloads failed, but continuing with available data...")
+                    print("-> The workflow will proceed with whatever data was successfully downloaded")
+                    # Don't return False - continue with the workflow
                 time.sleep(2)
             else:
                 print("-> No new products. Skip downloading and processing!")
