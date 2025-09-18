@@ -417,8 +417,8 @@ class TomoSARControl:
                         interf_filtered=full_interf_filtered)
             
             # Create output directories if they don't exist
-            slc_output_dir = os.path.join(self.input.InSAR_path, 'rslc')
-            interf_output_dir = os.path.join(self.input.InSAR_path, 'diff0')
+            slc_output_dir = os.path.join(self.input.InSAR_path, 'raw/rslc')
+            interf_output_dir = os.path.join(self.input.InSAR_path, 'raw/diff0')
             os.makedirs(slc_output_dir, exist_ok=True)
             os.makedirs(interf_output_dir, exist_ok=True)
             

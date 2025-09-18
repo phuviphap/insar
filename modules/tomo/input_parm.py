@@ -126,7 +126,7 @@ class Input:
         if self.InSAR_processor == 'snap':
             reference_date = self.InSAR_path.strip().split('/')[-1].split('_')[1]
             
-            file_par = f"{self.InSAR_path}/rslc/{reference_date}.rslc.par"
+            file_par = f"{self.InSAR_path}/raw/rslc/{reference_date}.rslc.par"
             
             with open(file_par, 'r') as f:
                 lines = f.readlines()
@@ -139,12 +139,12 @@ class Input:
                     break
 
             # Load image stacks in chunks
-            _slcstack_chunks, nlines, ncols = self.imgread(f"{self.InSAR_path}/rslc", 'rslc', nlines, 'cpxfloat32', verbose=True)
+            _slcstack_chunks, nlines, ncols = self.imgread(f"{self.InSAR_path}/raw/rslc", 'rslc', nlines, 'cpxfloat32', verbose=True)
             self.slcstack["datastack"] = _slcstack_chunks
             self.slcstack["nlines"] = nlines
             self.slcstack["ncols"] = ncols
             
-            _interfstack_chunks, _, _ = self.imgread(f"{self.InSAR_path}/diff0", 'diff', nlines, 'cpxfloat32', verbose=True)
+            _interfstack_chunks, _, _ = self.imgread(f"{self.InSAR_path}/raw/diff0", 'diff', nlines, 'cpxfloat32', verbose=True)
             self.interfstack["datastack"] = _interfstack_chunks
             self.interfstack["nlines"] = nlines
             self.interfstack["ncols"] = ncols
