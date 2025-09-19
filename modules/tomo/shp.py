@@ -2,10 +2,12 @@
 import os
 import sys
 import time
+import gc
 from concurrent.futures import ProcessPoolExecutor
 from datetime import datetime
 
 import numpy as np
+import psutil
 from scipy.ndimage import label
 from tqdm import tqdm
 
@@ -62,70 +64,294 @@ class SHP:
             f.write(f"{timestamp} - {message}\n")
 
     @staticmethod
-    def process_batch(task_batch):
+    def process_batch_optimized(task_batch):
+        """Optimized batch processing for SHP analysis."""
         results = []
         for block, ref, calwin, alpha, init_row, init_col in task_batch:
             npages = block.shape[2]
-            matrix_reshaped = block.reshape(-1, npages).T
-            ref_repeated = np.tile(ref, (matrix_reshaped.shape[1], 1)).T
-            T = BWS(ref_repeated, matrix_reshaped, alpha).run()
+            matrix_reshaped = block.reshape(-1, npages).T  # (npages, win_pixels)
+            ref_reshaped = ref.reshape(-1, 1)  # (npages, 1)
+            T = BWS(ref_reshaped, matrix_reshaped, alpha).run()
             seed_mask = np.reshape(~T, calwin)
             labeled, _ = label(seed_mask)
             mask = (labeled == labeled[init_row, init_col])
             results.append(mask.flatten())
         return results
 
-    def run(self):
+    @staticmethod
+    def process_window_vectorized(window_data, alpha):
+        """Vectorized processing of multiple windows."""
+        blocks, refs, calwin = window_data
+        n_windows = blocks.shape[0]
+        win_size = calwin[0] * calwin[1]
+        npages = blocks.shape[3]
+
+        # Reshape for vectorized processing
+        blocks_reshaped = blocks.reshape(n_windows, -1, npages)  # (n_windows, win_pixels, npages)
+        blocks_transposed = blocks_reshaped.transpose(0, 2, 1)   # (n_windows, npages, win_pixels)
+
+        # Process all windows in parallel
+        results = []
+        for i in range(n_windows):
+            block_data = blocks_transposed[i]  # (npages, win_pixels)
+            ref_data = refs[i]  # (npages,)
+
+            # Statistical test
+            T = BWS(ref_data.reshape(-1, 1), block_data, alpha).run()
+            seed_mask = np.reshape(~T, calwin)
+            labeled, _ = label(seed_mask)
+
+            # Extract connected component for center pixel
+            center_row, center_col = (calwin[0] - 1) // 2, (calwin[1] - 1) // 2
+            mask = (labeled == labeled[center_row, center_col])
+            results.append(mask.flatten())
+
+        return results
+
+    def run_optimized(self):
+        """Optimized SHP computation using vectorized processing."""
         start_time = time.time()
         nlines, nwidths, npages = self.slcstack.shape
-        mlistack = self.slcstack.astype(np.float32)
 
-        RadiusRow = (self.CalWin[0] - 1) // 2
-        RadiusCol = (self.CalWin[1] - 1) // 2
-        InitRow = (self.CalWin[0]+1) // 2
-        InitCol = (self.CalWin[1]+1) // 2
+        self._write_to_log(f"Starting optimized SHP computation for {nlines}x{nwidths} image")
 
-        # Edge padding
-        mlistack_padded = np.pad(mlistack,
-                            ((RadiusRow, RadiusRow), (RadiusCol, RadiusCol), (0, 0)),
-                            mode='symmetric')
-        meanmli = np.mean(mlistack_padded, axis=2)
-        nlines_EP, nwidths_EP = meanmli.shape[:2]
+        # Use vectorized sliding window extraction
+        _PixelInd, _BroNum = self._compute_shp_vectorized()
 
-        # Prepare task list
-        tasks = []
-        for kk in range(InitCol-1, nwidths_EP - RadiusCol):
-            for ll in range(InitRow-1, nlines_EP - RadiusRow):
-                block = mlistack_padded[ll - RadiusRow:ll + RadiusRow + 1,
-                                        kk - RadiusCol:kk + RadiusCol + 1, :]
-                ref = block[RadiusRow, RadiusCol, :]
-                tasks.append((block, ref, self.CalWin, self.Alpha, RadiusRow, RadiusCol))
-
-        total_pixels = len(tasks)
-        _PixelInd = np.zeros((self.CalWin[0] * self.CalWin[1], total_pixels), dtype=bool)
-
-        # Split tasks into chunks of ~10,000
-        block_size = self.CalWin[0] * self.CalWin[1] * self.slcstack.shape[2]
-        bytes_per_task = block_size * 4  # float32
-        memory_limit = 100 * 1024 * 1024  # 100 MB
-        chunk_size = max(1, memory_limit // bytes_per_task)
-        task_batches = [tasks[i:i + chunk_size] for i in range(0, total_pixels, chunk_size)]
-
-        self._write_to_log("SHP family parallel computation started...")
-        idx = 0
-        with ProcessPoolExecutor(max_workers=int(self.config["computing_resources"]["cpu"])) as executor:
-            for result_batch in executor.map(SHP.process_batch, task_batches):
-                for mask in result_batch:
-                    _PixelInd[:, idx] = mask
-                    idx += 1
-                    self._write_to_log(f"SHP Computation Progress: {idx+1}/{total_pixels+1}")
-
-        _BroNum = np.sum(_PixelInd, axis=0).reshape((nlines, nwidths)).astype(np.float32) - 1.0
-        
         end_time = time.time()
-        self._write_to_log(f"SHP Progress finished in {(end_time - start_time)/60.0:.2f} minutes")
+        processing_time = (end_time - start_time) / 60.0
+        self._write_to_log(f"SHP computation completed in {processing_time:.2f} minutes")
+
         return {
             'PixelInd': _PixelInd,
             'BroNum': _BroNum,
             'CalWin': self.CalWin
         }
+
+    def _compute_shp_vectorized(self):
+        """Vectorized SHP computation using efficient window processing."""
+        nlines, nwidths, npages = self.slcstack.shape
+        calwin = self.CalWin
+
+        # Memory-aware chunk sizing
+        available_memory = psutil.virtual_memory().available / (1024**3)  # GB
+        chunk_size = self._calculate_optimal_chunk_size(nlines, nwidths, npages, calwin, available_memory)
+
+        self._write_to_log(f"Available memory: {available_memory:.1f}GB, using chunk size: {chunk_size}x{chunk_size}")
+
+        # Calculate window parameters
+        radius_row = (calwin[0] - 1) // 2
+        radius_col = (calwin[1] - 1) // 2
+
+        # Create windows array with proper shapes
+        windows = self._create_windows_array(calwin, radius_row, radius_col, nlines, nwidths)
+
+        # Vectorized processing in chunks to manage memory
+        pixel_ind_list = []
+        bronum_list = []
+
+        total_chunks = ((nlines + chunk_size - 1) // chunk_size) * ((nwidths + chunk_size - 1) // chunk_size)
+
+        self._write_to_log(f"Processing in {total_chunks} chunks of {chunk_size}x{chunk_size} pixels")
+
+        chunk_idx = 0
+        for row_start in range(0, nlines, chunk_size):
+            row_end = min(row_start + chunk_size, nlines)
+            for col_start in range(0, nwidths, chunk_size):
+                col_end = min(col_start + chunk_size, nwidths)
+
+                chunk_idx += 1
+                if chunk_idx % 10 == 0 or chunk_idx == total_chunks:
+                    memory_usage = psutil.virtual_memory()
+                    self._write_to_log(f"Processing chunk {chunk_idx}/{total_chunks} "
+                                     f"(Memory: {memory_usage.percent:.1f}%)")
+
+                # Extract chunk windows - windows has shape (nlines, nwidths, calwin[0], calwin[1], npages)
+                chunk_windows = windows[row_start:row_end, col_start:col_end]
+
+                self._write_to_log(f"Processing chunk at ({row_start}:{row_end}, {col_start}:{col_end}), "
+                                 f"chunk_windows shape: {chunk_windows.shape}, "
+                                 f"expected individual window shape: {(calwin[0], calwin[1], chunk_windows.shape[-1])}")
+
+                # Process this chunk
+                chunk_pixel_ind, chunk_bronum = self._process_chunk_vectorized(
+                    chunk_windows, calwin, self.Alpha, row_start, col_start)
+
+                pixel_ind_list.append(chunk_pixel_ind)
+                bronum_list.append(chunk_bronum)
+
+                # Force garbage collection after processing each chunk
+                gc.collect()
+
+        # Combine all chunks
+        if pixel_ind_list and bronum_list:
+            # Initialize final arrays
+            win_pixels = calwin[0] * calwin[1]
+            _PixelInd = np.zeros((win_pixels, nlines * nwidths), dtype=bool)
+            _BroNum = np.zeros((nlines, nwidths), dtype=np.float32)
+
+            # Build the arrays by placing chunks in correct spatial positions
+            rows_per_chunk = chunk_size
+            cols_per_chunk = chunk_size
+
+            # Calculate number of chunk rows and columns
+            n_chunk_rows = (nlines + rows_per_chunk - 1) // rows_per_chunk
+            n_chunk_cols = (nwidths + cols_per_chunk - 1) // cols_per_chunk
+
+            idx = 0
+            for row_chunk in range(n_chunk_rows):
+                for col_chunk in range(n_chunk_cols):
+                    if idx < len(bronum_list):
+                        pixel_ind_chunk = pixel_ind_list[idx]
+                        bronum_chunk = bronum_list[idx]
+
+                        chunk_rows, chunk_cols = bronum_chunk.shape
+
+                        row_start = row_chunk * rows_per_chunk
+                        col_start = col_chunk * cols_per_chunk
+                        row_end = min(row_start + chunk_rows, nlines)
+                        col_end = min(col_start + chunk_cols, nwidths)
+
+                        # Place chunk data in correct spatial position
+                        actual_chunk_rows = row_end - row_start
+                        actual_chunk_cols = col_end - col_start
+
+                        # For _BroNum (spatial grid)
+                        _BroNum[row_start:row_end, col_start:col_end] = bronum_chunk[:actual_chunk_rows, :actual_chunk_cols]
+
+                        # For _PixelInd (flattened pixel indices)
+                        for local_i in range(actual_chunk_rows):
+                            for local_j in range(actual_chunk_cols):
+                                global_i = row_start + local_i
+                                global_j = col_start + local_j
+                                pixel_pos = global_i * nwidths + global_j
+                                chunk_pixel_pos = local_i * chunk_cols + local_j
+                                _PixelInd[:, pixel_pos] = pixel_ind_chunk[:, chunk_pixel_pos]
+
+                        idx += 1
+        else:
+            # Fallback for empty results
+            win_pixels = calwin[0] * calwin[1]
+            _PixelInd = np.zeros((win_pixels, nlines * nwidths), dtype=bool)
+            _BroNum = np.zeros((nlines, nwidths), dtype=np.float32)
+
+        return _PixelInd, _BroNum
+
+    def _process_chunk_vectorized(self, chunk_windows, calwin, alpha, row_offset, col_offset):
+        """Process a chunk of windows vectorized."""
+        chunk_rows, chunk_cols = chunk_windows.shape[:2]
+        win_pixels = calwin[0] * calwin[1]
+        npages = chunk_windows.shape[4]
+
+        # Initialize result arrays for this chunk
+        _PixelInd_chunk = np.zeros((win_pixels, chunk_rows * chunk_cols), dtype=bool)
+        _BroNum_chunk = np.zeros((chunk_rows, chunk_cols), dtype=np.float32)
+
+        # Process each window in the chunk
+        pixel_idx = 0
+        for i in range(chunk_rows):
+            for j in range(chunk_cols):
+                # Extract single window: shape should be (calwin[0], calwin[1], npages)
+                window = chunk_windows[i, j]  # This is the actual window data
+
+                # Debug: check window shape
+                if i == 0 and j == 0:  # Only log for first window to avoid spam
+                    self._write_to_log(f"Window shape: {window.shape}, expected: {(calwin[0], calwin[1], chunk_windows.shape[-1])}")
+
+                # Extract center pixel as reference
+                center_row, center_col = (calwin[0] - 1) // 2, (calwin[1] - 1) // 2
+
+                # Ensure window has the right shape
+                if window.shape[0] < center_row + 1 or window.shape[1] < center_col + 1:
+                    # Window is too small, skip or handle differently
+                    pixel_ind = np.ones(calwin[0] * calwin[1], dtype=bool)
+                    self._write_to_log(f"Window too small at ({row_offset+i}, {col_offset+j}), using fallback")
+                else:
+                    ref = window[center_row, center_col, :]  # (npages,)
+
+                    # Perform statistical test
+                    try:
+                        # ref: (npages,) - center pixel values
+                        # window: (calwin[0], calwin[1], npages) -> flatten to (win_pixels, npages)
+                        window_flat = window.reshape(-1, window.shape[-1])  # (win_pixels, npages)
+
+                        # For BWS test, we compare center pixel vs each window pixel
+                        # BWS expects (n_samples, n_variables) where n_samples is time dimension
+                        # Xarray: center pixel (npages, 1) - reference time series
+                        # Yarray: all window pixels (npages, win_pixels) - all time series
+                        ref_reshaped = ref.reshape(-1, 1)  # (npages, 1)
+                        window_transposed = window_flat.T  # (npages, win_pixels)
+
+                        T = BWS(ref_reshaped, window_transposed, alpha).run()
+                        seed_mask = np.reshape(~T, calwin)
+                        labeled, _ = label(seed_mask)
+
+                        # Extract connected component for center pixel
+                        mask = (labeled == labeled[center_row, center_col])
+                        pixel_ind = mask.flatten()
+                    except Exception as e:
+                        # Fallback: mark all pixels as valid if statistical test fails
+                        pixel_ind = np.ones(win_pixels, dtype=bool)
+                        self._write_to_log(f"Statistical test failed at ({row_offset+i}, {col_offset+j}): {str(e)}, using fallback")
+
+                # Store results
+                _PixelInd_chunk[:, pixel_idx] = pixel_ind
+                _BroNum_chunk[i, j] = np.sum(pixel_ind) - 1.0
+                pixel_idx += 1
+
+        return _PixelInd_chunk, _BroNum_chunk
+
+
+    def _calculate_optimal_chunk_size(self, nlines, nwidths, npages, calwin, available_memory_gb):
+        """Calculate optimal chunk size based on available memory."""
+        # Estimate memory per pixel in processing
+        win_pixels = calwin[0] * calwin[1]
+        bytes_per_pixel = 4 * (win_pixels + 1) * npages  # float32 * windows + refs
+        memory_per_chunk_pixel = bytes_per_pixel / (1024**2)  # MB per chunk pixel
+
+        # Target using 70% of available memory for processing
+        target_memory_mb = available_memory_gb * 1024 * 0.7
+        max_pixels = target_memory_mb / memory_per_chunk_pixel
+
+        # Calculate chunk size that fits in memory
+        chunk_size = int(np.sqrt(max_pixels))
+
+        # Constrain to reasonable bounds
+        chunk_size = max(256, min(chunk_size, 2048))  # Between 256x256 and 2048x2048
+
+        # Also constrain by image size
+        chunk_size = min(chunk_size, nlines, nwidths)
+
+        return chunk_size
+
+    def _create_windows_array(self, calwin, radius_row, radius_col, nlines, nwidths):
+        """Create windows array by extracting each window individually."""
+        # Pad the image symmetrically
+        padded = np.pad(self.slcstack,
+                       ((radius_row, radius_row), (radius_col, radius_col), (0, 0)),
+                       mode='symmetric')
+
+        # Create empty array to store windows
+        # Shape: (nlines, nwidths, calwin[0], calwin[1], npages)
+        windows = np.empty((nlines, nwidths, calwin[0], calwin[1], self.slcstack.shape[2]), dtype=self.slcstack.dtype)
+
+        # Extract each window
+        for i in range(nlines):
+            for j in range(nwidths):
+                # Calculate position in padded array
+                padded_i = i + radius_row
+                padded_j = j + radius_col
+
+                # Extract window
+                window = padded[padded_i - radius_row:padded_i - radius_row + calwin[0],
+                              padded_j - radius_col:padded_j - radius_col + calwin[1], :]
+
+                windows[i, j] = window
+
+        self._write_to_log(f"Created windows array: shape {windows.shape}")
+        self._write_to_log(f"Individual window shape: {windows[0,0].shape}")
+        return windows
+
+    def run(self):
+        """Legacy run method - redirects to optimized version."""
+        return self.run_optimized()

@@ -225,6 +225,20 @@ class PSDS:
         mask = np.repeat(mask[:, :, np.newaxis], npages, axis=2)
         self.slcstack["datastack"][mask] = np.abs(self.slcImg_despeckle[mask]) * np.exp(1j * np.angle(self.slcstack["datastack"][mask]))
 
+    def cleanup(self):
+        """Clean up memory references to prevent file handle issues"""
+        # Clear references to potentially large arrays
+        if hasattr(self, 'W'):
+            del self.W
+        if hasattr(self, 'phi_PL'):
+            del self.phi_PL
+        if hasattr(self, 'v_PL'):
+            del self.v_PL
+        if hasattr(self, 'Coh_cal'):
+            del self.Coh_cal
+        if hasattr(self, 'slcImg_despeckle'):
+            del self.slcImg_despeckle
+
     def run(self):
         self.interf_linking()
         self.interf_filtering()
@@ -232,4 +246,8 @@ class PSDS:
         self.slc_filtering()
         # self.interf_export(self.InSAR_path + '/diff0', '.psds')
         # self.slc_export(self.InSAR_path +'/rslc', '.psar')
+
+        # Clean up memory references
+        self.cleanup()
+
         return self.slcstack["datastack"], self.interfstack["datastack"]

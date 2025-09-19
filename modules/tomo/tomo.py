@@ -5,6 +5,7 @@ import time
 from concurrent.futures import ProcessPoolExecutor, as_completed
 
 import numpy as np
+import psutil
 from tqdm import tqdm
 
 project_path = os.path.abspath(os.path.join(__file__, '../../..')).replace("/config", "")
@@ -23,6 +24,7 @@ class TomoSARControl:
         self.project_name = project_name
         self.config_parser = ConfigParser(os.path.join(project_path, "config", "config.json"))
         self.config = self.config_parser.get_project_config(project_name)
+        os.makedirs(self.config["processing_parameters"]["current_result"]+"/tomo", exist_ok=True)
         
         # For SHP analysis
         self.CalWin = [7, 25]  # [row, col]
@@ -39,14 +41,15 @@ class TomoSARControl:
         self.slcstack, self.interfstack = self.input.run()
         
         # Process SHP in chunks
-        if not os.path.exists(os.path.join(self.config["processing_parameters"]["current_result"], "psds.npz")) or \
-            not os.path.exists(os.path.join(self.config["processing_parameters"]["current_result"], "coherence.npz")):
-            if not os.path.exists(os.path.join(self.config["processing_parameters"]["current_result"], "shp.npz")):
-                self.shp = self._process_shp_chunks()['patches']
-                np.savez(os.path.join(self.config["processing_parameters"]["current_result"], "shp.npz"), shp=self.shp)
-                time.sleep(2)
-            else:
-                self.shp = np.load(os.path.join(self.config["processing_parameters"]["current_result"], "shp.npz"), allow_pickle=True)['shp']
+        shp_file = os.path.join(self.config["processing_parameters"]["current_result"], "tomo/shp.npz")
+        if os.path.exists(shp_file):
+            print("-> Loading existing SHP results...")
+            self.shp = np.load(shp_file, allow_pickle=True)['shp']
+        else:
+            print("-> Computing SHP (Statistically Homogeneous Pixels)...")
+            self.shp = self._process_shp_chunks()['patches']
+            np.savez(shp_file, shp=self.shp)
+            time.sleep(2)  # Allow file system to settle
         print("\n")
 
     @staticmethod
@@ -102,9 +105,9 @@ class TomoSARControl:
             'patches': shp_patches
         }
         
-    def process_patch(self, patch_data):
-        """Process a single patch with optimized coherence computation"""
-        patch_idx, slc_patch, interf_patch, shp_data, slcstack, interfstack, CalWin = patch_data
+    def process_patch_buffered(self, patch_data):
+        """Process a single patch and save coherence matrix to disk buffer"""
+        patch_idx, slc_patch, interf_patch, shp_data, slcstack, interfstack, CalWin, buffer_dir = patch_data
         
         # Get patch dimensions
         nlines = slc_patch["end_line"] - slc_patch["start_line"]
@@ -216,42 +219,304 @@ class TomoSARControl:
                     W = Coh[:, :, kk, jj]
                     Coh[:, :, kk, jj] = W + (W - np.diag(temp)).T
         
+        # Save coherence matrix to buffer file immediately (memory-mapped)
+        buffer_file = os.path.join(buffer_dir, f"coherence_patch_{patch_idx}.npy")
+        np.save(buffer_file, Coh)
+
         return {
-            'coherence': Coh,
+            'patch_idx': patch_idx,
+            'buffer_file': buffer_file,
+            'reference_idx': reference_ind,
             'start_line': slc_patch["start_line"],
             'end_line': slc_patch["end_line"],
             'start_col': slc_patch["start_col"],
             'end_col': slc_patch["end_col"]
         }
 
-    def intf_cov(self, slcstack=None, interfstack=None):
+    def intf_cov_chunked(self, slcstack=None, interfstack=None, chunk_size_mb=500):
         """
         Estimate coherence matrix for a stack of interferograms and SLC images.
-        Optimized version with parallel patch processing and vectorized operations.
+        Memory-efficient chunked processing with disk-based buffering.
         """
         start_time = time.time()
         
-        # Process patches in parallel
-        patch_data = [(idx, slc_patch, interf_patch, self.shp[idx], slcstack, interfstack, self.CalWin) 
+        # Create buffer directory for coherence matrices
+        buffer_dir = os.path.join(self.config["processing_parameters"]["current_result"], "tomo", "coherence_buffer")
+        os.makedirs(buffer_dir, exist_ok=True)
+
+        # Clean up any existing buffer files
+        for f in os.listdir(buffer_dir):
+            if f.startswith("coherence_patch_") and f.endswith(".npy"):
+                os.remove(os.path.join(buffer_dir, f))
+
+        # Process patches in chunks to manage memory
+        patch_data = [(idx, slc_patch, interf_patch, self.shp[idx], slcstack, interfstack, self.CalWin, buffer_dir)
                      for idx, (slc_patch, interf_patch) in enumerate(zip(slcstack["datastack"], interfstack["datastack"]))]
         
-        with ProcessPoolExecutor(max_workers=int(self.config["computing_resources"]["cpu"])) as executor:
-            all_coherence_matrices = list(tqdm(
-                executor.map(self.process_patch, patch_data),
-                total=len(patch_data),
-                desc="   -> Processing patches",
-                unit="patch"
-            ))
-        
-        # Get reference indices
-        all_reference_indices = []
-        for slc_patch in slcstack["datastack"]:
-            reference_ind = list(set(slcstack["filename"]) - set(interfstack["filename"]))[0]
-            all_reference_indices.append(slcstack["filename"].index(reference_ind))
+        cpu_count = max(max(1, os.cpu_count()-4), int(self.config["computing_resources"]["cpu"]))
+        print(f"   -> Processing {len(patch_data)} coherence patches with {cpu_count} parallel workers")
+
+        # Process in chunks to avoid memory issues
+        chunk_size = max(1, cpu_count * 2)  # Process 2x CPU count at a time
+        buffer_results = []
+
+        for i in range(0, len(patch_data), chunk_size):
+            chunk_end = min(i + chunk_size, len(patch_data))
+            chunk_data = patch_data[i:chunk_end]
+
+            print(f"   -> Processing chunk {i//chunk_size + 1}/{(len(patch_data) + chunk_size - 1)//chunk_size} "
+                  f"({chunk_end - i} patches)")
+
+            with ProcessPoolExecutor(max_workers=cpu_count) as executor:
+                futures = [executor.submit(self.process_patch_buffered, data) for data in chunk_data]
+
+                for future in tqdm(as_completed(futures), total=len(chunk_data),
+                                 desc=f"   -> Chunk {i//chunk_size + 1}", unit="patch", leave=False):
+                    result = future.result()
+                    buffer_results.append(result)
+
+            # Force garbage collection after each chunk
+            import gc
+            gc.collect()
+
+        # Sort results by patch index
+        buffer_results.sort(key=lambda x: x['patch_idx'])
+
+        # Extract reference indices
+        all_reference_indices = [result['reference_idx'] for result in buffer_results]
 
         end_time = time.time()
-        print(f"   -> Coherence estimation completed in {(end_time - start_time)/60.0:.2f} minutes\n")
-        return all_coherence_matrices, all_reference_indices
+        print(f"   -> Coherence estimation completed in {(end_time - start_time)/60.0:.2f} minutes")
+        print(f"   -> Coherence matrices buffered to: {buffer_dir}\n")
+
+        return buffer_results, all_reference_indices
+
+    def _process_psds_streaming(self, buffer_results, output_file):
+        """
+        Process PSDS in a streaming fashion to handle large datasets.
+        Saves patch results to temporary files and assembles final results.
+        """
+        import gc
+        import os
+
+        # Get dimensions
+        nlines = self.slcstack["nlines"]
+        ncols = self.slcstack["ncols"]
+        npages = self.slcstack["datastack"][0]["datastack"].shape[2]
+        npages_interf = self.interfstack["datastack"][0]["datastack"].shape[2]
+
+        # Calculate memory requirements
+        slc_memory_mb = (nlines * ncols * npages * 8) / (1024 * 1024)  # complex64 = 8 bytes
+        interf_memory_mb = (nlines * ncols * npages_interf * 8) / (1024 * 1024)
+
+        # Get available system memory
+        available_memory = psutil.virtual_memory().available / (1024 * 1024)
+
+        print(f"   -> Full arrays would require: SLC {slc_memory_mb:.1f}MB, Interf {interf_memory_mb:.1f}MB")
+        print(f"   -> Available memory: {available_memory:.1f}MB")
+
+        # Check if we can fit full arrays in memory (leave 2GB buffer)
+        memory_buffer_gb = 2 * 1024  # 2GB buffer
+        if (slc_memory_mb + interf_memory_mb) < (available_memory - memory_buffer_gb):
+            print("   -> Using in-memory processing...")
+            return self._process_psds_in_memory(buffer_results, output_file)
+        else:
+            print("   -> Using disk-based streaming processing...")
+            return self._process_psds_disk_streaming(buffer_results, output_file)
+
+    def _process_psds_in_memory(self, buffer_results, output_file):
+        """Process PSDS with full arrays in memory (when sufficient memory is available)"""
+        nlines = self.slcstack["nlines"]
+        ncols = self.slcstack["ncols"]
+        npages = self.slcstack["datastack"][0]["datastack"].shape[2]
+        npages_interf = self.interfstack["datastack"][0]["datastack"].shape[2]
+
+        full_slc_despeckle = np.zeros((nlines, ncols, npages), dtype=np.complex64)
+        full_interf_filtered = np.zeros((nlines, ncols, npages_interf), dtype=np.complex64)
+
+        for patch_result in tqdm(buffer_results, desc="   -> PSDS processing", unit="patch"):
+            patch_idx = patch_result['patch_idx']
+            buffer_file = patch_result['buffer_file']
+            ref_idx = patch_result['reference_idx']
+
+            # Load coherence matrix as memory-mapped array
+            coh_matrix_memmap = np.load(buffer_file, mmap_mode='r')
+            coh_matrix = {'coherence': coh_matrix_memmap}
+
+            # Get patch data
+            slc_patch = self.slcstack["datastack"][patch_idx]
+            interf_patch = self.interfstack["datastack"][patch_idx]
+
+            # Process patch
+            psds = PSDS(coh_matrix['coherence'], slc_patch, interf_patch,
+                        self.slcstack["filename"], self.interfstack["filename"],
+                        self.shp[patch_idx], ref_idx, self.input.InSAR_path,
+                        self.BroNumthre, self.Cohthre, self.Cohthre_slc_filt,
+                        self.input.InSAR_processor)
+
+            slc_despeckle, interf_filtered = psds.run()
+
+            # Place in full arrays
+            start_line, end_line = patch_result["start_line"], patch_result["end_line"]
+            start_col, end_col = patch_result["start_col"], patch_result["end_col"]
+            full_slc_despeckle[start_line:end_line, start_col:end_col, :] = slc_despeckle
+            full_interf_filtered[start_line:end_line, start_col:end_col, :] = interf_filtered
+
+            # Clean up - ensure all references to memory-mapped arrays are released
+            del coh_matrix_memmap
+            del coh_matrix
+            del psds
+            import gc
+            gc.collect()  # Force garbage collection to release file handles
+
+            # Now it's safe to remove the file
+            os.remove(buffer_file)
+
+        # Save results
+        print("   -> Saving PSDS results...")
+        np.savez(output_file, slc_despeckle=full_slc_despeckle, interf_filtered=full_interf_filtered)
+
+        return full_slc_despeckle, full_interf_filtered
+
+    def _process_psds_disk_streaming(self, buffer_results, output_file):
+        """Process PSDS using disk streaming to handle very large datasets"""
+        import gc
+
+        # Create temporary directory for patch results
+        temp_dir = os.path.join(self.config["processing_parameters"]["current_result"], "tomo", "psds_temp")
+        os.makedirs(temp_dir, exist_ok=True)
+
+        # Clean up any existing temp files
+        for f in os.listdir(temp_dir):
+            if f.startswith("patch_result_") and f.endswith(".npz"):
+                os.remove(os.path.join(temp_dir, f))
+
+        print(f"   -> Using temporary directory: {temp_dir}")
+
+        # Process patches and save results to temporary files
+        patch_files = []
+        for patch_result in tqdm(buffer_results, desc="   -> PSDS processing", unit="patch"):
+            patch_idx = patch_result['patch_idx']
+            buffer_file = patch_result['buffer_file']
+            ref_idx = patch_result['reference_idx']
+
+            # Load coherence matrix as memory-mapped array
+            coh_matrix_memmap = np.load(buffer_file, mmap_mode='r')
+            coh_matrix = {'coherence': coh_matrix_memmap}
+
+            # Get patch data
+            slc_patch = self.slcstack["datastack"][patch_idx]
+            interf_patch = self.interfstack["datastack"][patch_idx]
+
+            # Process patch
+            psds = PSDS(coh_matrix['coherence'], slc_patch, interf_patch,
+                        self.slcstack["filename"], self.interfstack["filename"],
+                        self.shp[patch_idx], ref_idx, self.input.InSAR_path,
+                        self.BroNumthre, self.Cohthre, self.Cohthre_slc_filt,
+                        self.input.InSAR_processor)
+
+            slc_despeckle, interf_filtered = psds.run()
+
+            # Save patch result to temporary file
+            patch_file = os.path.join(temp_dir, f"patch_result_{patch_idx}.npz")
+            np.savez(patch_file,
+                    slc_despeckle=slc_despeckle,
+                    interf_filtered=interf_filtered,
+                    start_line=patch_result["start_line"],
+                    end_line=patch_result["end_line"],
+                    start_col=patch_result["start_col"],
+                    end_col=patch_result["end_col"])
+
+            patch_files.append(patch_file)
+
+            # Clean up coherence matrix
+            del coh_matrix_memmap
+            os.remove(buffer_file)
+
+            # Force garbage collection periodically
+            if len(patch_files) % 10 == 0:
+                gc.collect()
+
+        # Assemble final results from temporary files
+        print("   -> Assembling final results from temporary files...")
+        full_slc_despeckle, full_interf_filtered = self._assemble_psds_results(patch_files, output_file, temp_dir)
+
+        # Clean up temporary directory
+        import shutil
+        shutil.rmtree(temp_dir)
+
+        return full_slc_despeckle, full_interf_filtered
+
+    def _assemble_psds_results(self, patch_files, output_file, temp_dir):
+        """Assemble final PSDS results from patch files in a memory-efficient way"""
+        if not patch_files:
+            raise ValueError("No patch files to assemble")
+
+        # Get dimensions from first patch
+        first_patch = np.load(patch_files[0], allow_pickle=True)
+        patch_lines = first_patch['end_line'] - first_patch['start_line']
+        patch_cols = first_patch['end_col'] - first_patch['start_col']
+
+        # Estimate full image dimensions
+        max_line = max(np.load(f, allow_pickle=True)['end_line'] for f in patch_files)
+        max_col = max(np.load(f, allow_pickle=True)['end_col'] for f in patch_files)
+
+        # Get SLC and interferogram dimensions
+        nlines = self.slcstack["nlines"]
+        ncols = self.slcstack["ncols"]
+        npages = self.slcstack["datastack"][0]["datastack"].shape[2]
+        npages_interf = self.interfstack["datastack"][0]["datastack"].shape[2]
+
+        print(f"   -> Assembling {nlines}x{ncols} image from {len(patch_files)} patches")
+
+        # Create output arrays in chunks to manage memory
+        chunk_size_lines = min(1000, nlines)  # Process in chunks of 1000 lines
+
+        # Initialize final arrays on disk using numpy.memmap for very large arrays
+        slc_file = os.path.join(temp_dir, "full_slc_despeckle.dat")
+        interf_file = os.path.join(temp_dir, "full_interf_filtered.dat")
+
+        # Create memory-mapped arrays for final results
+        full_slc_despeckle = np.memmap(slc_file, dtype=np.complex64, mode='w+',
+                                      shape=(nlines, ncols, npages))
+        full_interf_filtered = np.memmap(interf_file, dtype=np.complex64, mode='w+',
+                                        shape=(nlines, ncols, npages_interf))
+
+        # Assemble results patch by patch
+        for patch_file in tqdm(patch_files, desc="   -> Assembling patches", unit="patch"):
+            patch_data = np.load(patch_file, allow_pickle=True)
+
+            start_line = patch_data['start_line']
+            end_line = patch_data['end_line']
+            start_col = patch_data['start_col']
+            end_col = patch_data['end_col']
+
+            # Copy data to final arrays
+            full_slc_despeckle[start_line:end_line, start_col:end_col, :] = patch_data['slc_despeckle']
+            full_interf_filtered[start_line:end_line, start_col:end_col, :] = patch_data['interf_filtered']
+
+            # Clean up patch file
+            os.remove(patch_file)
+
+        # Flush memory-mapped arrays to disk
+        full_slc_despeckle.flush()
+        full_interf_filtered.flush()
+
+        # Load arrays into memory for final save (in chunks if needed)
+        print("   -> Finalizing results...")
+        final_slc = np.array(full_slc_despeckle)
+        final_interf = np.array(full_interf_filtered)
+
+        # Clean up memory-mapped files
+        del full_slc_despeckle, full_interf_filtered
+        os.remove(slc_file)
+        os.remove(interf_file)
+
+        # Save final results
+        print("   -> Saving PSDS results...")
+        np.savez(output_file, slc_despeckle=final_slc, interf_filtered=final_interf)
+
+        return final_slc, final_interf
     
     def interf_export(self, path, extension):
         """
@@ -335,6 +600,10 @@ class TomoSARControl:
             fid.close()
     
     def run(self):
+        # Check if all processing is already complete
+        psds_file = os.path.join(self.config["processing_parameters"]["current_result"], "tomo/psds.npz")
+        shp_file = os.path.join(self.config["processing_parameters"]["current_result"], "tomo/shp.npz")
+        
         if self.input.ComSAR_flag:
             print("Step 2: COMSAR estimation\n")
             # Process each patch separately
@@ -350,87 +619,104 @@ class TomoSARControl:
                        self.Cohthre_slc_filt,
                        self.input.Unified_flag,
                        self.input.InSAR_processor).run()
+
+            print("-> ComSAR processing complete!\n")
         else:
             print("Step 2: PSDS estimation\n")
-            if not os.path.exists(os.path.join(self.config["processing_parameters"]["current_result"], "psds.npz")):
-                if not os.path.exists(os.path.join(self.config["processing_parameters"]["current_result"], "coherence.npz")):
-                    print("-> Computing SHP-based coherence started...")
-                    all_coherence_matrices, all_reference_indices = self.intf_cov(self.slcstack, self.interfstack)
-                    np.savez(os.path.join(self.config["processing_parameters"]["current_result"], "coherence.npz"), coherence=all_coherence_matrices, reference_indices=all_reference_indices)
-                else:
-                    print("-> Loading existing coherence matrix...")
-                    all_coherence_matrices = np.load(os.path.join(self.config["processing_parameters"]["current_result"], "coherence.npz"), allow_pickle=True)['coherence']
-                    all_reference_indices = np.load(os.path.join(self.config["processing_parameters"]["current_result"], "coherence.npz"), allow_pickle=True)['reference_indices']
-            
+
+            # Initialize variables
+            full_slc_despeckle = None
+            full_interf_filtered = None
+
             # Check if PSDS results already exist
-            psds_result_file = os.path.join(self.config["processing_parameters"]["current_result"], "psds.npz")
-            if os.path.exists(psds_result_file):
+            if os.path.exists(psds_file) and os.path.exists(shp_file):
+                print("-> All processing results (SHP and PSDS) already exist. Skipping workflow.\n")
                 print("-> Loading existing PSDS results...")
-                psds_data = np.load(psds_result_file, allow_pickle=True)
+                psds_data = np.load(psds_file, allow_pickle=True)
                 full_slc_despeckle = psds_data['slc_despeckle']
                 full_interf_filtered = psds_data['interf_filtered']
+                print("-> Processing complete! All results loaded from cache.\n")
             else:
-                # Initialize full stacks
-                print("-> Refining pixels...")
-                nlines = self.slcstack["nlines"]
-                ncols = self.slcstack["ncols"]
-                npages = self.slcstack["datastack"][0]["datastack"].shape[2]
-                npages_interf = self.interfstack["datastack"][0]["datastack"].shape[2]
-                
-                full_slc_despeckle = np.zeros((nlines, ncols, npages), dtype=np.complex64)
-                full_interf_filtered = np.zeros((nlines, ncols, npages_interf), dtype=np.complex64)
-                
-                for patch_idx, (slc_patch, interf_patch, coh_matrix, ref_idx) in tqdm(enumerate(
-                    zip(self.slcstack["datastack"], self.interfstack["datastack"], 
-                        all_coherence_matrices, all_reference_indices)), total=len(self.slcstack['datastack']), desc="   -> PSDS estimation", unit="patch"):
-                    
-                    # Get patch dimensions and positions
-                    start_line = slc_patch["start_line"]
-                    end_line = slc_patch["end_line"]
-                    start_col = slc_patch["start_col"]
-                    end_col = slc_patch["end_col"]
-                    
-                    # Process the patch
-                    psds = PSDS(coh_matrix['coherence'], slc_patch,
-                             interf_patch,
-                             self.slcstack["filename"],
-                             self.interfstack["filename"],
-                             self.shp[patch_idx],
-                             ref_idx,
-                             self.input.InSAR_path,
-                             self.BroNumthre,
-                             self.Cohthre,
-                             self.Cohthre_slc_filt,
-                             self.input.InSAR_processor)
-                    
-                    # Get processed results
-                    slc_despeckle, interf_filtered = psds.run()
-                    
-                    # Place results in full stacks
-                    full_slc_despeckle[start_line:end_line, start_col:end_col, :] = slc_despeckle
-                    full_interf_filtered[start_line:end_line, start_col:end_col, :] = interf_filtered
-                
-                # Save PSDS results
-                print("-> Saving PSDS results...")
-                np.savez(psds_result_file,
-                        slc_despeckle=full_slc_despeckle,
-                        interf_filtered=full_interf_filtered)
+                # Check if coherence matrices exist, otherwise compute them
+                coherence_dir = os.path.join(self.config["processing_parameters"]["current_result"], "tomo/coherence_buffer")
+                if os.path.exists(coherence_dir) and os.listdir(coherence_dir):
+                    print("-> Loading existing coherence matrices...")
+                    # List all coherence buffer files
+                    buffer_files = [os.path.join(coherence_dir, f) for f in os.listdir(coherence_dir)
+                                  if f.startswith('coherence_patch_') and f.endswith('.npy')]
+                    buffer_results = []
+
+                    # Get actual patch boundaries from the data
+                    for i, buffer_file in enumerate(sorted(buffer_files)):
+                        # Extract patch index from filename
+                        patch_idx = int(buffer_file.split('coherence_patch_')[1].split('.npy')[0])
+
+                        # Get actual patch boundaries from the data structure
+                        if patch_idx < len(self.slcstack["datastack"]):
+                            slc_patch = self.slcstack["datastack"][patch_idx]
+                            start_line = slc_patch["start_line"]
+                            end_line = slc_patch["end_line"]
+                            start_col = slc_patch["start_col"]
+                            end_col = slc_patch["end_col"]
+                        else:
+                            # Fallback to approximate values if patch index is out of range
+                            start_line = i * 1000
+                            end_line = (i + 1) * 1000
+                            start_col = 0
+                            end_col = 1000
+
+                        # Try to determine reference index from data structure
+                        reference_idx = None
+                        if patch_idx < len(self.slcstack["datastack"]) and patch_idx < len(self.interfstack["datastack"]):
+                            try:
+                                # Determine reference index the same way as in process_patch_buffered
+                                slc_filenames = self.slcstack["filename"]
+                                interf_filenames = self.interfstack["filename"]
+                                reference_ind = list(set(slc_filenames) - set(interf_filenames))[0]
+                                reference_idx = slc_filenames.index(reference_ind)
+                            except (ValueError, IndexError):
+                                reference_idx = None
+
+                        # Reconstruct buffer result structure with correct boundaries
+                        buffer_results.append({
+                            'patch_idx': patch_idx,
+                            'buffer_file': buffer_file,
+                            'reference_idx': reference_idx,
+                            'start_line': start_line,
+                            'end_line': end_line,
+                            'start_col': start_col,
+                            'end_col': end_col
+                        })
+                else:
+                    # Compute coherence matrices with chunked buffer approach
+                    print("-> Computing SHP-based coherence...")
+                    buffer_results, all_reference_indices = self.intf_cov_chunked(self.slcstack, self.interfstack)
+
+                # Process PSDS in streaming fashion to avoid memory issues
+                print("-> Refining pixels with streaming PSDS...")
+                full_slc_despeckle, full_interf_filtered = self._process_psds_streaming(buffer_results, psds_result_file)
             
+            # Ensure we have valid results before proceeding
+            if full_slc_despeckle is None or full_interf_filtered is None:
+                raise ValueError("PSDS processing failed to produce valid results")
+
             # Create output directories if they don't exist
             slc_output_dir = os.path.join(self.input.InSAR_path, 'raw/rslc')
             interf_output_dir = os.path.join(self.input.InSAR_path, 'raw/diff0')
             os.makedirs(slc_output_dir, exist_ok=True)
             os.makedirs(interf_output_dir, exist_ok=True)
-            
+
             # Export SLC files
             # print("-> Exporting processed SLC files...")
             self.slcstack["datastack"] = full_slc_despeckle
             self.slc_export(slc_output_dir, '.psar')
-            
+
             # Export interferogram files
             # print("-> Exporting processed interferogram files...")
             self.interfstack["datastack"] = full_interf_filtered
             self.interf_export(interf_output_dir, '.psds')
+
+            print("-> Processing complete! Results exported to raw/rslc and raw/diff0 directories.\n")
 
 if __name__ == "__main__":
     TomoSARControl(project_name="maychai").run()
