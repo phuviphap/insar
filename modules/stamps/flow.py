@@ -2547,11 +2547,9 @@ class StaMPSStep:
                 ph_patch_chunk = pm['ph_patch'][start_idx:end_idx]
                 K_ps_chunk = pm['K_ps'][start_idx:end_idx]
                 
-                # Split complex multiplication into real and imaginary parts
                 ph_conj = ph_chunk * np.conj(ph_patch_chunk)
-                exp_term = np.exp(-1j * (np.tile(K_ps_chunk, (1, ps['n_ifg'][0][0])) * bp['bperp_mat'][start_idx:end_idx]))
+                exp_term = np.exp(-1j * (K_ps_chunk[:, None] * bp['bperp_mat'][start_idx:end_idx]))
                 ph_diff[start_idx:end_idx] = np.angle(ph_conj * exp_term)
-                
             else:
                 bperp_mat = np.hstack([
                     bp['bperp_mat'][start_idx:end_idx, :ps['master_ix'][0][0]],
@@ -2565,11 +2563,11 @@ class StaMPSStep:
                 ])
                 
                 # Split complex multiplication into real and imaginary parts
+                K = pm['K_ps'].reshape(-1, 1).flatten()[start_idx:end_idx][:, None]
+                C = pm['C_ps'].reshape(-1, 1).flatten()[start_idx:end_idx][:, None]
+
                 ph_conj = ph[start_idx:end_idx] * np.conj(ph_patch)
-                exp_term = np.exp(-1j * (
-                    np.tile(pm['K_ps'].reshape(-1, 1).flatten()[start_idx:end_idx], (ps['n_ifg'][0][0], 1)).T * bperp_mat + 
-                    np.tile(pm['C_ps'].reshape(-1, 1).flatten()[start_idx:end_idx], (ps['n_ifg'][0][0], 1)).T
-                ))
+                exp_term = np.exp(-1j * (K * bperp_mat + C))
                 ph_diff[start_idx:end_idx] = np.angle(ph_conj * exp_term)
 
         ifg_std = np.sqrt(np.sum(ph_diff ** 2, axis=0) / n_ps) * 180 / np.pi
@@ -3894,9 +3892,6 @@ class StaMPSStep:
                         dph_sub_angle = np.angle(dph_sub)
                         n_sub = len(day_sub)
                         dph_smooth = np.zeros((ui['n_edge'], n_sub), dtype=complex)
-
-                        dph_smooth = np.zeros_like(dph_sub, dtype=np.complex128)
-
                         for i1 in range(n_sub):
                             time_diff = (day_sub[i1] - day_sub).astype(np.float64)  # shape: (n_sub,)
     
@@ -3904,11 +3899,11 @@ class StaMPSStep:
                             weight_factor = weight_factor / np.sum(weight_factor)
                             weight_factor = weight_factor.reshape(-1, 1) # shape: (n_sub, 1)
 
-                            dph_mean = np.sum(dph_sub * weight_factor.T, axis=1) # shape: (n_edge,)
+                            dph_mean = np.sum(dph_sub * np.repeat(weight_factor, ui['n_edge'], axis=1).T, axis=1) # shape: (n_edge,)
 
                             # Subtract weighted phase mean (wrapped)
                             dph_mean_angle = np.angle(dph_mean)
-                            dph_mean_adj = (dph_sub_angle - np.tile(dph_mean_angle, (n_sub, 1)).T + np.pi) % (2 * np.pi) - np.pi  # shape: (n_edge, n_sub)
+                            dph_mean_adj = np.mod(dph_sub_angle - np.tile(dph_mean_angle, (n_sub, 1)).T + np.pi, 2 * np.pi) - np.pi  # shape: (n_edge, n_sub)
 
                             GG = np.concatenate((np.ones((n_sub, 1)), time_diff.reshape(-1,1)), axis=1)  # shape: (n_sub, 1)
 
@@ -3926,20 +3921,19 @@ class StaMPSStep:
                         phase_1 = np.angle(dph_smooth[:, 0])
                         delta_phase = np.angle(dph_smooth[:, 1:] * np.conj(dph_smooth[:, :-1]))
                         dph_smooth_sub = np.cumsum(np.hstack([phase_1[:, np.newaxis], delta_phase]), axis=1)
-
                         close_master_ix = np.where(slave_ix - i > 0)[0]
                         if len(close_master_ix) == 0:
-                            close_master_ix = [n_sub - 1]
+                            close_master_ix = np.array([n_sub - 1])
                         else:
-                            close_master_ix = close_master_ix[0]
-                            if close_master_ix > 0:
-                                close_master_ix = [close_master_ix - 1, close_master_ix]
+                            j = close_master_ix[0]
+                            if j > 0:
+                                close_master_ix = np.array([j - 1, j])
                             else:
-                                close_master_ix = [close_master_ix]
+                                close_master_ix = np.array([j])
 
-                        dph_close_master = np.mean(dph_smooth_sub[:, close_master_ix], axis=1)
+                        dph_close_master = np.mean(dph_smooth_sub[:, close_master_ix], axis=1, keepdims=True)
                         ref_angle = np.angle(np.exp(1j * dph_close_master))
-                        dph_smooth_sub = dph_smooth_sub - dph_close_master[:, np.newaxis] + ref_angle[:, np.newaxis]
+                        dph_smooth_sub = dph_smooth_sub - dph_close_master + ref_angle
                         dph_smooth_sub *= sign_ix
 
                         already_sub_ix = np.where(~np.isnan(dph_smooth_ifg[0, ix]))[0]
@@ -3954,9 +3948,9 @@ class StaMPSStep:
 
                         dph_smooth_ifg[:, ix_true[keep_ix]] = dph_smooth_sub[:, keep_ix]
 
-                # Final noise filtering with circular std
+                # Final noise filtering
                 dph_noise = np.angle(dph_space * np.exp(-1j * dph_smooth_ifg))
-                noisy_rows = np.std(dph_noise, axis=1) > 1.2
+                noisy_rows = np.std(dph_noise, axis=1, ddof=1) > 1.2
                 dph_noise[noisy_rows, :] = np.nan
                 
             else:
