@@ -1,4 +1,5 @@
 # type: ignore
+import json
 import os
 import sys
 import time
@@ -11,11 +12,11 @@ from tqdm import tqdm
 project_path = os.path.abspath(os.path.join(__file__, '../../..')).replace("/config", "")
 sys.path.append(project_path)
 
+from config.parser import ConfigParser
 from modules.tomo.comsar_estimator import ComSAR
 from modules.tomo.input_parm import Input
 from modules.tomo.psds_estimator import PSDS
 from modules.tomo.shp import SHP
-from config.parser import ConfigParser
 
 
 class TomoSARControl:
@@ -719,4 +720,6 @@ class TomoSARControl:
             print("-> Processing complete! Results exported to raw/rslc and raw/diff0 directories.\n")
 
 if __name__ == "__main__":
-    TomoSARControl(project_name="maychai").run()
+    with open(os.path.join(project_path, "in.json"), "r") as f:
+        project_name = json.load(f)["PROJECT_NAME"]
+    TomoSARControl(project_name=project_name).run()
