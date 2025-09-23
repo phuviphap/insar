@@ -59,7 +59,7 @@ class PSDS:
                 self.v_PL[kk, jj, :] = v
                 self.Coh_cal[kk, jj] = (np.sum(np.abs(temp_coh)) - n_slc) / (n_slc**2 - n_slc)
 
-    def _linking(self, method=1):
+    def _linking(self, method=2):
         """
         Python version of MATLAB phase_linking function.
         
@@ -92,6 +92,7 @@ class PSDS:
         R[~np.isfinite(R)] = 1e-14
 
         if method == 1:
+            print("-> EMI method")
             # EMI method
             eigvals, eigvecs = np.linalg.eig(R)
             min_idx = np.argmin(np.real(eigvals))
@@ -99,10 +100,12 @@ class PSDS:
             phi = phi_emi - phi_emi[self.reference_idx]
 
         elif method == 2:
+            print("-> MLE method")
             # MLE method
             U, _, _ = np.linalg.svd(self.W + 1e-14 * np.eye(N))
             phi_initial = np.angle(U[:, 0] / U[self.reference_idx, 0])
             phi_mle = phi_initial.copy()
+            R = self.W * np.abs(self.W)
             for _ in range(10):
                 for p in range(N):
                     not_p = np.delete(np.arange(N), p)
