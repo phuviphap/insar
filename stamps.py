@@ -1,23 +1,24 @@
 # type: ignore
 import os
+import platform
 import re
 import sys
 import warnings
-import platform
-from datetime import timedelta
+
+from scipy.spatial import cKDTree
 
 # Suppress pkg_resources deprecation warnings
 warnings.filterwarnings("ignore", message="pkg_resources is deprecated as an API", category=UserWarning)
 
 import geopandas as gpd
 import jenkspy
-import matplotlib.pyplot as plt
 import matplotlib.colors as mcolors
+import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 import scipy.io as sio
-from shapely.geometry import Point
 from affine import Affine
+from shapely.geometry import Point
 
 project_folder = os.path.split(os.path.abspath(__file__))[0].replace("\\", "/")
 sys.path.append(project_folder)
@@ -310,9 +311,115 @@ class StaMPSEXE:
                 (lonlat[:, 1] >= min(lat_rg)) & (lonlat[:, 1] <= max(lat_rg))
         else:
             mask = np.ones(lonlat.shape[0], dtype=bool)
+
+        # Load raw lonlat
+        raw_lonlat_file = os.path.join(self.config["processing_parameters"]["current_result"], identity, 'pscands.1.ll')
+        raw_lonlat_actual = np.loadtxt(raw_lonlat_file).reshape((-1, 2))  # (N_raw, 2)
+
+        # Load interp lonlat
+        interp_lonlat_file = os.path.join(self.config["processing_parameters"]["current_result"], identity, 'step6/phuw2.mat')
+        interp_lonlat_actual = sio.loadmat(interp_lonlat_file)['lonlat']  # (2, N_interp)
+        interp_points = interp_lonlat_actual  # (N_interp, 2)
+
+        # Build KD-tree for fast nearest-neighbor search
+        tree = cKDTree(raw_lonlat_actual)
+
+        # Query nearest raw point for each interp point
+        distances, nearest_indices = tree.query(interp_points, k=1)
+
+        # Map back to raw coordinates
+        interp_lonlat_corrected = raw_lonlat_actual[nearest_indices]  # (N_interp, 2)
+
+        # Calculate RMSE and residual errors
+        # Error between original interp and nearest raw points
+        original_interp_error = np.sqrt(np.mean((interp_points - raw_lonlat_actual[nearest_indices])**2))
+
+        # Error between corrected interp and nearest raw points (should be 0 since they're mapped to raw points)
+        corrected_interp_error = np.sqrt(np.mean((interp_lonlat_corrected - raw_lonlat_actual[nearest_indices])**2))
+
+        # Calculate residuals for each coordinate
+        lon_residuals = interp_points[:, 0] - raw_lonlat_actual[nearest_indices, 0]
+        lat_residuals = interp_points[:, 1] - raw_lonlat_actual[nearest_indices, 1]
+
+        # Calculate coordinate-wise RMSE
+        lon_rmse = np.sqrt(np.mean(lon_residuals**2))
+        lat_rmse = np.sqrt(np.mean(lat_residuals**2))
+
+        print(f"\n   === ERROR ANALYSIS ===")
+        print(f"   Original Interp vs Raw RMSE: {original_interp_error:.16f} degrees")
+        print(f"   Corrected Interp vs Raw RMSE: {corrected_interp_error:.16f} degrees")
+        print(f"   Longitude RMSE: {lon_rmse:.16f} degrees")
+        print(f"   Latitude RMSE: {lat_rmse:.16f} degrees")
+        print(f"   Mean nearest distance: {np.mean(distances):.16f} degrees")
+        print(f"   Max nearest distance: {np.max(distances):.16f} degrees")
+        print(f"   Standard deviation of distances: {np.std(distances):.16f} degrees")
+
+        # Convert to meters (approximate)
+        earth_radius_km = 6371.0
+        deg_to_km = np.pi * earth_radius_km / 180.0
+        print(f"\n   === ERROR IN METERS (approximate) ===")
+        print(f"   Original Interp vs Raw RMSE: {original_interp_error * deg_to_km * 1000:.16f} meters")
+        print(f"   Longitude RMSE: {lon_rmse * deg_to_km * 1000:.16f} meters")
+        print(f"   Latitude RMSE: {lat_rmse * deg_to_km * 1000:.16f} meters")
+        print(f"   Mean nearest distance: {np.mean(distances) * deg_to_km * 1000:.16f} meters\n")
+
+        # Plot the interp corrected points
+        plt.figure(figsize=(24, 12))
+
+        # Plot raw points
+        plt.scatter(raw_lonlat_actual[:, 0], raw_lonlat_actual[:, 1], 
+                c='blue', s=10, alpha=0.5, label='Raw Points')
+
+        # Plot original interp points
+        plt.scatter(interp_points[:, 0], interp_points[:, 1], 
+                c='red', s=5, alpha=0.5, label='Original Interp Points')
+
+        # Plot corrected interp points
+        plt.scatter(interp_lonlat_corrected[:, 0], interp_lonlat_corrected[:, 1], 
+                c='green', s=5, alpha=0.5, label='Corrected Interp Points')
+
+        plt.xlabel('Longitude (degrees)')
+        plt.ylabel('Latitude (degrees)')
+        plt.title(f'Comparison: Raw, Original Interp, and Corrected Interp Points\nRMSE: {original_interp_error:.16f}° ({original_interp_error * deg_to_km * 1000:.1f}m)')
+        plt.legend()
+        plt.grid(True, alpha=0.3)
+        plt.axis('equal')
+        plt.tight_layout()
+        plt.savefig(os.path.join(self.config["processing_parameters"]["current_result"], identity, 'img_results/lonlat_correction.png'))
+        plt.clf()
+        plt.close()
+
+        # Plot residual distribution
+        plt.figure(figsize=(24, 12))
+
+        plt.subplot(1, 3, 1)
+        plt.hist(lon_residuals, bins=50, alpha=0.7, color='red')
+        plt.xlabel('Longitude Residual (degrees)')
+        plt.ylabel('Frequency')
+        plt.title(f'Longitude Residuals\nRMSE: {lon_rmse:.16f}°')
+        plt.grid(True, alpha=0.3)
+
+        plt.subplot(1, 3, 2)
+        plt.hist(lat_residuals, bins=50, alpha=0.7, color='blue')
+        plt.xlabel('Latitude Residual (degrees)')
+        plt.ylabel('Frequency')
+        plt.title(f'Latitude Residuals\nRMSE: {lat_rmse:.16f}°')
+        plt.grid(True, alpha=0.3)
+
+        plt.subplot(1, 3, 3)
+        plt.hist(distances, bins=50, alpha=0.7, color='green')
+        plt.xlabel('Distance to Nearest Raw Point (degrees)')
+        plt.ylabel('Frequency')
+        plt.title(f'Distance Distribution\nMean: {np.mean(distances):.16f}°')
+        plt.grid(True, alpha=0.3)
+
+        plt.tight_layout()
+        plt.savefig(os.path.join(self.config["processing_parameters"]["current_result"], identity, 'img_results/lonlat_residuals.png'))
+        plt.clf()
+        plt.close()
         
         xy = xy[mask]
-        lonlat = lonlat[mask]
+        lonlat = interp_lonlat_corrected[mask]
         hgt = hgt[mask]
         coh_ps = coh_ps[mask]
         ph_disp = ph_disp[mask]
@@ -442,12 +549,10 @@ class StaMPSEXE:
         patch_paths = [os.path.join(self.config["processing_parameters"]["current_result"], f) for f in os.listdir(self.config["processing_parameters"]["current_result"]) if f.startswith('PATCH_')]
         patch_identifier = [f for f in os.listdir(self.config["processing_parameters"]["current_result"]) if f.startswith('PATCH_')]
         for path, identity in zip(patch_paths, patch_identifier):
-            csv_filename = os.path.join(self.config["project_definition"]["data_folder"], f"geom/{self.config['processing_parameters']['current_result'].split('/')[-1]}_{identity}_cr.csv")
+            csv_filename = os.path.join(self.config["project_definition"]["data_folder"], f"geom/{self.config['processing_parameters']['current_result'].split('/')[-2]}_{identity}_cr.csv")
             self.csv_files.append(csv_filename)
-            # dem_err = self.ps_dem_err(identity)
-            # self.ps_lonlat_err(dem_err, identity)
-            self.ps_export_gis(csv_filename, os.path.join(self.config["project_definition"]["data_folder"], f"geom/{self.config['processing_parameters']['current_result'].split('/')[-1]}_{identity}.shp"), [], [], 'ortho', identity)
+            self.ps_export_gis(csv_filename, os.path.join(self.config["project_definition"]["data_folder"], f"geom/{self.config['processing_parameters']['current_result'].split('/')[-2]}_{identity}.shp"), [], [], 'ortho', identity)
         return self.csv_files
 
 if __name__ == "__main__":
-    StaMPSEXE(project_name="noibai").run()
+    StaMPSEXE(project_name="maychai").run()
