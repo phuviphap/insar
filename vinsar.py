@@ -1,9 +1,13 @@
 #type:ignore
+import warnings
 from snap2stamps import Manager
 from stamps import StaMPSEXE
 from crlink import CRLink
 import time
 import json
+
+# Suppress pkg_resources deprecation warnings
+warnings.filterwarnings("ignore", message="pkg_resources is deprecated as an API", category=UserWarning)
 
 if __name__ == "__main__":
     with open("in.json", "r") as config_file:

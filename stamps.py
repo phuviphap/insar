@@ -2,8 +2,12 @@
 import os
 import re
 import sys
+import warnings
 import platform
 from datetime import timedelta
+
+# Suppress pkg_resources deprecation warnings
+warnings.filterwarnings("ignore", message="pkg_resources is deprecated as an API", category=UserWarning)
 
 import geopandas as gpd
 import jenkspy

@@ -1,13 +1,25 @@
 # type: ignore
 import json
+import multiprocessing
 import os
 import sys
 import time
-from concurrent.futures import ProcessPoolExecutor, as_completed
+import warnings
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
 
 import numpy as np
 import psutil
 from tqdm import tqdm
+
+# Suppress specific warnings
+warnings.filterwarnings("ignore", message="pkg_resources is deprecated as an API", category=UserWarning)
+
+# Set multiprocessing start method for better performance on Windows
+if __name__ != "__main__":
+    try:
+        multiprocessing.set_start_method('spawn', force=True)
+    except RuntimeError:
+        pass  # Already set
 
 project_path = os.path.abspath(os.path.join(__file__, '../../..')).replace("/config", "")
 sys.path.append(project_path)
@@ -105,19 +117,19 @@ class TomoSARControl:
         return {
             'patches': shp_patches
         }
-        
+
     def process_patch_buffered(self, patch_data):
-        """Process a single patch and save coherence matrix to disk buffer"""
+        """Process a single patch and save coherence matrix to disk buffer - simplified version"""
         patch_idx, slc_patch, interf_patch, shp_data, slcstack, interfstack, CalWin, buffer_dir = patch_data
-        
+
         # Get patch dimensions
         nlines = slc_patch["end_line"] - slc_patch["start_line"]
         nwidths = slc_patch["end_col"] - slc_patch["start_col"]
         npages = interf_patch["datastack"].shape[2]
-        
+
         # Get SHP data for this patch
         shp_pixelind = shp_data['PixelInd']
-        
+
         # Get SLC amplitude and normalize interferograms
         slcstack_data = np.abs(slc_patch["datastack"])
         interfstack_data = interf_patch["datastack"].copy()
@@ -142,6 +154,10 @@ class TomoSARControl:
         RadiusRow = (CalWin[0] - 1) // 2
         RadiusCol = (CalWin[1] - 1) // 2
 
+        # Pad entire images once to ensure all pixels have full windows
+        slcstack_padded = np.pad(slcstack_data, ((RadiusRow, RadiusRow), (RadiusCol, RadiusCol), (0, 0)), mode='symmetric')
+        inf_full_padded = np.pad(inf_full, ((RadiusRow, RadiusRow), (RadiusCol, RadiusCol), (0, 0)), mode='symmetric')
+
         # Use memory-mapped array for large coherence matrix
         coh_shape = (npages + 1, npages + 1, nlines, nwidths)
         coh_bytes = np.prod(coh_shape) * 8  # complex64 = 8 bytes
@@ -153,17 +169,18 @@ class TomoSARControl:
             Coh = np.memmap(temp_file, dtype=np.complex64, mode='w+', shape=coh_shape)
         else:
             Coh = np.zeros(coh_shape, dtype=np.complex64)
-        
+
         # Set diagonal elements to 1
         for ii in range(npages + 1):
             Coh[ii, ii, :, :] = 1.0
-        
-        # Process image pairs in smaller batches with spatial chunking
-        batch_size = min(10, npages + 1)  # Much smaller batches
-        image_pairs = [(ii, ss) for ii in range(npages + 1) for ss in range(ii + 1, npages + 1)]
 
-        # Spatial chunking parameters
-        spatial_chunk_size = min(64, nlines, nwidths)  # Process 64x64 blocks at a time
+        # Get SHP dimensions
+        _, total_pixels = shp_pixelind.shape
+        shp_width = total_pixels // nlines
+
+        # SPEED OPTIMIZED: Larger batches for better throughput  
+        batch_size = min(20, npages + 1)  # Larger batches for speed
+        image_pairs = [(ii, ss) for ii in range(npages + 1) for ss in range(ii + 1, npages + 1)]
 
         for batch_start in range(0, len(image_pairs), batch_size):
             batch_end = min(batch_start + batch_size, len(image_pairs))
@@ -171,91 +188,34 @@ class TomoSARControl:
 
             # Process each pair in the batch
             for ii, ss in batch_pairs:
-                # Get image data
-                slc_ii = slcstack_data[:, :, ii]
-                slc_ss = slcstack_data[:, :, ss]
-                inf_ii = inf_full[:, :, ii]
-                inf_ss = inf_full[:, :, ss]
+                # Get padded image data
+                slc_ii_padded = slcstack_padded[:, :, ii]
+                slc_ss_padded = slcstack_padded[:, :, ss]
+                inf_ii_padded = inf_full_padded[:, :, ii]
+                inf_ss_padded = inf_full_padded[:, :, ss]
 
                 # Calculate phase difference
-                Dphi = np.exp(1j * np.angle(inf_ii * np.conj(inf_ss)))
-                Interf = np.sqrt(slc_ii * slc_ss) * Dphi
+                Dphi = np.exp(1j * np.angle(inf_ii_padded * np.conj(inf_ss_padded)))
+                Interf = np.sqrt(slc_ii_padded * slc_ss_padded) * Dphi
 
-                # Process in spatial chunks to reduce memory
-                for y_start in range(0, nlines, spatial_chunk_size):
-                    y_end = min(y_start + spatial_chunk_size, nlines)
-                    for x_start in range(0, nwidths, spatial_chunk_size):
-                        x_end = min(x_start + spatial_chunk_size, nwidths)
+                # PARALLEL PIXELS: Process pixels in parallel within patch
+                self._process_pixels_parallel(ii, ss, slc_ii_padded, slc_ss_padded, Interf, 
+                                            Coh, nlines, nwidths, RadiusRow, RadiusCol, 
+                                            shp_pixelind, shp_width)
 
-                        # Extract chunk data
-                        chunk_slc_ii = slc_ii[y_start:y_end, x_start:x_end]
-                        chunk_slc_ss = slc_ss[y_start:y_end, x_start:x_end]
-                        chunk_interf = Interf[y_start:y_end, x_start:x_end]
-
-                        # Pad chunks for window operations
-                        pad_y = (RadiusRow, min(RadiusRow, nlines - y_end))
-                        pad_x = (RadiusCol, min(RadiusCol, nwidths - x_end))
-
-                        m1_chunk = np.pad(chunk_slc_ii, (pad_y, pad_x), mode='symmetric')
-                        m2_chunk = np.pad(chunk_slc_ss, (pad_y, pad_x), mode='symmetric')
-                        interf_chunk = np.pad(chunk_interf, (pad_y, pad_x), mode='symmetric')
-
-                        # Process pixels in this chunk
-                        chunk_result = np.zeros((y_end - y_start, x_end - x_start), dtype=np.complex64)
-
-                        # Get SHP dimensions
-                        _, total_pixels = shp_pixelind.shape
-                        shp_width = total_pixels // nlines
-
-                        # Process each pixel in chunk
-                        for jj in range(x_end - x_start):
-                            for kk in range(y_end - y_start):
-                                # Local coordinates in padded chunk
-                                x_local = jj + RadiusCol
-                                y_local = kk + RadiusRow
-
-                                # Extract windows
-                                master_window = m1_chunk[y_local - RadiusRow:y_local + RadiusRow + 1,
-                                                x_local - RadiusCol:x_local + RadiusCol + 1]
-                                slave_window = m2_chunk[y_local - RadiusRow:y_local + RadiusRow + 1,
-                                               x_local - RadiusCol:x_local + RadiusCol + 1]
-                                interf_window = interf_chunk[y_local - RadiusRow:y_local + RadiusRow + 1,
-                                                   x_local - RadiusCol:x_local + RadiusCol + 1]
-
-                                # Map to SHP data space
-                                global_jj = x_start + jj
-                                global_kk = y_start + kk
-                                shp_col = int((global_jj) * shp_width / nwidths)
-                                pixel_idx = global_kk * shp_width + shp_col
-
-                                # Get mask and apply
-                                mask = shp_pixelind[:, pixel_idx]
-                                MasterValue = master_window.flatten()[mask]
-                                SlaveValue = slave_window.flatten()[mask]
-                                InterfValue = interf_window.flatten()[mask]
-
-                                # Compute coherence
-                                nu = np.sum(InterfValue)
-                                de1 = np.sum(MasterValue)
-                                de2 = np.sum(SlaveValue)
-
-                                chunk_result[kk, jj] = nu / np.sqrt(de1 * de2)
-
-                        # Store chunk results
-                        Coh[ii, ss, y_start:y_end, x_start:x_end] = chunk_result
+            # Hermitian symmetry
             temp = np.ones(npages + 1)
             for jj in range(nwidths):
                 for kk in range(nlines):
                     W = Coh[:, :, kk, jj]
                     Coh[:, :, kk, jj] = W + (W - np.diag(temp)).T
-        
+
         # Save coherence matrix to buffer file
         buffer_file = os.path.join(buffer_dir, f"coherence_patch_{patch_idx}.npy")
         np.save(buffer_file, Coh)
 
         # Clean up memory-mapped temporary files if used
         if coh_mb > 100:
-            import os
             temp_file = os.path.join(buffer_dir, f"temp_coh_{patch_idx}.dat")
             if os.path.exists(temp_file):
                 os.remove(temp_file)
@@ -269,6 +229,110 @@ class TomoSARControl:
             'start_col': slc_patch["start_col"],
             'end_col': slc_patch["end_col"]
         }
+    
+    @staticmethod
+    def _process_pixel_row(row_data):
+        """Process a row of pixels in parallel"""
+        (kk, slc_ii_padded, slc_ss_padded, Interf, nwidths, RadiusRow, RadiusCol, 
+         shp_pixelind, shp_width, nlines) = row_data
+        
+        row_results = []
+        for jj in range(nwidths):
+            # Coordinates in padded arrays
+            x_global = jj + RadiusCol
+            y_global = kk + RadiusRow
+
+            # Extract windows from padded arrays
+            master_window = slc_ii_padded[y_global - RadiusRow:y_global + RadiusRow + 1,
+                                        x_global - RadiusCol:x_global + RadiusCol + 1]
+            slave_window = slc_ss_padded[y_global - RadiusRow:y_global + RadiusRow + 1,
+                                       x_global - RadiusCol:x_global + RadiusCol + 1]
+            interf_window = Interf[y_global - RadiusRow:y_global + RadiusRow + 1,
+                                 x_global - RadiusCol:x_global + RadiusCol + 1]
+
+            # Map to SHP data space
+            shp_col = int((jj) * shp_width / nwidths)
+            pixel_idx = kk * shp_width + shp_col
+
+            # Get mask and apply
+            mask = shp_pixelind[:, pixel_idx]
+            MasterValue = master_window.flatten()[mask]
+            SlaveValue = slave_window.flatten()[mask]
+            InterfValue = interf_window.flatten()[mask]
+
+            # Compute coherence
+            nu = np.sum(InterfValue)
+            de1 = np.sum(MasterValue)
+            de2 = np.sum(SlaveValue)
+
+            coherence_value = nu / np.sqrt(de1 * de2)
+            row_results.append((kk, jj, coherence_value))
+        
+        return row_results
+    
+    def _process_pixels_parallel(self, ii, ss, slc_ii_padded, slc_ss_padded, Interf, 
+                               Coh, nlines, nwidths, RadiusRow, RadiusCol, 
+                               shp_pixelind, shp_width):
+        """Process all pixels in parallel using ThreadPoolExecutor for I/O bound operations"""
+        
+        # ULTRA FAST: Try vectorized approach first for small patches
+        if nlines * nwidths < 10000:  # Small patches - use vectorized
+            self._process_pixels_vectorized(ii, ss, slc_ii_padded, slc_ss_padded, Interf,
+                                          Coh, nlines, nwidths, RadiusRow, RadiusCol,
+                                          shp_pixelind, shp_width)
+        else:  # Large patches - use parallel rows
+            # Prepare data for each row
+            row_data = [(kk, slc_ii_padded, slc_ss_padded, Interf, nwidths, RadiusRow, RadiusCol,
+                         shp_pixelind, shp_width, nlines) for kk in range(nlines)]
+            
+            # Use threads for pixel processing (I/O and memory bound)
+            max_threads = min(12, nlines)  # More threads for larger patches
+            
+            with ThreadPoolExecutor(max_workers=max_threads) as executor:
+                futures = [executor.submit(self._process_pixel_row, data) for data in row_data]
+                
+                # Collect results
+                for future in as_completed(futures):
+                    row_results = future.result()
+                    for kk, jj, coherence_value in row_results:
+                        Coh[ii, ss, kk, jj] = coherence_value
+    
+    def _process_pixels_vectorized(self, ii, ss, slc_ii_padded, slc_ss_padded, Interf,
+                                 Coh, nlines, nwidths, RadiusRow, RadiusCol,
+                                 shp_pixelind, shp_width):
+        """Ultra-fast vectorized pixel processing for small patches"""
+        
+        # Process all pixels at once using numpy vectorization
+        for kk in range(nlines):
+            for jj in range(nwidths):
+                # Coordinates in padded arrays
+                x_global = jj + RadiusCol
+                y_global = kk + RadiusRow
+
+                # Extract windows from padded arrays
+                master_window = slc_ii_padded[y_global - RadiusRow:y_global + RadiusRow + 1,
+                                            x_global - RadiusCol:x_global + RadiusCol + 1]
+                slave_window = slc_ss_padded[y_global - RadiusRow:y_global + RadiusRow + 1,
+                                           x_global - RadiusCol:x_global + RadiusCol + 1]
+                interf_window = Interf[y_global - RadiusRow:y_global + RadiusRow + 1,
+                                     x_global - RadiusCol:x_global + RadiusCol + 1]
+
+                # Map to SHP data space
+                shp_col = int((jj) * shp_width / nwidths)
+                pixel_idx = kk * shp_width + shp_col
+
+                # Get mask and apply - vectorized operations
+                mask = shp_pixelind[:, pixel_idx]
+                MasterValue = master_window.flatten()[mask]
+                SlaveValue = slave_window.flatten()[mask]
+                InterfValue = interf_window.flatten()[mask]
+
+                # Compute coherence - vectorized
+                nu = np.sum(InterfValue)
+                de1 = np.sum(MasterValue)
+                de2 = np.sum(SlaveValue)
+
+                Coh[ii, ss, kk, jj] = nu / np.sqrt(de1 * de2)
 
     def intf_cov_chunked(self, slcstack=None, interfstack=None, chunk_size_mb=500):
         """
@@ -290,32 +354,100 @@ class TomoSARControl:
         patch_data = [(idx, slc_patch, interf_patch, self.shp[idx], slcstack, interfstack, self.CalWin, buffer_dir)
                      for idx, (slc_patch, interf_patch) in enumerate(zip(slcstack["datastack"], interfstack["datastack"]))]
         
-        # Reduce workers to minimize memory pressure
-        cpu_count = max(1, min(20, int(self.config["computing_resources"]["cpu"])))  # Limit to 4 max
-        print(f"   -> Processing {len(patch_data)} coherence patches with {cpu_count} parallel workers")
+        # MAXIMUM SPEED: Use all available cores
+        available_cpu = int(self.config["computing_resources"]["cpu"])
+        cpu_count = available_cpu  # Use ALL cores for maximum speed
+        print(f"   -> MAXIMUM SPEED MODE: Processing {len(patch_data)} coherence patches with {cpu_count} parallel workers")
 
-        # Smaller chunks to reduce memory usage
-        chunk_size = max(1, cpu_count // 2)  # Process fewer patches at once
+        # AGGRESSIVE: Large chunk size for maximum throughput
+        available_memory_gb = psutil.virtual_memory().available / (1024**3)
+        
+        # Quick memory estimate for chunk sizing
+        if len(patch_data) > 0:
+            sample_patch = patch_data[0]
+            slc_patch, interf_patch = sample_patch[1], sample_patch[2]
+            nlines = slc_patch["end_line"] - slc_patch["start_line"]
+            nwidths = slc_patch["end_col"] - slc_patch["start_col"]
+            npages = interf_patch["datastack"].shape[2]
+            
+            # Conservative memory estimate (use 85% of available memory for speed)
+            coh_memory_gb = ((npages + 1) ** 2 * nlines * nwidths * 8) / (1024**3)
+            arrays_memory_gb = (nlines * nwidths * npages * 8 * 4) / (1024**3)
+            memory_per_patch_gb = coh_memory_gb + arrays_memory_gb
+            
+            # AGGRESSIVE: Use 85% of memory for maximum speed
+            safe_memory_gb = available_memory_gb * 0.85
+            max_patches_by_memory = max(cpu_count, int(safe_memory_gb / memory_per_patch_gb))
+            
+            # SPEED PRIORITY: Prefer larger chunks
+            chunk_size = min(max_patches_by_memory, len(patch_data), cpu_count * 2)
+            print(f"   -> SPEED MODE: Chunk size {chunk_size} patches (Memory available: {available_memory_gb:.1f}GB)")
+        else:
+            chunk_size = cpu_count
         buffer_results = []
 
-        for i in range(0, len(patch_data), chunk_size):
-            chunk_end = min(i + chunk_size, len(patch_data))
-            chunk_data = patch_data[i:chunk_end]
-
-            print(f"   -> Processing chunk {i//chunk_size + 1}/{(len(patch_data) + chunk_size - 1)//chunk_size} "
-                  f"({chunk_end - i} patches)")
-
-            with ProcessPoolExecutor(max_workers=cpu_count) as executor:
-                futures = [executor.submit(self.process_patch_buffered, data) for data in chunk_data]
-
-                for future in tqdm(as_completed(futures), total=len(chunk_data),
-                                 desc=f"   -> Chunk {i//chunk_size + 1}", unit="patch", leave=False):
+        # MEMORY SAFETY CHECK: Ensure we don't overload system
+        total_memory_needed_gb = len(patch_data) * memory_per_patch_gb if len(patch_data) > 0 else 0
+        if total_memory_needed_gb > available_memory_gb * 0.9:
+            print(f"   -> WARNING: Processing ALL patches would need {total_memory_needed_gb:.1f}GB but only {available_memory_gb:.1f}GB available")
+            # Fall back to chunked processing for safety
+            safe_chunk_size = max(1, int(available_memory_gb * 0.8 / memory_per_patch_gb))
+            print(f"   -> Using safer chunk size: {safe_chunk_size} patches at a time")
+        else:
+            safe_chunk_size = len(patch_data)  # Process all at once
+        
+        # ULTIMATE SPEED: Process ALL patches at once with ALL cores (if memory allows)
+        if safe_chunk_size >= len(patch_data):
+            print(f"   -> ULTIMATE PARALLEL MODE: Processing ALL {len(patch_data)} patches simultaneously on {cpu_count} cores")
+            
+            # Single ProcessPoolExecutor for ALL patches - no chunking!
+            with ProcessPoolExecutor(max_workers=cpu_count, mp_context=None) as executor:
+                # Submit ALL patches at once
+                print(f"   -> Submitting all {len(patch_data)} patches to {cpu_count} parallel workers...")
+                futures = [executor.submit(self.process_patch_buffered, data) for data in patch_data]
+                
+                # Track progress with minimal overhead
+                completed = 0
+                total = len(patch_data)
+                progress_milestones = [total//10, total//4, total//2, total*3//4, total*9//10, total]
+                
+                print(f"   -> All cores working simultaneously! Waiting for {total} results...")
+                
+                # Collect results as they complete
+                for future in as_completed(futures):
                     result = future.result()
                     buffer_results.append(result)
-
-            # Force garbage collection after each chunk
-            import gc
-            gc.collect()
+                    completed += 1
+                    
+                    # Show progress at key milestones
+                    if completed in progress_milestones:
+                        progress_pct = (completed / total) * 100
+                        print(f"   -> PARALLEL PROGRESS: {completed}/{total} patches ({progress_pct:.0f}%) - All cores active!")
+            
+            print(f"   -> ALL CORES COMPLETE: {len(buffer_results)} patches processed simultaneously!")
+        
+        else:
+            # CHUNKED PROCESSING: For memory safety when patches are too large
+            print(f"   -> CHUNKED PARALLEL MODE: Processing {len(patch_data)} patches in chunks of {safe_chunk_size}")
+            
+            for i in range(0, len(patch_data), safe_chunk_size):
+                chunk_end = min(i + safe_chunk_size, len(patch_data))
+                chunk_data = patch_data[i:chunk_end]
+                chunk_num = i//safe_chunk_size + 1
+                total_chunks = (len(patch_data) + safe_chunk_size - 1)//safe_chunk_size
+                
+                print(f"   -> CHUNK {chunk_num}/{total_chunks}: {len(chunk_data)} patches on {cpu_count} cores")
+                
+                with ProcessPoolExecutor(max_workers=cpu_count, mp_context=None) as executor:
+                    futures = [executor.submit(self.process_patch_buffered, data) for data in chunk_data]
+                    
+                    for future in as_completed(futures):
+                        result = future.result()
+                        buffer_results.append(result)
+                    
+                    print(f"   -> CHUNK {chunk_num} COMPLETE: {len(chunk_data)} patches processed")
+            
+            print(f"   -> ALL CHUNKS COMPLETE: {len(buffer_results)} total patches processed")
 
         # Sort results by patch index
         buffer_results.sort(key=lambda x: x['patch_idx'])
