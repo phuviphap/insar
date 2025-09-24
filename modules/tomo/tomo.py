@@ -141,21 +141,34 @@ class TomoSARControl:
         # Coherence estimation
         RadiusRow = (CalWin[0] - 1) // 2
         RadiusCol = (CalWin[1] - 1) // 2
-        
-        Coh = np.zeros((npages + 1, npages + 1, nlines, nwidths), dtype=np.complex64)
+
+        # Use memory-mapped array for large coherence matrix
+        coh_shape = (npages + 1, npages + 1, nlines, nwidths)
+        coh_bytes = np.prod(coh_shape) * 8  # complex64 = 8 bytes
+        coh_mb = coh_bytes / (1024**2)
+
+        # If coherence matrix would be > 100MB, use memory mapping
+        if coh_mb > 100:
+            temp_file = os.path.join(buffer_dir, f"temp_coh_{patch_idx}.dat")
+            Coh = np.memmap(temp_file, dtype=np.complex64, mode='w+', shape=coh_shape)
+        else:
+            Coh = np.zeros(coh_shape, dtype=np.complex64)
         
         # Set diagonal elements to 1
         for ii in range(npages + 1):
             Coh[ii, ii, :, :] = 1.0
         
-        # Process image pairs in batches
-        batch_size = 100
+        # Process image pairs in smaller batches with spatial chunking
+        batch_size = min(10, npages + 1)  # Much smaller batches
         image_pairs = [(ii, ss) for ii in range(npages + 1) for ss in range(ii + 1, npages + 1)]
-        
+
+        # Spatial chunking parameters
+        spatial_chunk_size = min(64, nlines, nwidths)  # Process 64x64 blocks at a time
+
         for batch_start in range(0, len(image_pairs), batch_size):
             batch_end = min(batch_start + batch_size, len(image_pairs))
             batch_pairs = image_pairs[batch_start:batch_end]
-            
+
             # Process each pair in the batch
             for ii, ss in batch_pairs:
                 # Get image data
@@ -163,66 +176,89 @@ class TomoSARControl:
                 slc_ss = slcstack_data[:, :, ss]
                 inf_ii = inf_full[:, :, ii]
                 inf_ss = inf_full[:, :, ss]
-                
+
                 # Calculate phase difference
                 Dphi = np.exp(1j * np.angle(inf_ii * np.conj(inf_ss)))
                 Interf = np.sqrt(slc_ii * slc_ss) * Dphi
-                
-                # Pad arrays for window operations
-                m1 = np.pad(slc_ii, ((RadiusRow, RadiusRow), (RadiusCol, RadiusCol)), mode='symmetric')
-                m2 = np.pad(slc_ss, ((RadiusRow, RadiusRow), (RadiusCol, RadiusCol)), mode='symmetric')
-                Interf = np.pad(Interf, ((RadiusRow, RadiusRow), (RadiusCol, RadiusCol)), mode='symmetric')
-                
-                # Vectorized coherence computation
-                result = np.zeros((nlines, nwidths), dtype=np.complex64)
-                
-                # Get SHP dimensions
-                _, total_pixels = shp_pixelind.shape
-                shp_width = total_pixels // nlines
-                
-                # Process each pixel
-                for jj in range(nwidths):
-                    for kk in range(nlines):
-                        # Local coordinates
-                        x_local = jj + RadiusCol
-                        y_local = kk + RadiusRow
-                        
-                        # Extract windows
-                        master_window = m1[y_local - RadiusRow:y_local + RadiusRow + 1,
-                                        x_local - RadiusCol:x_local + RadiusCol + 1]
-                        slave_window = m2[y_local - RadiusRow:y_local + RadiusRow + 1,
-                                       x_local - RadiusCol:x_local + RadiusCol + 1]
-                        interf_window = Interf[y_local - RadiusRow:y_local + RadiusRow + 1,
-                                           x_local - RadiusCol:x_local + RadiusCol + 1]
-                        
-                        # Map to SHP data space
-                        shp_col = int((jj) * shp_width / nwidths)
-                        pixel_idx = kk * shp_width + shp_col
-                        
-                        # Get mask and apply
-                        mask = shp_pixelind[:, pixel_idx]
-                        MasterValue = master_window.flatten()[mask]
-                        SlaveValue = slave_window.flatten()[mask]
-                        InterfValue = interf_window.flatten()[mask]
-                        
-                        # Compute coherence
-                        nu = np.sum(InterfValue)
-                        de1 = np.sum(MasterValue)
-                        de2 = np.sum(SlaveValue)
-                        
-                        result[kk, jj] = nu / np.sqrt(de1 * de2)
-                
-                # Store results
-                Coh[ii, ss, :, :] = result
+
+                # Process in spatial chunks to reduce memory
+                for y_start in range(0, nlines, spatial_chunk_size):
+                    y_end = min(y_start + spatial_chunk_size, nlines)
+                    for x_start in range(0, nwidths, spatial_chunk_size):
+                        x_end = min(x_start + spatial_chunk_size, nwidths)
+
+                        # Extract chunk data
+                        chunk_slc_ii = slc_ii[y_start:y_end, x_start:x_end]
+                        chunk_slc_ss = slc_ss[y_start:y_end, x_start:x_end]
+                        chunk_interf = Interf[y_start:y_end, x_start:x_end]
+
+                        # Pad chunks for window operations
+                        pad_y = (RadiusRow, min(RadiusRow, nlines - y_end))
+                        pad_x = (RadiusCol, min(RadiusCol, nwidths - x_end))
+
+                        m1_chunk = np.pad(chunk_slc_ii, (pad_y, pad_x), mode='symmetric')
+                        m2_chunk = np.pad(chunk_slc_ss, (pad_y, pad_x), mode='symmetric')
+                        interf_chunk = np.pad(chunk_interf, (pad_y, pad_x), mode='symmetric')
+
+                        # Process pixels in this chunk
+                        chunk_result = np.zeros((y_end - y_start, x_end - x_start), dtype=np.complex64)
+
+                        # Get SHP dimensions
+                        _, total_pixels = shp_pixelind.shape
+                        shp_width = total_pixels // nlines
+
+                        # Process each pixel in chunk
+                        for jj in range(x_end - x_start):
+                            for kk in range(y_end - y_start):
+                                # Local coordinates in padded chunk
+                                x_local = jj + RadiusCol
+                                y_local = kk + RadiusRow
+
+                                # Extract windows
+                                master_window = m1_chunk[y_local - RadiusRow:y_local + RadiusRow + 1,
+                                                x_local - RadiusCol:x_local + RadiusCol + 1]
+                                slave_window = m2_chunk[y_local - RadiusRow:y_local + RadiusRow + 1,
+                                               x_local - RadiusCol:x_local + RadiusCol + 1]
+                                interf_window = interf_chunk[y_local - RadiusRow:y_local + RadiusRow + 1,
+                                                   x_local - RadiusCol:x_local + RadiusCol + 1]
+
+                                # Map to SHP data space
+                                global_jj = x_start + jj
+                                global_kk = y_start + kk
+                                shp_col = int((global_jj) * shp_width / nwidths)
+                                pixel_idx = global_kk * shp_width + shp_col
+
+                                # Get mask and apply
+                                mask = shp_pixelind[:, pixel_idx]
+                                MasterValue = master_window.flatten()[mask]
+                                SlaveValue = slave_window.flatten()[mask]
+                                InterfValue = interf_window.flatten()[mask]
+
+                                # Compute coherence
+                                nu = np.sum(InterfValue)
+                                de1 = np.sum(MasterValue)
+                                de2 = np.sum(SlaveValue)
+
+                                chunk_result[kk, jj] = nu / np.sqrt(de1 * de2)
+
+                        # Store chunk results
+                        Coh[ii, ss, y_start:y_end, x_start:x_end] = chunk_result
             temp = np.ones(npages + 1)
             for jj in range(nwidths):
                 for kk in range(nlines):
                     W = Coh[:, :, kk, jj]
                     Coh[:, :, kk, jj] = W + (W - np.diag(temp)).T
         
-        # Save coherence matrix to buffer file immediately (memory-mapped)
+        # Save coherence matrix to buffer file
         buffer_file = os.path.join(buffer_dir, f"coherence_patch_{patch_idx}.npy")
         np.save(buffer_file, Coh)
+
+        # Clean up memory-mapped temporary files if used
+        if coh_mb > 100:
+            import os
+            temp_file = os.path.join(buffer_dir, f"temp_coh_{patch_idx}.dat")
+            if os.path.exists(temp_file):
+                os.remove(temp_file)
 
         return {
             'patch_idx': patch_idx,
@@ -254,11 +290,12 @@ class TomoSARControl:
         patch_data = [(idx, slc_patch, interf_patch, self.shp[idx], slcstack, interfstack, self.CalWin, buffer_dir)
                      for idx, (slc_patch, interf_patch) in enumerate(zip(slcstack["datastack"], interfstack["datastack"]))]
         
-        cpu_count = max(max(1, os.cpu_count()-4), int(self.config["computing_resources"]["cpu"]))
+        # Reduce workers to minimize memory pressure
+        cpu_count = max(1, min(20, int(self.config["computing_resources"]["cpu"])))  # Limit to 4 max
         print(f"   -> Processing {len(patch_data)} coherence patches with {cpu_count} parallel workers")
 
-        # Process in chunks to avoid memory issues
-        chunk_size = max(1, cpu_count * 2)  # Process 2x CPU count at a time
+        # Smaller chunks to reduce memory usage
+        chunk_size = max(1, cpu_count // 2)  # Process fewer patches at once
         buffer_results = []
 
         for i in range(0, len(patch_data), chunk_size):
@@ -695,7 +732,7 @@ class TomoSARControl:
 
                 # Process PSDS in streaming fashion to avoid memory issues
                 print("-> Refining pixels with streaming PSDS...")
-                full_slc_despeckle, full_interf_filtered = self._process_psds_streaming(buffer_results, psds_result_file)
+                full_slc_despeckle, full_interf_filtered = self._process_psds_streaming(buffer_results, psds_file)
             
             # Ensure we have valid results before proceeding
             if full_slc_despeckle is None or full_interf_filtered is None:

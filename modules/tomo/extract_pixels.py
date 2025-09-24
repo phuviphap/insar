@@ -57,6 +57,11 @@ class MTExtractCands:
             self.psclonlat = Path(os.path.join(project_path, "modules/tomo/psclonlat"))
             self.pscdem = Path(os.path.join(project_path, "modules/tomo/pscdem"))
             self.pscphase = Path(os.path.join(project_path, "modules/tomo/pscphase"))
+            os.system(f"chmod +x {self.selsbc_path}")
+            os.system(f"chmod +x {self.selpsc_path}")
+            os.system(f"chmod +x {self.psclonlat}")
+            os.system(f"chmod +x {self.pscdem}")
+            os.system(f"chmod +x {self.pscphase}")
         else:
             self.selsbc_path = Path(os.path.join(project_path, "modules/tomo/selsbc_patch.exe"))
             self.selpsc_path = Path(os.path.join(project_path, "modules/tomo/selpsc_patch.exe"))

@@ -36,6 +36,7 @@ class PSDS_Prep:
         self.config = self.config_parser.get_project_config(self.project_name)
         if platform.system() == "Linux":
             self.calamp_path = Path(os.path.join(project_path, "modules/tomo/calamp"))
+            os.system(f"chmod +x {self.calamp_path}")
         else:
             self.calamp_path = Path(os.path.join(project_path, "modules/tomo/calamp.exe"))
 

@@ -183,49 +183,50 @@
     },
     "metrohcm": {
       "project_definition": {
-        "project_folder": "/home/viphap/insar_caucoluy/",
-        "graphs_folder": "/home/viphap/insar_caucoluy/modules/snap2stamps/graphs/",
-        "log_folder": "/home/viphap/insar_caucoluy/logs/",
-        "data_folder": "/home/viphap/insar_caucoluy/data/",
-        "master": "/home/viphap/insar_caucoluy/data/master/20221019/20221019_M.dim",
-        "master_folder": "/home/viphap/insar_caucoluy/data/master/",
-        "slaves_folder": "/home/viphap/insar_caucoluy/data/slaves/",
-        "raw_data_folder": "/home/viphap/insar_caucoluy/data/raw/",
-        "coreg_folder": "/home/viphap/insar_caucoluy/process/coreg/",
-        "ifg_folder": "/home/viphap/insar_caucoluy/process/ifg/",
-        "stamp_folder": "/home/viphap/insar_caucoluy/results/",
-        "config_path": "/home/viphap/insar_caucoluy/modules/snap2stamps/bin/project.conf"
+        "project_folder": "/home/viphap/insar_hcmmetro_py/insar",
+        "graphs_folder": "/home/viphap/insar_hcmmetro_py/insar/modules/snap2stamps/graphs/",
+        "log_folder": "/home/viphap/insar_hcmmetro_py/insar/logs/",
+        "data_folder": "/home/viphap/insar_hcmmetro_py/insar/data/",
+        "master_folder": "/home/viphap/insar_hcmmetro_py/insar/data/master/",
+        "master": "/home/viphap/insar_hcmmetro_py/insar/data/master/20240416/20240416_M.dim",
+        "slaves_folder": "/home/viphap/insar_hcmmetro_py/insar/data/slaves/",
+        "raw_data_folder": "/home/viphap/insar_hcmmetro_py/insar/data/raw/",
+        "coreg_folder": "/home/viphap/insar_hcmmetro_py/insar/process/coreg/",
+        "ifg_folder": "/home/viphap/insar_hcmmetro_py/insar/process/ifg/",
+        "stamp_folder": "/home/viphap/insar_hcmmetro_py/insar/results/",
+        "config_path": "/home/viphap/insar_hcmmetro_py/insar/modules/snap2stamps/bin/project.conf"
       },
       "cache_files": {
-        "download_cache": "/home/viphap/insar_caucoluy/data/download_cache.txt",
-        "broken_cache": "/home/viphap/insar_caucoluy/data/broken_cache.txt",
-        "baseline_cache": "/home/viphap/insar_caucoluy/data/baseline_cache.txt"
+        "download_cache": "/home/viphap/insar_hcmmetro_py/insar/data/download_cache.txt",
+        "broken_cache": "/home/viphap/insar_hcmmetro_py/insar/data/broken_cache.txt",
+        "baseline_cache": "/home/viphap/insar_hcmmetro_py/insar/data/baseline_cache.txt"
       },
       "search_parameters": {
-        "datalake": "/home/viphap/insar_caucoluy/data/lake.json",
+        "datalake": "/home/viphap/insar_hcmmetro_py/insar/data/lake.json",
         "direction": "DESCENDING",
-        "frame": 540
+        "frame": 553
       },
       "processing_parameters": {
         "iw1": "IW1",
-        "first_burst": "7",
-        "last_burst": "8",
-        "old_master": "20201017",
+        "first_burst": 5,
+        "last_burst": 5,
+        "old_master": "20240416",
         "max_perp": 150.0,
         "da_threshold": 0.4,
         "reest_flag": 1,
-        "current_result": "D:/projects/insar/results/INSAR_20200909_PSDS_v3",
+        "current_result": "/home/viphap/insar_hcmmetro_py/insar/results/INSAR_20240416_PSDS_v1",
         "ministack": 5,
-        "unified": 0
+        "unified": 0,
+        "ptype": 0
       },
       "aoi_bbox": {
         "lon_min": 106.6729,
         "lat_min": 10.7291,
         "lon_max": 106.8545,
-        "lat_max": 10.8857
+        "lat_max": 0.8857
       },
       "snap_gpt": {
-        "gptbin_path": "/home/viphap/snap9/bin/gpt"
+        "gptbin_path": "/home/viphap/snap/bin/gpt"
       },
       "api_flags": {
         "comsar": 0
@@ -237,8 +238,8 @@
         "nrovers": 2
       },
       "computing_resources": {
-        "cpu": 13,
-        "cache": "40G"
+        "cpu": 22,
+        "cache": "118G"
       }
     },
     "noibai": {
