@@ -340,10 +340,10 @@
         "ptype": 0
       },
       "aoi_bbox": {
-        "lon_min": 105.7237,
-        "lat_min": 21.0091,
-        "lon_max": 105.8527,
-        "lat_max": 21.0628
+        "lon_min": 105.732,
+        "lat_min": 21.0113,
+        "lon_max": 105.8499,
+        "lat_max": 21.0583
       },
       "snap_gpt": {
         "gptbin_path": "C:/Program Files/snap/bin/gpt.exe"
