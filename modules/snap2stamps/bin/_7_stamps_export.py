@@ -6,6 +6,7 @@ import sys
 import glob
 import subprocess
 import time
+import json
 
 project_path = os.path.abspath(os.path.join(__file__, '../../../..')).replace("/config", "")
 sys.path.append(project_path)
@@ -24,6 +25,10 @@ class StaMPSExporter:
         self.project_result = project_result
         if not os.path.exists(os.path.join(self.config["project_definition"]["stamp_folder"], self.project_result)):
             os.makedirs(os.path.join(self.config["project_definition"]["stamp_folder"], self.project_result), exist_ok=True)
+
+        with open(os.path.join(project_path, "in.json"), "r") as definition:
+            defi = json.load(definition)
+            self.IW = defi["IW1"]  
             
         # Remove old runs with provided to_remove
         if to_remove:
@@ -66,6 +71,60 @@ class StaMPSExporter:
         self.outlog = os.path.join(self.config['project_definition']['log_folder'], 'export_proc_stdout.log')
         self.out_file = open(self.outlog, 'a')
         self.err_file = self.out_file
+
+    def _check_dims(self):
+        print("-> Statistics for dimension differences\n")
+        rslc_folder = os.path.join(self.outputexportfolder, "rslc")
+        coreg_par_files = glob.glob(os.path.join(rslc_folder, "*.par"))
+
+        if not coreg_par_files:
+            print("No .par files found in:", rslc_folder)
+            return
+        
+        nlines = []
+        file_line_map = {}
+        for file in coreg_par_files:
+            with open(file, 'r') as flines:
+                for line in flines:
+                    if line.startswith("azimuth_lines"):
+                        value = int(line.split(":")[-1].strip())
+                        nlines.append(value)
+                        file_line_map[file] = value
+                        break
+                    
+        unique_line_num = set(nlines)
+        count_dict = {uv: nlines.count(uv) for uv in unique_line_num}
+        print("-> Unique azimuth_lines values and counts:", count_dict)
+        target_value = max(count_dict, key=count_dict.get)
+        print(f"-> Keeping files with azimuth_lines = {target_value}")
+        
+        master = self.config["processing_parameters"]["current_result"].split("/")[-1].split("_")[1]
+        for par_file, value in file_line_map.items():
+            if value != target_value:
+                # par_file: .../results/.../rslc/20220315.rslc.par
+                rslc_dir = os.path.dirname(par_file)                               # .../rslc
+                par_basename = os.path.splitext(os.path.basename(par_file))[0]     # 20220315.rslc
+                slave = par_basename.replace(".rslc", "")                          # 20220315
+
+                # Correct RSLC and PAR paths
+                if not master in slave:
+                    rslc_file = os.path.join(rslc_dir, f"{slave}.rslc")
+                    if os.path.exists(par_file):
+                        os.remove(par_file)
+                    if os.path.exists(rslc_file):
+                        os.remove(rslc_file)
+
+                # Correct DIFF0 directory: sibling of rslc
+                result_dir = os.path.dirname(rslc_dir)                             # .../INSAR_..._vX
+                diff_dir = os.path.join(result_dir, "diff0")
+                print(diff_dir)
+
+                diff_file = os.path.join(diff_dir, f"{master}_{slave}.diff")
+                diff_par  = diff_file + ".par"
+                diff_base = os.path.join(diff_dir, f"{master}_{slave}.base")
+                for fp in (diff_file, diff_par, diff_base):
+                    if os.path.exists(fp):
+                        os.remove(fp)
         
     def _check_diff(self):
         bases = glob.glob(self.outputexportfolder + "/diff0" + "/*.base")
@@ -103,9 +162,9 @@ class StaMPSExporter:
             for line in file.readlines():
                 print(f"-> {line.strip()}: Poor intergerogram due to invalid baseline checking...")
                 try:
-                    os.remove(os.path.join(self.outputexportfolder, "diff0", line.strip().replace("_IW1.dim", ".base")))
-                    os.remove(os.path.join(self.outputexportfolder, "diff0", line.strip().replace("_IW1.dim", ".diff")))
-                    os.remove(os.path.join(self.outputexportfolder, "diff0", line.strip().replace("_IW1.dim", ".diff.par")))
+                    os.remove(os.path.join(self.outputexportfolder, "diff0", line.strip().replace(f"_{self.IW}.dim", ".base")))
+                    os.remove(os.path.join(self.outputexportfolder, "diff0", line.strip().replace(f"_{self.IW}.dim", ".diff")))
+                    os.remove(os.path.join(self.outputexportfolder, "diff0", line.strip().replace(f"_{self.IW}.dim", ".diff.par")))
                 except:
                     pass
                 try:
@@ -126,9 +185,9 @@ class StaMPSExporter:
                 
                 # Skip processing file where it's already processed
                 if os.path.exists(os.path.join(self.outputexportfolder, "diff0")) and os.path.exists(os.path.join(self.outputexportfolder, "rslc")):
-                    if tail.replace("_IW1.dim", ".base") in os.listdir(os.path.join(self.outputexportfolder, "diff0")) and \
-                        tail.replace("_IW1.dim", ".diff") in os.listdir(os.path.join(self.outputexportfolder, "diff0")) and \
-                        tail.replace("_IW1.dim", ".diff.par") in os.listdir(os.path.join(self.outputexportfolder, "diff0")):
+                    if tail.replace(f"_{self.IW}.dim", ".base") in os.listdir(os.path.join(self.outputexportfolder, "diff0")) and \
+                        tail.replace(f"_{self.IW}.dim", ".diff") in os.listdir(os.path.join(self.outputexportfolder, "diff0")) and \
+                        tail.replace(f"_{self.IW}.dim", ".diff.par") in os.listdir(os.path.join(self.outputexportfolder, "diff0")):
                             print(f"-> Result of {tail} exported. Skipping...\n")
                             continue
 
@@ -153,14 +212,14 @@ class StaMPSExporter:
                     result = process.communicate()
                 except:
                     print("-> Export fails. Skipping this export...")
-                    if tail.replace("_IW1.dim", ".base") in os.listdir(os.path.join(self.outputexportfolder, "diff0")) and \
-                        tail.replace("_IW1.dim", ".diff") in os.listdir(os.path.join(self.outputexportfolder, "diff0")) and \
-                        tail.replace("_IW1.dim", ".diff.par") in os.listdir(os.path.join(self.outputexportfolder, "diff0")):
+                    if tail.replace(f"_{self.IW}.dim", ".base") in os.listdir(os.path.join(self.outputexportfolder, "diff0")) and \
+                        tail.replace(f"_{self.IW}.dim", ".diff") in os.listdir(os.path.join(self.outputexportfolder, "diff0")) and \
+                        tail.replace(f"_{self.IW}.dim", ".diff.par") in os.listdir(os.path.join(self.outputexportfolder, "diff0")):
                         
                         try:
-                            os.remove(os.path.join(self.outputexportfolder, "diff0", line.strip().replace("_IW1.dim", ".base")))
-                            os.remove(os.path.join(self.outputexportfolder, "diff0", line.strip().replace("_IW1.dim", ".diff")))
-                            os.remove(os.path.join(self.outputexportfolder, "diff0", line.strip().replace("_IW1.dim", ".diff.par")))
+                            os.remove(os.path.join(self.outputexportfolder, "diff0", line.strip().replace(f"_{self.IW}.dim", ".base")))
+                            os.remove(os.path.join(self.outputexportfolder, "diff0", line.strip().replace(f"_{self.IW}.dim", ".diff")))
+                            os.remove(os.path.join(self.outputexportfolder, "diff0", line.strip().replace(f"_{self.IW}.dim", ".diff.par")))
                         except:
                             pass
                         try:
@@ -206,6 +265,7 @@ class StaMPSExporter:
         self.export()
         self._check_diff()
         self._check_rslc()
+        self._check_dims()
         self.cleanup()
         self.out_file.close()
         self.err_file.close()
