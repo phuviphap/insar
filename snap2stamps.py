@@ -16,6 +16,7 @@ from modules.snap2stamps.bin._3_find_bursts import Burst
 from modules.snap2stamps.bin._4_splitting_master import MasterSplitter
 from modules.snap2stamps.bin._5_splitting_slaves import SlavesSplitter
 from modules.snap2stamps.bin._6_coreg_ifg_topsar import CoregIFG
+from modules.snap2stamps.bin._6b_coreg_ifg_topsar import ImageTiler
 from modules.snap2stamps.bin._7_stamps_export import StaMPSExporter
 from modules.snap2stamps.bin._9_0_stamps_prep import StaMPSPrep
 
@@ -154,6 +155,12 @@ class Manager:
                 
             time.sleep(2)
             CoregIFG(self.max_perp, self.process_range, self.project_name).process()
+            print('\n')
+            time.sleep(2)
+            
+        if control["tiling_run"]:
+            print(f"############## Running: Step 4b: Tiling ##############")
+            ImageTiler(self.project_name).process()
             print('\n')
             time.sleep(2)
 

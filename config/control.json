@@ -8,6 +8,7 @@
     "master_split_run": true,
     "slave_split_run": true,
     "coreg_ifg_run": true,
+    "tiling_run": true,
     "stamps_export_run": true,
     "stamps_prep_run": true
 } 

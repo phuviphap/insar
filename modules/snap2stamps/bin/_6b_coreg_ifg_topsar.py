@@ -169,7 +169,7 @@ class ImageTiler:
                 return False
         return True
 
-    def split_tiles(self, n_tiles=5, overlap_ratio=0.2):
+    def process(self, n_tiles=5, overlap_ratio=0.2):
         """Split each .dim in process/coreg and process/ifg into tiles using SNAP Subset graph.
 
         - Keeps only products with common dimensions, deletes others
@@ -203,6 +203,6 @@ class ImageTiler:
     
 if __name__ == "__main__":
     # Split tiles for existing coreg/ifg products into 5 tiles with 20% overlap
-    ImageTiler(project_name="default").split_tiles(n_tiles=5, overlap_ratio=0.2)
+    ImageTiler(project_name="default").process(n_tiles=5, overlap_ratio=0.2)
 
 
