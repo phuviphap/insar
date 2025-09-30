@@ -32,12 +32,15 @@ from modules.tomo.shp import SHP
 
 
 class TomoSARControl:
-    def __init__(self, patch_info=None, project_name="default"):
+    def __init__(self, patch_info=None, project_name="default", result_folder=None):
         print("###### TOMOSAR Processing ######")
         self.project_name = project_name
         self.config_parser = ConfigParser(os.path.join(project_path, "config", "config.json"))
         self.config = self.config_parser.get_project_config(project_name)
-        os.makedirs(self.config["processing_parameters"]["current_result"]+"/tomo", exist_ok=True)
+
+        # Use provided result_folder for tiling, otherwise use config
+        self.result_folder = result_folder if result_folder else self.result_folder
+        os.makedirs(self.result_folder+"/tomo", exist_ok=True)
         
         # For SHP analysis
         self.CalWin = [7, 25]  # [row, col]
@@ -50,14 +53,14 @@ class TomoSARControl:
             self.patch_info = ["1", "1", "50", "50"]
 
         print("Step 1: Preparing inputs and SHP analysis...\n")
-        self.input = Input(self.CalWin, False, project_name=self.project_name)
+        self.input = Input(self.CalWin, False, project_name=self.project_name, result_folder=self.result_folder)
         
         # MEMORY OPTIMIZATION: Don't load all data at once
         print("-> Using streaming data loading to minimize memory usage...")
         self.slcstack, self.interfstack = self._load_data_streaming()
         
         # Process SHP in chunks
-        shp_file = os.path.join(self.config["processing_parameters"]["current_result"], "tomo/shp.npz")
+        shp_file = os.path.join(self.result_folder, "tomo/shp.npz")
         if os.path.exists(shp_file):
             print("-> Loading existing SHP results...")
             self.shp = np.load(shp_file, allow_pickle=True)['shp']
@@ -186,7 +189,7 @@ class TomoSARControl:
             # Use existing data if already loaded
             chunk_data = chunk_info['datastack']
             
-        _shp = SHP(chunk_data, calwin, alpha, project_name)
+        _shp = SHP(chunk_data, calwin, alpha, project_name, result_folder=self.result_folder)
         chunk_result = _shp.run()
         
         # Immediate cleanup
@@ -530,7 +533,7 @@ class TomoSARControl:
         start_time = time.time()
         
         # Create buffer directory for coherence matrices
-        buffer_dir = os.path.join(self.config["processing_parameters"]["current_result"], "tomo", "coherence_buffer")
+        buffer_dir = os.path.join(self.result_folder, "tomo", "coherence_buffer")
         os.makedirs(buffer_dir, exist_ok=True)
 
         # Clean up any existing buffer files
@@ -679,7 +682,7 @@ class TomoSARControl:
         npages_interf = self.interfstack["datastack"][0]["datastack"].shape[2]
 
         # Create temporary directory for large arrays
-        temp_dir = os.path.join(self.config["processing_parameters"]["current_result"], "tomo", "psds_memory_temp")
+        temp_dir = os.path.join(self.result_folder, "tomo", "psds_memory_temp")
         os.makedirs(temp_dir, exist_ok=True)
 
         # Use memory-mapped arrays for the full results to avoid memory overload
@@ -792,7 +795,7 @@ class TomoSARControl:
         import gc
 
         # Create temporary directory for patch results
-        temp_dir = os.path.join(self.config["processing_parameters"]["current_result"], "tomo", "psds_temp")
+        temp_dir = os.path.join(self.result_folder, "tomo", "psds_temp")
         os.makedirs(temp_dir, exist_ok=True)
 
         # Clean up any existing temp files
@@ -1042,8 +1045,8 @@ class TomoSARControl:
     
     def run(self):
         # Check if all processing is already complete
-        psds_file = os.path.join(self.config["processing_parameters"]["current_result"], "tomo/psds.npz")
-        shp_file = os.path.join(self.config["processing_parameters"]["current_result"], "tomo/shp.npz")
+        psds_file = os.path.join(self.result_folder, "tomo/psds.npz")
+        shp_file = os.path.join(self.result_folder, "tomo/shp.npz")
         
         if self.input.ComSAR_flag:
             print("Step 2: COMSAR estimation\n")
@@ -1079,7 +1082,7 @@ class TomoSARControl:
                 print("-> Processing complete! All results loaded from cache.\n")
             else:
                 # Check if coherence matrices exist, otherwise compute them
-                coherence_dir = os.path.join(self.config["processing_parameters"]["current_result"], "tomo/coherence_buffer")
+                coherence_dir = os.path.join(self.result_folder, "tomo/coherence_buffer")
                 if os.path.exists(coherence_dir) and os.listdir(coherence_dir):
                     print("-> Loading existing coherence matrices...")
                     # List all coherence buffer files

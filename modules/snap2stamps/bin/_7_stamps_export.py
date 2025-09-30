@@ -149,6 +149,27 @@ class StaMPSExporter:
             print(int(len(glob.glob(self.outputexportfolder + "/rslc" + "/*.rslc")) - 1))
             print("-> EXPORT ERROR: Missing RSLC files. The data is doubted to be removed due to poor baseline\n")
 
+    def _detect_parts(self):
+        """Detect if tiled data exists by checking for part folders."""
+        coreg_folder = self.config['project_definition']['coreg_folder']
+        ifg_folder = self.config['project_definition']['ifg_folder']
+
+        # Check for part folders in coreg directory
+        if os.path.exists(coreg_folder):
+            coreg_contents = os.listdir(coreg_folder)
+            part_folders = [f for f in coreg_contents if f.startswith('part') and os.path.isdir(os.path.join(coreg_folder, f))]
+            if part_folders:
+                return sorted(part_folders)
+
+        # Check for part folders in ifg directory
+        if os.path.exists(ifg_folder):
+            ifg_contents = os.listdir(ifg_folder)
+            part_folders = [f for f in ifg_contents if f.startswith('part') and os.path.isdir(os.path.join(ifg_folder, f))]
+            if part_folders:
+                return sorted(part_folders)
+
+        return []
+    
     def export(self):
         self.out_file.write(self.bar_message)
         message = '## StaMPS PSI export started:\n'
@@ -156,15 +177,129 @@ class StaMPSExporter:
         self.out_file.write(message)
         self.out_file.write(self.bar_message)
 
+        # Check if tiled data exists
+        part_folders = self._detect_parts()
+
+        if part_folders:
+            # Handle tiled data - export each part separately
+            print(f"-> Detected {len(part_folders)} tiled parts: {part_folders}")
+            for part_folder in part_folders:
+                part_num = part_folder.replace('part', '')
+                print(f"\n-> Processing {part_folder}...")
+                self._export_single_part(part_folder, part_num)
+        else:
+            # Original logic for non-tiled data
+            print("-> No tiled data detected, using original export logic")
+            self._export_original()
+    
+    def _export_single_part(self, part_folder, part_num):
+        """Export data for a single part/tile."""
+        # Create part-specific output folder
+        _, tail = os.path.split(self.config["project_definition"]["master"])
+        base_output = f"{self.config['project_definition']['stamp_folder']}{self.project_result}INSAR_{tail[:8]}_{self.core}_PART{part_num}_v1"
+        self.outputexportfolder = base_output
+        os.makedirs(self.outputexportfolder, exist_ok=True)
+
+        # Update config with part-specific output
+        self.config["processing_parameters"]["current_result"] = self.outputexportfolder
+
+        # Find .dim files in this part folder
+        coreg_part_path = os.path.join(self.config['project_definition']['coreg_folder'], part_folder)
+        ifg_part_path = os.path.join(self.config['project_definition']['ifg_folder'], part_folder)
+
+        sorted_dimfiles = sorted(glob.glob(os.path.join(coreg_part_path, f'*{self.config["processing_parameters"]["iw1"]}.dim')))
+
+        print(f"-> Found {len(sorted_dimfiles)} files in {part_folder}")
+
+        # Process baseline cache cleanup for this part
+        if os.path.exists(self.config['cache_files']['baseline_cache']):
+            with open(self.config['cache_files']['baseline_cache'], "r") as file:
+                for line in file.readlines():
+                    print(f"-> {line.strip()}: Poor interferogram due to invalid baseline checking...")
+                    try:
+                        os.remove(os.path.join(self.outputexportfolder, "diff0", tail.replace(f"._{self.IW}.dim", ".base")))
+                        os.remove(os.path.join(self.outputexportfolder, "diff0", tail.replace(f"._{self.IW}.dim", ".diff")))
+                        os.remove(os.path.join(self.outputexportfolder, "diff0", tail.replace(f"._{self.IW}.dim", ".diff.par")))
+                    except:
+                        pass
+                    try:
+                        os.remove(os.path.join(self.outputexportfolder, "rslc", line.strip().split(".")[0].split("_")[1]+'.rslc'))
+                        os.remove(os.path.join(self.outputexportfolder, "rslc", line.strip().split(".")[0].split("_")[1]+'.rslc.par'))
+                    except:
+                        pass
+                    print("-> Invalid baseline data detected. Relating files deleted\n")
+
+        # Process each file in this part
+        for k, dimfile in enumerate(sorted_dimfiles, start=1):
+            _, tail = os.path.split(dimfile)
+            message = f'[{part_folder}:{k}] Exporting pair: master-slave pair {tail}'
+            ifgdim = Path(os.path.join(ifg_part_path, tail))
+
+            if ifgdim.is_file():
+                print(message)
+                self.out_file.write(message)
+
+                # Skip if already processed
+                if os.path.exists(os.path.join(self.outputexportfolder, "diff0")) and os.path.exists(os.path.join(self.outputexportfolder, "rslc")):
+                    if tail.replace(f"_{self.IW}.dim", ".base") in os.listdir(os.path.join(self.outputexportfolder, "diff0")) and \
+                        tail.replace(f"_{self.IW}.dim", ".diff") in os.listdir(os.path.join(self.outputexportfolder, "diff0")) and \
+                        tail.replace(f"_{self.IW}.dim", ".diff.par") in os.listdir(os.path.join(self.outputexportfolder, "diff0")):
+                            print(f"-> Result of {tail} exported. Skipping...\n")
+                            continue
+
+                graphxml = self.config["project_definition"]["graphs_folder"] + 'export.xml'
+                graph2run = self.config["project_definition"]["graphs_folder"] + 'export2run.xml'
+
+                with open(graphxml, 'r') as file:
+                    filedata = file.read()
+
+                filedata = filedata.replace('COREGFILE', dimfile)
+                filedata = filedata.replace('IFGFILE', str(ifgdim))
+                filedata = filedata.replace('OUTPUTFOLDER', self.outputexportfolder)
+
+                with open(graph2run, 'w') as file:
+                    file.write(filedata)
+
+                args = [self.config["snap_gpt"]["gptbin_path"], graph2run, '-c', str(self.config["computing_resources"]["cache"]), '-q', str(self.config["computing_resources"]["cpu"])]
+
+                process = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+                timeStarted = time.time()
+                try:
+                    result = process.communicate()
+                except:
+                    print("-> Export fails. Skipping this export...")
+                    continue
+
+                print(f'SNAP STDOUT: {result[0]}')
+                timeDelta = time.time() - timeStarted
+                print(f'[{part_folder}:{k}] Finished process in {timeDelta} seconds.')
+                self.out_file.write(f'[{part_folder}:{k}] Finished process in {timeDelta} seconds.\n')
+
+                if process.returncode != 0:
+                    message = f'Error exporting {tail}\n'
+                    self.err_file.write(message)
+                else:
+                    message = f'Stamps export of {tail} successfully completed.\n'
+                    print(message)
+                    self.out_file.write(message)
+
+                print(self.bar_message)
+                self.out_file.write(self.bar_message)
+
+    def _export_original(self):
+        """Original export logic for non-tiled data."""
+        # Use the standard folder setup for non-tiled data
+        self._setup_folders()
+
         sorted_dimfiles = sorted(glob.glob(self.config['project_definition']['coreg_folder'] + '/*' + self.config['processing_parameters']['iw1'] + '.dim'))
         
         with open(self.config['cache_files']['baseline_cache'], "r") as file:
             for line in file.readlines():
                 print(f"-> {line.strip()}: Poor intergerogram due to invalid baseline checking...")
                 try:
-                    os.remove(os.path.join(self.outputexportfolder, "diff0", line.strip().replace(f"_{self.IW}.dim", ".base")))
-                    os.remove(os.path.join(self.outputexportfolder, "diff0", line.strip().replace(f"_{self.IW}.dim", ".diff")))
-                    os.remove(os.path.join(self.outputexportfolder, "diff0", line.strip().replace(f"_{self.IW}.dim", ".diff.par")))
+                    os.remove(os.path.join(self.outputexportfolder, "diff0", tail.replace(f"._{self.IW}.dim", ".base")))
+                    os.remove(os.path.join(self.outputexportfolder, "diff0", tail.replace(f"._{self.IW}.dim", ".diff")))
+                    os.remove(os.path.join(self.outputexportfolder, "diff0", tail.replace(f"._{self.IW}.dim", ".diff.par")))
                 except:
                     pass
                 try:
@@ -223,8 +358,8 @@ class StaMPSExporter:
                         except:
                             pass
                         try:
-                            os.remove(os.path.join(self.outputexportfolder, "rslc", line.strip().split(".")[0].split("_")[1]+'.rslc'))
-                            os.remove(os.path.join(self.outputexportfolder, "rslc", line.strip().split(".")[0].split("_")[1]+'.rslc.par'))
+                            os.remove(os.path.join(self.outputexportfolder, "rslc", tail.split(".")[0].split("_")[1]+'.rslc'))
+                            os.remove(os.path.join(self.outputexportfolder, "rslc", tail.split(".")[0].split("_")[1]+'.rslc.par'))
                         except:
                             pass
                         

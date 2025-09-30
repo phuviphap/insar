@@ -19,7 +19,7 @@ from modules.tomo.bwstest import BWS
 
 
 class SHP:
-    def __init__(self, slcstack, calwin=[15, 15], alpha=0.05, project_name="default"):
+    def __init__(self, slcstack, calwin=[15, 15], alpha=0.05, project_name="default", result_folder=None):
         """
         Identify statistically homogeneous pixels (SHPs) in a stack.
 
@@ -38,12 +38,14 @@ class SHP:
 
         if self.slcstack.ndim != 3:
             raise ValueError("Input must be a 3D matrix.")
-        
+
         self.project_name = project_name
         self.config_parser = ConfigParser(os.path.join(project_path, "config", "config.json"))
         self.config = self.config_parser.get_project_config(self.project_name)
 
-        self.log_dir = os.path.join(self.config["processing_parameters"]["current_result"], 'logs')
+        # Use provided result_folder for tiling, otherwise use config
+        result_path = result_folder if result_folder else self.config["processing_parameters"]["current_result"]
+        self.log_dir = os.path.join(result_path, 'logs')
         
     def _write_to_log(self, message):
         """Write message to log file with timestamp."""

@@ -12,7 +12,7 @@ sys.path.append(project_path)
 warnings.filterwarnings("ignore")
 
 class Input:
-    def __init__(self, calwin, output=True, project_name="default"):
+    def __init__(self, calwin, output=True, project_name="default", result_folder=None):
         # Initialize config parser
         config_path = os.path.join(project_path, "config", "config.json")
         self.config_parser = ConfigParser(config_path)
@@ -29,7 +29,8 @@ class Input:
         print("-> Unified ComSAR Enabled" if self.Unified_flag else "-> Unified ComSAR Disabled")
 
         self.InSAR_processor = 'snap'
-        self.InSAR_path = self.config['processing_parameters']['current_result']
+        # Use provided result_folder for tiling, otherwise use config
+        self.InSAR_path = result_folder if result_folder else self.config['processing_parameters']['current_result']
 
         self.slcstack = {}
         self.interfstack = {}
