@@ -45,7 +45,12 @@ class SHP:
 
         # Use provided result_folder for tiling, otherwise use config
         result_path = result_folder if result_folder else self.config["processing_parameters"]["current_result"]
-        self.log_dir = os.path.join(result_path, 'logs')
+
+        # For PART folders, create logs in the tomo directory (same level as raw)
+        if result_path and "PART" in result_path:
+            self.log_dir = os.path.join(os.path.dirname(result_path), 'tomo', 'logs')
+        else:
+            self.log_dir = os.path.join(result_path, 'logs')
         
     def _write_to_log(self, message):
         """Write message to log file with timestamp."""

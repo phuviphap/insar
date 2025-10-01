@@ -40,7 +40,15 @@ class TomoSARControl:
 
         # Use provided result_folder for tiling, otherwise use config
         self.result_folder = result_folder if result_folder else self.result_folder
-        os.makedirs(self.result_folder+"/tomo", exist_ok=True)
+        # Create tomo folder in the same parent directory as raw folder
+        if self.result_folder and "PART" in self.result_folder:
+            # PART folder case: result_folder is .../raw, so tomo goes in parent directory
+            self.tomo_dir = os.path.join(os.path.dirname(self.result_folder), 'tomo')
+        elif not self.result_folder:
+            # Normal case: tomo goes in result_folder
+            self.tomo_dir = os.path.join(self.config['processing_parameters']['current_result'], 'tomo')
+        print(f"-> Tomo directory: {self.tomo_dir}")
+        os.makedirs(self.tomo_dir, exist_ok=True)
         
         # For SHP analysis
         self.CalWin = [7, 25]  # [row, col]
@@ -60,7 +68,7 @@ class TomoSARControl:
         self.slcstack, self.interfstack = self._load_data_streaming()
         
         # Process SHP in chunks
-        shp_file = os.path.join(self.result_folder, "tomo/shp.npz")
+        shp_file = os.path.join(self.tomo_dir, "shp.npz")
         if os.path.exists(shp_file):
             print("-> Loading existing SHP results...")
             self.shp = np.load(shp_file, allow_pickle=True)['shp']
@@ -78,7 +86,7 @@ class TomoSARControl:
         
         if self.input.InSAR_processor == 'snap':
             reference_date = self.input.InSAR_path.strip().split('/')[-1].split('_')[1]
-            file_par = f"{self.input.InSAR_path}/raw/rslc/{reference_date}.rslc.par"
+            file_par = f"{self.input.InSAR_path}/rslc/{reference_date}.rslc.par"
             
             with open(file_par, 'r') as f:
                 lines = f.readlines()
@@ -91,8 +99,8 @@ class TomoSARControl:
                     break
             
             # Get file lists without loading data
-            slc_pattern = f"{self.input.InSAR_path}/raw/rslc/*.rslc"
-            interf_pattern = f"{self.input.InSAR_path}/raw/diff0/*.diff"
+            slc_pattern = f"{self.input.InSAR_path}/rslc/*.rslc"
+            interf_pattern = f"{self.input.InSAR_path}/diff0/*.diff"
             
             slc_files = sorted(glob.glob(slc_pattern))
             interf_files = sorted(glob.glob(interf_pattern))
@@ -178,8 +186,7 @@ class TomoSARControl:
         else:
             raise NotImplementedError("Only SNAP processor supported for streaming mode")
 
-    @staticmethod  
-    def process_chunk(chunk_info, calwin, alpha, project_name):
+    def process_chunk(self, instance, chunk_info, calwin, alpha, project_name):
         """Process a single chunk of data for SHP analysis with streaming data loading."""
         # Load data on-demand for SHP processing
         if chunk_info['datastack'] is None:
@@ -188,8 +195,8 @@ class TomoSARControl:
         else:
             # Use existing data if already loaded
             chunk_data = chunk_info['datastack']
-            
-        _shp = SHP(chunk_data, calwin, alpha, project_name, result_folder=self.result_folder)
+
+        _shp = SHP(chunk_data, calwin, alpha, project_name, result_folder=instance.result_folder)
         chunk_result = _shp.run()
         
         # Immediate cleanup
@@ -231,6 +238,7 @@ class TomoSARControl:
                 futures = [
                     executor.submit(
                         self.process_chunk,
+                        self,
                         chunk_info,
                         self.CalWin,
                         self.Alpha,
@@ -451,16 +459,11 @@ class TomoSARControl:
             # Extract padded chunks from memory-mapped arrays
             slc_ii_chunk = np.pad(slcstack_memmap[start_line:end_line, :, ii],
                                  ((RadiusRow, RadiusRow), (RadiusCol, RadiusCol)), mode='symmetric')
-            slc_ss_chunk = np.pad(slcstack_memmap[start_line:end_line, :, ss], 
+            slc_ss_chunk = np.pad(slcstack_memmap[start_line:end_line, :, ss],
                                  ((RadiusRow, RadiusRow), (RadiusCol, RadiusCol)), mode='symmetric')
-            inf_ii_chunk = np.pad(inf_full_memmap[start_line:end_line, :, ii],
-                                 ((RadiusRow, RadiusRow), (RadiusCol, RadiusCol)), mode='symmetric')
-            inf_ss_chunk = np.pad(inf_full_memmap[start_line:end_line, :, ss],
-                                 ((RadiusRow, RadiusRow), (RadiusCol, RadiusCol)), mode='symmetric')
-            
-            # Calculate phase difference and interferogram for chunk
-            Dphi = np.exp(1j * np.angle(inf_ii_chunk * np.conj(inf_ss_chunk)))
-            Interf = np.sqrt(slc_ii_chunk * slc_ss_chunk) * Dphi
+
+            # For coherence computation, create interferogram directly from SLCs
+            Interf = slc_ii_chunk * np.conj(slc_ss_chunk)
             
             # Process pixels in the chunk
             for kk in range(chunk_lines):
@@ -489,16 +492,19 @@ class TomoSARControl:
                         SlaveValue = slave_window.flatten()[mask]
                         InterfValue = interf_window.flatten()[mask]
 
-                        # Compute coherence
-                        nu = np.sum(InterfValue)
-                        de1 = np.sum(MasterValue)
-                        de2 = np.sum(SlaveValue)
-                        
-                        if de1 > 0 and de2 > 0:
-                            Coh[ii, ss, actual_kk, jj] = nu / np.sqrt(de1 * de2)
+                        # Compute coherence (complex correlation coefficient)
+                        if len(MasterValue) > 0 and len(SlaveValue) > 0 and len(InterfValue) > 0:
+                            # Coherence = <interf> / sqrt(<|master|^2> * <|slave|^2>)
+                            # where interf = master * conj(slave)
+                            numerator = np.sum(InterfValue)
+                            denom1 = np.sum(np.abs(MasterValue)**2)
+                            denom2 = np.sum(np.abs(SlaveValue)**2)
+
+                            if denom1 > 0 and denom2 > 0:
+                                Coh[ii, ss, actual_kk, jj] = numerator / np.sqrt(denom1 * denom2)
             
             # Clean up chunk data
-            del slc_ii_chunk, slc_ss_chunk, inf_ii_chunk, inf_ss_chunk, Dphi, Interf
+            del slc_ii_chunk, slc_ss_chunk, Interf
             gc.collect()
     
     def _apply_hermitian_symmetry_chunked(self, Coh, total_pages, nlines, nwidths):
@@ -533,7 +539,7 @@ class TomoSARControl:
         start_time = time.time()
         
         # Create buffer directory for coherence matrices
-        buffer_dir = os.path.join(self.result_folder, "tomo", "coherence_buffer")
+        buffer_dir = os.path.join(self.tomo_dir, "coherence_buffer")
         os.makedirs(buffer_dir, exist_ok=True)
 
         # Clean up any existing buffer files
@@ -642,14 +648,20 @@ class TomoSARControl:
         Process PSDS in a streaming fashion to handle large datasets.
         Saves patch results to temporary files and assembles final results.
         """
-        import gc
-        import os
 
         # Get dimensions
         nlines = self.slcstack["nlines"]
         ncols = self.slcstack["ncols"]
-        npages = self.slcstack["datastack"][0]["datastack"].shape[2]
-        npages_interf = self.interfstack["datastack"][0]["datastack"].shape[2]
+        # In streaming mode, get number of files from the files list
+        if "files" in self.slcstack:
+            npages = len(self.slcstack["files"])
+        else:
+            npages = self.slcstack["datastack"][0]["datastack"].shape[2]
+
+        if "files" in self.interfstack:
+            npages_interf = len(self.interfstack["files"])
+        else:
+            npages_interf = self.interfstack["datastack"][0]["datastack"].shape[2]
 
         # Calculate memory requirements
         slc_memory_mb = (nlines * ncols * npages * 8) / (1024 * 1024)  # complex64 = 8 bytes
@@ -673,16 +685,23 @@ class TomoSARControl:
     def _process_psds_in_memory(self, buffer_results, output_file):
         """Process PSDS with DISK-BASED arrays to minimize memory usage"""
         import gc
-        import tempfile
         import shutil
-        
+
         nlines = self.slcstack["nlines"]
         ncols = self.slcstack["ncols"]
-        npages = self.slcstack["datastack"][0]["datastack"].shape[2]
-        npages_interf = self.interfstack["datastack"][0]["datastack"].shape[2]
+        # In streaming mode, get number of files from the files list
+        if "files" in self.slcstack:
+            npages = len(self.slcstack["files"])
+        else:
+            npages = self.slcstack["datastack"][0]["datastack"].shape[2]
+
+        if "files" in self.interfstack:
+            npages_interf = len(self.interfstack["files"])
+        else:
+            npages_interf = self.interfstack["datastack"][0]["datastack"].shape[2]
 
         # Create temporary directory for large arrays
-        temp_dir = os.path.join(self.result_folder, "tomo", "psds_memory_temp")
+        temp_dir = os.path.join(self.tomo_dir, "psds_memory_temp")
         os.makedirs(temp_dir, exist_ok=True)
 
         # Use memory-mapped arrays for the full results to avoid memory overload
@@ -795,7 +814,7 @@ class TomoSARControl:
         import gc
 
         # Create temporary directory for patch results
-        temp_dir = os.path.join(self.result_folder, "tomo", "psds_temp")
+        temp_dir = os.path.join(self.tomo_dir, "psds_temp")
         os.makedirs(temp_dir, exist_ok=True)
 
         # Clean up any existing temp files
@@ -896,25 +915,21 @@ class TomoSARControl:
         if not patch_files:
             raise ValueError("No patch files to assemble")
 
-        # Get dimensions from first patch
-        first_patch = np.load(patch_files[0], allow_pickle=True)
-        patch_lines = first_patch['end_line'] - first_patch['start_line']
-        patch_cols = first_patch['end_col'] - first_patch['start_col']
-
-        # Estimate full image dimensions
-        max_line = max(np.load(f, allow_pickle=True)['end_line'] for f in patch_files)
-        max_col = max(np.load(f, allow_pickle=True)['end_col'] for f in patch_files)
-
         # Get SLC and interferogram dimensions
         nlines = self.slcstack["nlines"]
         ncols = self.slcstack["ncols"]
-        npages = self.slcstack["datastack"][0]["datastack"].shape[2]
-        npages_interf = self.interfstack["datastack"][0]["datastack"].shape[2]
+        # In streaming mode, get number of files from the files list
+        if "files" in self.slcstack:
+            npages = len(self.slcstack["files"])
+        else:
+            npages = self.slcstack["datastack"][0]["datastack"].shape[2]
+
+        if "files" in self.interfstack:
+            npages_interf = len(self.interfstack["files"])
+        else:
+            npages_interf = self.interfstack["datastack"][0]["datastack"].shape[2]
 
         print(f"   -> Assembling {nlines}x{ncols} image from {len(patch_files)} patches")
-
-        # Create output arrays in chunks to manage memory
-        chunk_size_lines = min(1000, nlines)  # Process in chunks of 1000 lines
 
         # Initialize final arrays on disk using numpy.memmap for very large arrays
         slc_file = os.path.join(temp_dir, "full_slc_despeckle.dat")
@@ -984,7 +999,10 @@ class TomoSARControl:
         for i in range(n_interf):
             slave_id = self.interfstack["filename"][i]
             if self.input.InSAR_processor == 'snap':
-                filename = os.path.join(path, f"{self.slcstack['filename'][master_id]}_{slave_id}{extension}")
+                if "PART" in self.result_folder:
+                    filename = os.path.join(path, f"{self.result_folder}/diff0/{slave_id}{extension}")
+                else:
+                    filename = os.path.join(path, f"{self.slcstack['filename'][master_id]}_{slave_id}{extension}")
                 fid = open(filename, 'wb')
             elif self.input.InSAR_processor == 'isce':
                 isce_dir = os.path.join(path, str(slave_id))
@@ -1045,8 +1063,8 @@ class TomoSARControl:
     
     def run(self):
         # Check if all processing is already complete
-        psds_file = os.path.join(self.result_folder, "tomo/psds.npz")
-        shp_file = os.path.join(self.result_folder, "tomo/shp.npz")
+        psds_file = os.path.join(self.tomo_dir, "psds.npz")
+        shp_file = os.path.join(self.tomo_dir, "shp.npz")
         
         if self.input.ComSAR_flag:
             print("Step 2: COMSAR estimation\n")
@@ -1055,7 +1073,7 @@ class TomoSARControl:
                 print(f"-> Processing patch {patch_idx + 1}/{len(self.slcstack['datastack'])}")
                 ComSAR(slc_patch,
                        interf_patch,
-                       self.shp['patches'][patch_idx],  # Use patch-specific SHP
+                       self.shp[patch_idx],  # Use patch-specific SHP
                        self.input.InSAR_path,
                        self.BroNumthre,
                        self.Cohthre,
@@ -1082,7 +1100,7 @@ class TomoSARControl:
                 print("-> Processing complete! All results loaded from cache.\n")
             else:
                 # Check if coherence matrices exist, otherwise compute them
-                coherence_dir = os.path.join(self.result_folder, "tomo/coherence_buffer")
+                coherence_dir = os.path.join(self.tomo_dir, "coherence_buffer")
                 if os.path.exists(coherence_dir) and os.listdir(coherence_dir):
                     print("-> Loading existing coherence matrices...")
                     # List all coherence buffer files
@@ -1145,8 +1163,16 @@ class TomoSARControl:
                 raise ValueError("PSDS processing failed to produce valid results")
 
             # Create output directories if they don't exist
-            slc_output_dir = os.path.join(self.input.InSAR_path, 'raw/rslc')
-            interf_output_dir = os.path.join(self.input.InSAR_path, 'raw/diff0')
+            # Check if this is a PART folder (tiling) case
+            result_folder = self.result_folder
+            if result_folder and "PART" in result_folder:
+                # PART folder case: result_folder already includes /raw, so add rslc/diff0 directly
+                slc_output_dir = os.path.join(result_folder, 'rslc')
+                interf_output_dir = os.path.join(result_folder, 'diff0')
+            elif not result_folder:
+                # Normal case: add raw/rslc and raw/diff0
+                slc_output_dir = os.path.join(self.input.InSAR_path, 'raw', 'rslc')
+                interf_output_dir = os.path.join(self.input.InSAR_path, 'raw', 'diff0')
             os.makedirs(slc_output_dir, exist_ok=True)
             os.makedirs(interf_output_dir, exist_ok=True)
 

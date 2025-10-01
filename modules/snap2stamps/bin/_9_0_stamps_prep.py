@@ -62,10 +62,37 @@ class StaMPSPrep:
     def process(self):
         timeStarted = time.time()
 
-        print(f"-> Detected {len(self.result_folders)} result folder(s) to process")
-        for i, result_folder in enumerate(self.result_folders, 1):
-            print(f"-> Processing folder {i}/{len(self.result_folders)}: {os.path.basename(result_folder)}")
+        if len(self.result_folders) > 0:
+            print(f"-> Detected {len(self.result_folders)} result folder(s) to process")
+            for i, result_folder in enumerate(self.result_folders, 1):
+                print("########################################################")
+                print(f"### Processing folder {i}/{len(self.result_folders)}: {os.path.dirname(result_folder)}")
 
+                # Update project.conf for each folder
+                with open(os.path.join(project_path, "config", "project.conf"), "w") as f:
+                    f.write(f"COMSAR={self.config['api_flags']['comsar']}" + "\n")
+                    f.write(f"UNIFIED={self.config['processing_parameters']['unified']}" + "\n")
+                    f.write(f"MINISTACK={self.config['processing_parameters']['ministack']}" + "\n")
+                    f.write(f"CURRENT_RESULT={result_folder}" + "\n")
+                    f.write(f"MAX_PERP={self.config['processing_parameters']['max_perp']}")
+                    f.close()
+
+                if self.stamps_flag == 'NORMAL':
+                    StampsPrep(self.master_date, result_folder, self.threshold, self.patch_info[0], self.patch_info[1], self.patch_info[2], self.patch_info[-1], None, self.project_name).run()
+                else:
+                    flag = 'comsar' if self.config["api_flags"]["comsar"] == "1" else 'psds'
+
+                    # Run TomoSARControl for each PART folder in tiling
+                    TomoSARControl(project_name=self.project_name, result_folder=result_folder).run()
+
+                    # Python-based mt_prep_snap_psds.m
+                    print(f"-> Preparing {flag} patches for {os.path.dirname(result_folder)}...")
+                    os.chdir(result_folder)
+                    if flag == 'comsar':
+                        ComSAR_Prep(self.master_date, result_folder, self.threshold, self.patch_info[0], self.patch_info[1], self.patch_info[2], self.patch_info[-1], None, self.project_name).run()
+                    else:
+                        PSDS_Prep(self.master_date, result_folder, self.threshold, self.patch_info[0], self.patch_info[1], self.patch_info[2], self.patch_info[-1], None, self.project_name).run()
+        else:
             # Update project.conf for each folder
             with open(os.path.join(project_path, "config", "project.conf"), "w") as f:
                 f.write(f"COMSAR={self.config['api_flags']['comsar']}" + "\n")
@@ -81,17 +108,16 @@ class StaMPSPrep:
                 flag = 'comsar' if self.config["api_flags"]["comsar"] == "1" else 'psds'
 
                 # Run TomoSARControl for each PART folder in tiling
-                print(f"-> Running TomoSARControl for {os.path.basename(result_folder)}...")
-                TomoSARControl(project_name=self.project_name, result_folder=result_folder).run()
+                TomoSARControl(project_name=self.project_name).run()
 
                 # Python-based mt_prep_snap_psds.m
-                print(f"-> Preparing {flag} patches for {os.path.basename(result_folder)}...")
-                os.chdir(result_folder)
+                print(f"-> Preparing {flag} patches for {os.path.dirname(self.config['processing_parameters']['current_result'])}...")
+                os.chdir(self.config['processing_parameters']['current_result'])
                 if flag == 'comsar':
                     ComSAR_Prep(self.master_date, result_folder, self.threshold, self.patch_info[0], self.patch_info[1], self.patch_info[2], self.patch_info[-1], None, self.project_name).run()
                 else:
                     PSDS_Prep(self.master_date, result_folder, self.threshold, self.patch_info[0], self.patch_info[1], self.patch_info[2], self.patch_info[-1], None, self.project_name).run()
-
+            
         timeDelta = time.time() - timeStarted
         print(f'-> Finished processing all folders in {timeDelta} seconds.')
             

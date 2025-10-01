@@ -1,7 +1,4 @@
-import os
-import time
 import numpy as np
-from tqdm import tqdm
 
 class PSDS:
     def __init__(self, coh_matrix, slcstack, interfstack, slc_filename, interf_filename, shp, reference_idx,
@@ -92,7 +89,6 @@ class PSDS:
         R[~np.isfinite(R)] = 1e-14
 
         if method == 1:
-            print("-> EMI method")
             # EMI method
             eigvals, eigvecs = np.linalg.eig(R)
             min_idx = np.argmin(np.real(eigvals))
@@ -100,7 +96,6 @@ class PSDS:
             phi = phi_emi - phi_emi[self.reference_idx]
 
         elif method == 2:
-            print("-> MLE method")
             # MLE method
             U, _, _ = np.linalg.svd(self.W + 1e-14 * np.eye(N))
             phi_initial = np.angle(U[:, 0] / U[self.reference_idx, 0])

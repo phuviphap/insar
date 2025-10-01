@@ -196,7 +196,7 @@ class StaMPSExporter:
         """Export data for a single part/tile."""
         # Create part-specific output folder
         _, tail = os.path.split(self.config["project_definition"]["master"])
-        base_output = f"{self.config['project_definition']['stamp_folder']}{self.project_result}INSAR_{tail[:8]}_{self.core}_PART{part_num}_v1"
+        base_output = f"{self.config['project_definition']['stamp_folder']}{self.project_result}INSAR_{tail[:8]}_{self.core}_PART{part_num}_v1/raw"
         self.outputexportfolder = base_output
         os.makedirs(self.outputexportfolder, exist_ok=True)
 

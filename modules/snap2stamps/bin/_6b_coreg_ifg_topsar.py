@@ -33,8 +33,8 @@ class ImageTiler:
     def get_raster_dimensions(self, dim_file):
         """Return (width, height) from a BEAM-DIMAP .dim file. Fallback to reading .img if needed."""
         try:
-        tree = ET.parse(dim_file)
-        root = tree.getroot()
+            tree = ET.parse(dim_file)
+            root = tree.getroot()
             w_node = root.find(".//NCOLS")
             h_node = root.find(".//NROWS")
             if w_node is not None and h_node is not None:

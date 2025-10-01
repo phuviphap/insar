@@ -50,10 +50,12 @@ class PSDS_Prep:
         self.work_dir = self.data_dir
         
         # Set up log file
+        if "PART" in str(self.work_dir):
+            self.work_dir = Path(os.path.dirname(self.work_dir))
         log_dir = self.work_dir / "logs"
         log_dir.mkdir(exist_ok=True)
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        self.log_file = log_dir / f"psds_prep_{timestamp}.log"
+        self.log_file = os.path.join(log_dir, f"psds_prep_{timestamp}.log")
         
         # Check if small baseline processing
         self.sb_flag = (self.data_dir / "SMALL_BASELINES").exists()
@@ -73,15 +75,38 @@ class PSDS_Prep:
         
     def find_rsc_file(self):
         """Find the RSC file based on processing type"""
+        # Determine base path for file searches
+        if "PART" in str(self.data_dir):
+            # PART folder case: data_dir is already the raw folder
+            base_path = self.data_dir
+            raw_prefix = ""
+        else:
+            # Normal case: data_dir is parent of raw folder
+            base_path = self.data_dir
+            raw_prefix = "raw/"
+
+        # Check if we have PART directories (tiling)
+        self.part_dirs = glob.glob(os.path.dirname(os.path.dirname(os.path.dirname(base_path))) + "/process/coreg/part*")
+        if self.part_dirs:
+            # When tiling is used, expand search to include more patterns
+            print(f"-> Found {len(self.part_dirs)} PART directories, using expanded search for .par files")
+            # Try broader search patterns for tiling
+            all_par_files = [str(base_path) + "/rslc/" + f for f in os.listdir(base_path / "rslc") if f.endswith(".par")]
+            master_par_files = [f for f in all_par_files if self.master_date in str(f)]
+            if master_par_files:
+                self.rsc_file = str(master_par_files[0]).replace('\\', '/')
+                return
+
+        # Original search for .par files
         if self.sb_flag:
-            rsc_files = list(self.data_dir.glob(f"raw/SMALL_BASELINES/*/{self.master_date}.*slc.par"))
+            rsc_files = list(base_path.glob(f"{raw_prefix}SMALL_BASELINES/*/{self.master_date}.*slc.par"))
             if rsc_files:
                 self.rsc_file = str(rsc_files[-1]).replace('\\', '/')
         else:
-            rsc_files = list(self.data_dir.glob(f"raw/*slc/{self.master_date}.*slc.par"))
+            rsc_files = list(base_path.glob(f"{raw_prefix}*slc/{self.master_date}.*slc.par"))
             if rsc_files:
                 self.rsc_file = str(rsc_files[0]).replace('\\', '/')
-                
+
         if not self.rsc_file:
             raise FileNotFoundError("Could not find RSC file")
             
@@ -145,13 +170,23 @@ class PSDS_Prep:
                     
     def prepare_psds_files(self):
         """Prepare PSDs files for processing"""
+        # Determine base path for file searches
+        if "PART" in str(self.data_dir):
+            # PART folder case: data_dir is already the raw folder
+            base_path = self.data_dir
+            raw_prefix = ""
+        else:
+            # Normal case: data_dir is parent of raw folder
+            base_path = self.data_dir
+            raw_prefix = "raw/"
+
         # Write width to pscphase.in
         with open(self.work_dir / "input" / "pscphase.in", 'w') as f:
             f.write(f"{self.width}\n")
             if self.sb_flag:
-                psds_files = list(self.data_dir.glob("raw/SMALL_BASELINES/*/*.psds"))
+                psds_files = list(base_path.glob(f"{raw_prefix}SMALL_BASELINES/*/*.psds"))
             else:
-                psds_files = list(self.data_dir.glob("raw/diff0/*.psds"))
+                psds_files = list(base_path.glob(f"{raw_prefix}diff0/*.psds"))
             psds_files = list(sorted(psds_files, key = lambda x: int(x.stem.split('_')[-1])))
             for psds_file in psds_files:
                 psds_file = str(psds_file).replace('\\', '/')
@@ -159,11 +194,11 @@ class PSDS_Prep:
                     f.write(f"{psds_file}\n")
                 else:
                     f.write("    "+psds_file+"\n")
-                
+
         # Write width to pscdem.in
         with open(self.work_dir / "input" / "pscdem.in", 'w') as f:
             f.write(f"{self.width}\n")
-            dem_files = list(self.data_dir.glob("raw/geo/*dem.rdc"))
+            dem_files = list(base_path.glob(f"{raw_prefix}geo/*dem.rdc"))
             for dem_file in dem_files:
                 dem_file = str(dem_file).replace('\\', '/')
                 f.write(f"{dem_file}\n")
@@ -171,8 +206,8 @@ class PSDS_Prep:
         # Write width to psclonlat.in
         with open(self.work_dir / "input" / "psclonlat.in", 'w') as f:
             f.write(f"{self.width}\n")
-            lon_files = list(self.data_dir.glob("raw/geo/*.lon"))
-            lat_files = list(self.data_dir.glob("raw/geo/*.lat"))
+            lon_files = list(base_path.glob(f"{raw_prefix}geo/*.lon"))
+            lat_files = list(base_path.glob(f"{raw_prefix}geo/*.lat"))
             for lon_file in lon_files:
                 lon_file = str(lon_file).replace('\\', '/')
                 f.write(f"{lon_file}\n")
@@ -200,8 +235,19 @@ class PSDS_Prep:
         selfile = self.work_dir / "input" / "selsbc.in" if self.sb_flag else self.work_dir / "input" / "selpsc.in"
         if os.path.exists(selfile):
             os.remove(selfile)
+
+        # Determine base path for file searches
+        if "PART" in str(self.data_dir):
+            # PART folder case: data_dir is already the raw folder
+            base_path = str(self.data_dir)
+            raw_prefix = ""
+        else:
+            # Normal case: data_dir is parent of raw folder
+            base_path = str(self.data_dir)
+            raw_prefix = "raw/"
+
         with open(self.work_dir / "input" / "calamp.in", 'w') as f:
-            for file in glob.glob(f"{self.data_dir}/raw/*slc/*.psar"):
+            for file in glob.glob(f"{base_path}/{raw_prefix}*slc/*.psar"):
                 file = file.replace('\\', '/')
                 f.write(f"{file}\n")
         command = f"{self.calamp_path} {self.work_dir}/input/calamp.in {self.width} {self.work_dir}/input/calamp.out f 1 {self.maskfile}"
