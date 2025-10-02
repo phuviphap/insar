@@ -25,16 +25,11 @@ sys.path.append(project_folder)
 
 from config.parser import ConfigParser
 from modules.tomo.ps_parms import Parms
-
+from modules.stamps.flow import StaMPSStep, run_normal
 
 class StaMPSEXE:
     def __init__(self, oobj="normal", project_name="default"):
         super().__init__()
-        
-        if platform.system() == 'Windows':
-            self.display = '-nodesktop'
-        else:
-            self.display = '-nodisplay'
         self.oobj = oobj
         self.project_name = project_name
         
@@ -42,17 +37,81 @@ class StaMPSEXE:
         config_path = os.path.join(os.path.dirname(__file__), 'config', 'config.json')
         self.config_parser = ConfigParser(config_path)
         self.config = self.config_parser.get_project_config(self.project_name)
-        self.config['processing_parameters']['current_result'] = self.config['processing_parameters']['current_result'] + '/process'
+
+        # current_result is already an absolute path to the main result folder
+        # The process folders are inside PART folders, not at the main level
+        self.current_result_base = self.config['processing_parameters']['current_result']
         
         # Set attributes from config
         for section, values in self.config.items():
             if isinstance(values, dict):
                 for key, value in values.items():
                     setattr(self, key.upper(), value)
-        
-        self._load_rslcpar()
+
         print(f"############## Running: Step 10: StaMPS ##############")
-        
+
+        # Detect result folders for processing
+        self.result_folders = self._detect_result_folders()
+
+        # Load rslc parameters from the first detected result folder
+        if self.result_folders:
+            self._load_rslcpar(self.result_folders[0])
+        else:
+            # Fallback to original behavior if no PART folders found
+            self._load_rslcpar()
+
+    def _detect_result_folders(self):
+        """Detect PART folders from new tiled export structure, legacy structure, or single folder."""
+        # current_result_base is already the absolute path to the main result folder
+        main_result_path = self.current_result_base
+
+        if os.path.exists(main_result_path):
+            try:
+                # Check for PART subfolders
+                subfolders = [f for f in os.listdir(main_result_path) if os.path.isdir(os.path.join(main_result_path, f)) and f.startswith('PART')]
+                if subfolders:
+                    # Sort by part number
+                    subfolders.sort(key=lambda x: int(x.replace('PART', '')))
+                    result_paths = [os.path.join(main_result_path, f, 'raw') for f in subfolders]
+                    print(f"-> Found {len(subfolders)} PART folders inside {os.path.basename(main_result_path)} for StaMPS processing")
+                    return result_paths
+
+                # Check for single non-tiled raw folder
+                raw_path = os.path.join(main_result_path, 'raw')
+                if os.path.exists(raw_path) and os.path.isdir(raw_path):
+                    print(f"-> Found single non-tiled result folder: {os.path.basename(main_result_path)}")
+                    return [raw_path]
+
+            except (OSError, PermissionError):
+                pass
+
+        # Fallback: check for old structure PART folders at top level
+        try:
+            all_folders = [f for f in os.listdir(stamp_folder) if os.path.isdir(os.path.join(stamp_folder, f))]
+            part_folders = [f for f in all_folders if 'PART' in f and f.startswith('INSAR_')]
+            if part_folders:
+                # Sort by part number - handle both old and new formats
+                try:
+                    part_folders.sort(key=lambda x: int(x.split('_PART')[-1].split('_')[0]))
+                except (ValueError, IndexError):
+                    part_folders.sort()  # Fallback to alphabetical sort
+                result_paths = [os.path.join(stamp_folder, f, 'raw') for f in part_folders]
+                print(f"-> Found {len(part_folders)} PART folders (legacy structure) for StaMPS processing")
+                return result_paths
+        except (OSError, PermissionError):
+            pass
+
+        # No PART folders found, use the main result folder structure
+        print("-> No tiled PART folders found, using main result folder")
+        # Set current_result to the main process folder for compatibility
+        self.config["processing_parameters"]["current_result"] = os.path.join(self.current_result_base, 'process')
+        main_raw_path = os.path.join(self.current_result_base, 'raw')
+        if os.path.exists(main_raw_path):
+            return [main_raw_path]
+        else:
+            # Fallback - return empty list to indicate no valid folders found
+            return []
+
     def _csvtoshp(self):
         for patch in [os.path.join(self.config['processing_parameters']['current_result'], f) for f in os.listdir(self.config['processing_parameters']['current_result']) if f.startswith('PATCH_')]:
             csv_file = [f for f in os.listdir(patch) if f.endswith('.csv')]
@@ -62,11 +121,20 @@ class StaMPSEXE:
                 data.geometry = [Point(x, y) for x, y in zip(data.LON, data.LAT)]
                 data.to_file(os.path.join(self.config['project_definition']['data_folder'], f"geom/{self.config['processing_parameters']['current_result'].split('/')[-1]}_{folder}.shp"))
 
-    def _load_rslcpar(self):
+    def _load_rslcpar(self, result_folder_path=None):
         parms = Parms(self.project_name)
         parms.load()
+
+        # Determine which raw folder to use
+        if result_folder_path is not None:
+            # Use the raw folder from the specified result folder (PART folder)
+            raw_folder = result_folder_path
+        else:
+            # Fallback to original logic
+            raw_folder = self.config['processing_parameters']['current_result'].replace('process', 'raw')
+
         master_date = os.path.basename(self.config['processing_parameters']['current_result'].replace('/process', '')).split('_')[1]
-        with open(os.path.join(self.config['processing_parameters']['current_result'].replace('process', 'raw'), f'rslc/{master_date}.rslc.par'), 'r') as file:
+        with open(os.path.join(raw_folder, f'rslc/{master_date}.rslc.par'), 'r') as file:
             for line in file.readlines():
                 line = line.strip().split('\t')
                 if line[0].startswith('range_pixel_spacing'):
@@ -291,8 +359,11 @@ class StaMPSEXE:
         sio.savemat(os.path.join(self.config["processing_parameters"]["current_result"], identity, 'step8/lonlat_err.mat'), {"lonlat_err": self.lonlat_err})
 
     def ps_export_gis(self, csv_filename, shapefile_name, lon_rg=None, lat_rg=None, ortho=None, identity=None):
-        if not os.path.exists("data/geom/"):
-            os.makedirs("data/geom/")
+        # Extract output directory from csv_filename path
+        output_dir = os.path.dirname(csv_filename)
+        temp_geom_dir = os.path.join(output_dir, "temp_geom")
+        if not os.path.exists(temp_geom_dir):
+            os.makedirs(temp_geom_dir)
         # Load necessary data
         ph_disp = sio.loadmat(os.path.join(self.config["processing_parameters"]["current_result"], identity, 'step7/ps_plot_v-dao.mat'))['ph_disp'].flatten()
         ts_data = sio.loadmat(os.path.join(self.config["processing_parameters"]["current_result"], identity, 'step7/ps_plot_ts_v-dao.mat'))
@@ -453,11 +524,12 @@ class StaMPSEXE:
         coordinates = gpd.GeoSeries([Point(float(lon[i]), float(lat[i])) for i in range(len(lon))])
         gdf = gpd.GeoDataFrame(gis_data, geometry=coordinates, crs="EPSG:4326")
         gdf = gdf.dropna(subset=["LON", "LAT"])
-        gdf.to_file(f'{self.config["project_definition"]["data_folder"]}geom/temp_cr.shp', driver='ESRI Shapefile')
+        temp_shp_path = os.path.join(temp_geom_dir, 'temp_cr.shp')
+        gdf.to_file(temp_shp_path, driver='ESRI Shapefile')
 
         # Snap points to 10m grid while preserving original point count
         print("   -> Snapping points to 10m grid...")
-        gdf = gpd.read_file(f'{self.config["project_definition"]["data_folder"]}geom/temp_cr.shp')  # or create it manually
+        gdf = gpd.read_file(temp_shp_path)  # or create it manually
         gdf = gdf.set_crs(4326)
         if gdf.crs.is_geographic:
             gdf = gdf.to_crs(epsg=32648)
@@ -535,23 +607,86 @@ class StaMPSEXE:
         interpolated_data.to_file(shapefile_name, driver='ESRI Shapefile')
         print(f"   -> Shapefile saved to {shapefile_name}")
         
-        # Clean up temporary file
-        if os.path.exists(f'{self.config["project_definition"]["data_folder"]}geom/temp_cr.shp'):
-            os.remove(f'{self.config["project_definition"]["data_folder"]}geom/temp_cr.shp')
-            os.remove(f'{self.config["project_definition"]["data_folder"]}geom/temp_cr.shx')
-            os.remove(f'{self.config["project_definition"]["data_folder"]}geom/temp_cr.dbf')
-            os.remove(f'{self.config["project_definition"]["data_folder"]}geom/temp_cr.prj')
-            os.remove(f'{self.config["project_definition"]["data_folder"]}geom/temp_cr.cpg')
+        # Clean up temporary files
+        temp_files = ['temp_cr.shp', 'temp_cr.shx', 'temp_cr.dbf', 'temp_cr.prj', 'temp_cr.cpg']
+        for temp_file in temp_files:
+            temp_path = os.path.join(temp_geom_dir, temp_file)
+            if os.path.exists(temp_path):
+                os.remove(temp_path)
+
+        # Clean up temp_geom directory if empty
+        try:
+            if os.path.exists(temp_geom_dir) and not os.listdir(temp_geom_dir):
+                os.rmdir(temp_geom_dir)
+        except (OSError, PermissionError):
+            pass  # Directory not empty or permission issue, skip cleanup
     
     def run(self):
         self.csv_files = []
-        print('-> Exporting CSV data and Shapefiles...')
-        patch_paths = [os.path.join(self.config["processing_parameters"]["current_result"], f) for f in os.listdir(self.config["processing_parameters"]["current_result"]) if f.startswith('PATCH_')]
-        patch_identifier = [f for f in os.listdir(self.config["processing_parameters"]["current_result"]) if f.startswith('PATCH_')]
-        for path, identity in zip(patch_paths, patch_identifier):
-            csv_filename = os.path.join(self.config["project_definition"]["data_folder"], f"geom/{self.config['processing_parameters']['current_result'].split('/')[-2]}_{identity}_cr.csv")
-            self.csv_files.append(csv_filename)
-            self.ps_export_gis(csv_filename, os.path.join(self.config["project_definition"]["data_folder"], f"geom/{self.config['processing_parameters']['current_result'].split('/')[-2]}_{identity}.shp"), [], [], 'ortho', identity)
+
+        # Process each detected result folder
+        for result_folder in self.result_folders:
+            print(f"\n-> Processing result folder: {result_folder}")
+
+            # Run StaMPS flow for this result folder
+            print(f"-> Running StaMPS flow for {os.path.dirname(result_folder)}...")
+            try:
+
+                # Store original current_result
+                original_current_result = self.config["processing_parameters"]["current_result"]
+
+                # Update config for this result folder so run_normal uses the correct path
+                if "PART" in result_folder:
+                    self.config["processing_parameters"]["current_result"] = os.path.dirname(result_folder)
+
+                # Temporarily save config so run_normal() can read the updated current_result
+                self.config_parser.update_project_config(self.project_name, self.config)
+
+                # Run the complete StaMPS workflow using run_normal function
+                run_normal()
+
+                # Restore the original config after processing
+                original_config = self.config_parser.get_project_config(self.project_name)
+                # Keep the current_result as the base path, not the PART-specific path
+                original_config["processing_parameters"]["current_result"] = self.current_result_base
+                self.config_parser.update_project_config(self.project_name, original_config)
+
+                print(f"-> StaMPS flow completed for {os.path.dirname(result_folder)}")
+
+            except Exception as e:
+                print(f"-> Error running StaMPS flow for {os.path.dirname(result_folder)}: {e}")
+                continue
+
+            # Export CSV data and Shapefiles for this result folder
+            print(f'-> Exporting CSV data and Shapefiles for {os.path.dirname(result_folder)}...')
+            try:
+                patch_paths = [os.path.join(self.config["processing_parameters"]["current_result"], f)
+                              for f in os.listdir(self.config["processing_parameters"]["current_result"])
+                              if f.startswith('PATCH_')]
+                patch_identifier = [f for f in os.listdir(self.config["processing_parameters"]["current_result"])
+                                   if f.startswith('PATCH_')]
+
+                for path, identity in zip(patch_paths, patch_identifier):
+                    # Extract the main folder path for consistent naming
+                    main_folder_path = os.path.dirname(os.path.dirname(result_folder))
+                    main_folder_name = os.path.basename(main_folder_path)
+
+                    # Create output folder inside main result folder
+                    output_folder = os.path.join(main_folder_path, "output")
+                    os.makedirs(output_folder, exist_ok=True)
+
+                    csv_filename = os.path.join(output_folder, f"{main_folder_name}_{identity}_cr.csv")
+                    self.csv_files.append(csv_filename)
+
+                    shp_filename = os.path.join(output_folder, f"{main_folder_name}_{identity}.shp")
+
+                    self.ps_export_gis(csv_filename, shp_filename, [], [], 'ortho', identity)
+
+                print(f"-> CSV and Shapefile export completed for {os.path.dirname(result_folder)}")
+
+            except Exception as e:
+                print(f"-> Error exporting CSV/Shapefiles for {os.path.dirname(result_folder)}: {e}")
+
         return self.csv_files
 
 if __name__ == "__main__":

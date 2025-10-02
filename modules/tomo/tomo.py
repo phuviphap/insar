@@ -11,6 +11,8 @@ import numpy as np
 import psutil
 from tqdm import tqdm
 
+from modules.tomo.calamp import SLCAmplitudeCalibrator
+
 # Suppress specific warnings
 warnings.filterwarnings("ignore", message="pkg_resources is deprecated as an API", category=UserWarning)
 
@@ -228,7 +230,9 @@ class TomoSARControl:
         # Store results for each patch
         shp_patches = []
         
-        with ProcessPoolExecutor(max_workers=int(self.config["computing_resources"]["cpu"])) as executor:
+        # Use fewer workers for SHP to avoid memory issues
+        max_shp_workers = min(12, int(self.config["computing_resources"]["cpu"]))
+        with ProcessPoolExecutor(max_workers=max_shp_workers) as executor:
             for batch_idx in tqdm(range(n_batches), desc="   -> SHP Computation", unit="batch"):
                 start_idx = batch_idx * batch_size
                 end_idx = min((batch_idx + 1) * batch_size, n_chunks)
@@ -444,7 +448,7 @@ class TomoSARControl:
                                   shp_pixelind, shp_width):
         """Process pixels using disk-based memory-mapped arrays to minimize RAM usage"""
         import gc
-        
+
         # Process in ULTRA-SMALL chunks to minimize memory usage
         chunk_size_lines = min(10, nlines)  # Process only 10 lines at a time
         
@@ -461,9 +465,16 @@ class TomoSARControl:
                                  ((RadiusRow, RadiusRow), (RadiusCol, RadiusCol)), mode='symmetric')
             slc_ss_chunk = np.pad(slcstack_memmap[start_line:end_line, :, ss],
                                  ((RadiusRow, RadiusRow), (RadiusCol, RadiusCol)), mode='symmetric')
+            inf_ii_chunk = np.pad(inf_full_memmap[start_line:end_line, :, ii],
+                                 ((RadiusRow, RadiusRow), (RadiusCol, RadiusCol)), mode='symmetric')
+            inf_ss_chunk = np.pad(inf_full_memmap[start_line:end_line, :, ss],
+                                 ((RadiusRow, RadiusRow), (RadiusCol, RadiusCol)), mode='symmetric')
 
-            # For coherence computation, create interferogram directly from SLCs
-            Interf = slc_ii_chunk * np.conj(slc_ss_chunk)
+            # Compute phase difference from existing interferograms (MATLAB approach)
+            Dphi = np.exp(1j * np.angle(inf_ii_chunk * np.conj(inf_ss_chunk)))
+
+            # Create interferogram following MATLAB: sqrt(amplitudes) * Dphi
+            Interf = np.sqrt(slc_ii_chunk * slc_ss_chunk) * Dphi
             
             # Process pixels in the chunk
             for kk in range(chunk_lines):
@@ -500,11 +511,18 @@ class TomoSARControl:
                             denom1 = np.sum(np.abs(MasterValue)**2)
                             denom2 = np.sum(np.abs(SlaveValue)**2)
 
-                            if denom1 > 0 and denom2 > 0:
-                                Coh[ii, ss, actual_kk, jj] = numerator / np.sqrt(denom1 * denom2)
+                            # Prevent division by zero or very small numbers that cause inf
+                            if denom1 > 1e-10 and denom2 > 1e-10:
+                                denominator = np.sqrt(denom1 * denom2)
+                                if denominator > 1e-10:  # Additional safety check
+                                    Coh[ii, ss, actual_kk, jj] = numerator / denominator
+                                else:
+                                    Coh[ii, ss, actual_kk, jj] = 0.0 + 0.0j  # Default to zero coherence
+                            else:
+                                Coh[ii, ss, actual_kk, jj] = 0.0 + 0.0j  # Default to zero coherence
             
             # Clean up chunk data
-            del slc_ii_chunk, slc_ss_chunk, Interf
+            del slc_ii_chunk, slc_ss_chunk, inf_ii_chunk, inf_ss_chunk, Dphi, Interf
             gc.collect()
     
     def _apply_hermitian_symmetry_chunked(self, Coh, total_pages, nlines, nwidths):
@@ -712,8 +730,6 @@ class TomoSARControl:
                                       shape=(nlines, ncols, npages))
         full_interf_filtered = np.memmap(interf_temp_file, dtype=np.complex64, mode='w+',
                                         shape=(nlines, ncols, npages_interf))
-
-        print(f"   -> Using disk-based arrays: SLC {slc_temp_file}, Interf {interf_temp_file}")
 
         for patch_result in tqdm(buffer_results, desc="   -> PSDS processing", unit="patch"):
             patch_idx = patch_result['patch_idx']
@@ -1179,6 +1195,46 @@ class TomoSARControl:
             # Export SLC files
             # print("-> Exporting processed SLC files...")
             self.slcstack["datastack"] = full_slc_despeckle
+
+            # Validate cleaned data using proper calamp computation
+            calibrator = SLCAmplitudeCalibrator(self.slcstack["ncols"], precision='f', byteswap=True)
+            print("-> Validating amplitudes...")
+            for i in range(full_slc_despeckle.shape[2]):
+                # Check data integrity first
+                data = full_slc_despeckle[:, :, i]
+
+                # Quick check using calibrator on temporary file (data should now be clean)
+                temp_filename = f"temp_slc_check_{i}.psar"
+                temp_path = os.path.join(slc_output_dir, temp_filename)
+
+                # Export just this SLC temporarily (should be clean now)
+                nlines, nwidths = full_slc_despeckle.shape[:2]
+                with open(temp_path, 'wb') as f:
+                    real_index = np.arange(0, nwidths * 2, 2)
+                    imag_index = np.arange(1, nwidths * 2, 2)
+                    line_cpx = np.zeros(nwidths * 2, dtype=np.float32)
+
+                    for k in range(nlines):
+                        line_cpx[real_index] = np.real(data[k, :])
+                        line_cpx[imag_index] = np.imag(data[k, :])
+                        f.write(line_cpx.tobytes())
+
+                # Check amplitude using calibrator
+                result = calibrator.compute(temp_path)
+                mean_amp = result["mean_amplitude"]
+                non_zero = result["non_zero_pixels"]
+                zero_pixels = result["zero_pixels"]
+
+                if not mean_amp > 1e10 or np.isnan(mean_amp) or np.isinf(mean_amp):
+                    print(f"   -> SLC {i} ({self.slcstack['filename'][i]}): mean_amp={mean_amp:.5e}, non_zero={non_zero}, zero={zero_pixels}")
+                else:
+                    with open(os.path.join(os.path.dirname(os.path.dirname(slc_output_dir)), "corrupted_slc.txt"), "w") as f:
+                        f.write(f"{self.slcstack['filename'][i]}.psar\n")
+                
+                # Clean up temp file
+                if os.path.exists(temp_path):
+                    os.remove(temp_path)
+
             self.slc_export(slc_output_dir, '.psar')
 
             # Export interferogram files

@@ -8,6 +8,7 @@
     "DOWNLOAD_RANGE": [null, null],
     "REEST": 1,
     "MASTER": null,
+    "TILE_OVERLAP_RATE": 0.2,
     "MAX_PERP": 150.0,
     "DA": 0.4,
     "RENEW": 0,

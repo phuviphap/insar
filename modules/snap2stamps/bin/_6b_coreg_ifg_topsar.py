@@ -102,22 +102,73 @@ class ImageTiler:
                 self._delete_product(d)
         return kept
 
-    def _compute_tiles_one_axis(self, total_length, n_tiles=5, overlap_ratio=0.2):
-        """Compute n_tiles windows along one axis with given overlap. Returns list of (start, end)."""
-        # Derive tile length L so that coverage with overlap spans image
-        denom = 1.0 + (n_tiles - 1) * (1.0 - overlap_ratio)
-        L = int(np.ceil(total_length / denom))
-        step = int(np.floor(L * (1.0 - overlap_ratio)))
-        if step <= 0:
-            step = max(1, L - 1)
-        starts = [i * step for i in range(n_tiles)]
+    def _compute_tiles_one_axis(self, total_length, overlap_ratio=0.2, min_tile_size=1000):
+        """Compute optimal number of tiles along one axis with given overlap ratio.
+        Returns list of (start, end) windows that fully cover the axis.
+
+        The algorithm determines the number of tiles needed to achieve the desired overlap
+        while ensuring full coverage and reasonable tile sizes.
+        """
+        if total_length <= min_tile_size:
+            # Image is too small for tiling, return single tile
+            return [(0, total_length)]
+
+        # Calculate maximum tile size that allows for the desired overlap
+        # We want tiles to overlap by exactly overlap_ratio
+        # For N tiles, we have N-1 overlaps
+        # Total coverage = N * tile_size - (N-1) * overlap_size = total_length
+        # overlap_size = overlap_ratio * tile_size
+        # So: N * tile_size - (N-1) * overlap_ratio * tile_size = total_length
+        # tile_size * (N - (N-1) * overlap_ratio) = total_length
+        # tile_size = total_length / (N - (N-1) * overlap_ratio)
+
+        # Rearranging: N * tile_size * (1 - overlap_ratio) + tile_size * overlap_ratio = total_length
+        # tile_size * (N * (1 - overlap_ratio) + overlap_ratio) = total_length
+        # tile_size = total_length / (N * (1 - overlap_ratio) + overlap_ratio)
+
+        # We want to maximize tile size (minimize N) while ensuring tile_size >= min_tile_size
+        # Start with N=2 and increase until tile_size >= min_tile_size
+
+        n_tiles = 2
+        while True:
+            # Calculate tile size for current N
+            numerator = total_length
+            denominator = n_tiles * (1 - overlap_ratio) + overlap_ratio
+
+            if denominator <= 0:
+                # Edge case: overlap_ratio = 1.0, infinite overlap
+                tile_size = total_length // n_tiles
+            else:
+                tile_size = int(np.ceil(numerator / denominator))
+
+            if tile_size >= min_tile_size or n_tiles >= 10:  # Limit to prevent too many tiles
+                break
+
+            n_tiles += 1
+
+        print(f"   -> Using {n_tiles} tiles with {overlap_ratio:.1%} overlap (tile_size ≈ {tile_size})")
+
+        # Now compute the actual windows
+        overlap_size = int(tile_size * overlap_ratio)
+
         windows = []
-        for i, s in enumerate(starts):
-            e = s + L
-            if i == n_tiles - 1:
-                e = total_length
-                s = max(0, e - L)
-            windows.append((max(0, min(s, total_length - 1)), max(1, min(e, total_length))))
+        for i in range(n_tiles):
+            if i == 0:
+                # First tile starts at 0
+                start = 0
+                end = min(tile_size, total_length)
+            elif i == n_tiles - 1:
+                # Last tile ends at total_length
+                end = total_length
+                start = max(0, end - tile_size)
+            else:
+                # Middle tiles: start at previous end minus overlap
+                prev_end = windows[-1][1]
+                start = max(0, prev_end - overlap_size)
+                end = min(total_length, start + tile_size)
+
+            windows.append((start, end))
+
         return windows
 
     def _render_and_run_subset(self, input_dim, out_suffix_idx, x0, y0, x1, y1):
@@ -153,35 +204,69 @@ class ImageTiler:
         if process.returncode != 0:
             raise RuntimeError(f"SNAP GPT failed for tile {out_suffix_idx} of {os.path.basename(input_dim)}")
 
-    def _tiles_already_exist(self, input_dim, n_tiles):
+    def _tiles_already_exist(self, input_dim):
         """Check if tiles already exist for the given input file."""
+        import glob
         input_dir = os.path.dirname(input_dim)
         base_filename = os.path.splitext(os.path.basename(input_dim))[0]
 
-        # Check if all part folders exist and contain the expected files
-        for tile_idx in range(1, n_tiles + 1):
-            part_folder = f"part{tile_idx}"
-            output_dir = os.path.join(input_dir, part_folder)
-            expected_dim = os.path.join(output_dir, f"{base_filename}.dim")
-            expected_data = os.path.join(output_dir, f"{base_filename}.data")
+        # Look for any existing part folders for this file
+        part_pattern = os.path.join(input_dir, "part*", f"{base_filename}.dim")
+        existing_parts = glob.glob(part_pattern)
 
-            if not (os.path.exists(expected_dim) and os.path.exists(expected_data)):
-                return False
-        return True
+        # If any tiles exist, assume tiling is complete (simplified check for dynamic tiling)
+        return len(existing_parts) > 0
 
-    def process(self, n_tiles=5, overlap_ratio=0.2):
+    def _save_tile_regions(self, dim_path, width, height, overlap_ratio):
+        """Save tile regions to pixel_regions.txt for use during merging."""
+        import os
+
+        # Determine split orientation
+        split_by_cols = width > height
+
+        # Compute tile windows
+        if split_by_cols:
+            wins = self._compute_tiles_one_axis(width, overlap_ratio=overlap_ratio)
+        else:
+            wins = self._compute_tiles_one_axis(height, overlap_ratio=overlap_ratio)
+
+        # Get base filename for this product
+        base_filename = os.path.splitext(os.path.basename(dim_path))[0]
+
+        # Save regions to file in the data folder (fresh file each run)
+        data_dir = self.config["project_definition"]["data_folder"]
+        regions_file = os.path.join(data_dir, "pixel_regions.txt")
+
+        # Write fresh PART regions (empty file each time)
+        with open(regions_file, 'w') as f:
+            for idx, win in enumerate(wins, start=1):
+                part_name = f"PART{idx}"
+                if split_by_cols:
+                    # Splitting by columns (width): start_line, end_line, start_col, end_col
+                    start_col, end_col = win
+                    f.write(f"{part_name}: 0,{height},{start_col},{end_col}\n")
+                else:
+                    # Splitting by rows (height): start_line, end_line, start_col, end_col
+                    start_line, end_line = win
+                    f.write(f"{part_name}: {start_line},{end_line},0,{width}\n")
+
+        print(f"Saved tile regions to data folder: {regions_file} (ensuring uniqueness)")
+
+    def process(self, overlap_ratio=0.2):
         """Split each .dim in process/coreg and process/ifg into tiles using SNAP Subset graph.
 
         - Keeps only products with common dimensions, deletes others
-        - Splits along longer axis with n_tiles and overlap_ratio
-        - Saves tiles in subfolders: part1/, part2/, part3/, part4/, part5/
+        - Automatically determines optimal number of tiles based on overlap_ratio
+        - Splits along longer axis with computed number of tiles
+        - Saves tiles in subfolders: part1/, part2/, etc.
+        - Saves tile regions to data/pixel_regions.txt for merging
         - Skips processing if tiles already exist
         """
         # Prune uncommon sizes first and get kept files
         kept = self.prune_uncommon_dimensions()
         for dim_path in sorted(kept):
-            # Check if tiles already exist
-            if self._tiles_already_exist(dim_path, n_tiles):
+            # Check if tiles already exist (simplified check)
+            if self._tiles_already_exist(dim_path):
                 print(f"Skip {os.path.basename(dim_path)}: tiles already exist")
                 continue
 
@@ -190,19 +275,23 @@ class ImageTiler:
             except Exception as e:
                 print(f"Skip {os.path.basename(dim_path)}: cannot read dims ({e})")
                 continue
+
+            # Save tile regions for this file
+            self._save_tile_regions(dim_path, width, height, overlap_ratio)
+
             # Determine split orientation
             split_by_cols = width > height
             if split_by_cols:
-                wins = self._compute_tiles_one_axis(width, n_tiles=n_tiles, overlap_ratio=overlap_ratio)
+                wins = self._compute_tiles_one_axis(width, overlap_ratio=overlap_ratio)
                 for idx, (x0, x1) in enumerate(wins, start=1):
                     self._render_and_run_subset(dim_path, idx, x0, 0, x1, height)
             else:
-                wins = self._compute_tiles_one_axis(height, n_tiles=n_tiles, overlap_ratio=overlap_ratio)
+                wins = self._compute_tiles_one_axis(height, overlap_ratio=overlap_ratio)
                 for idx, (y0, y1) in enumerate(wins, start=1):
                     self._render_and_run_subset(dim_path, idx, 0, y0, width, y1)
     
 if __name__ == "__main__":
-    # Split tiles for existing coreg/ifg products into 5 tiles with 20% overlap
-    ImageTiler(project_name="default").process(n_tiles=5, overlap_ratio=0.2)
+    # Split tiles for existing coreg/ifg products with 40% overlap (optimal tile count determined automatically)
+    ImageTiler(project_name="default").process(overlap_ratio=0.4)
 
 

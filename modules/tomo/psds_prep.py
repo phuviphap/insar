@@ -249,6 +249,11 @@ class PSDS_Prep:
         with open(self.work_dir / "input" / "calamp.in", 'w') as f:
             for file in glob.glob(f"{base_path}/{raw_prefix}*slc/*.psar"):
                 file = file.replace('\\', '/')
+                if os.path.exists(os.path.join(self.work_dir, "corrupted_slc.txt")):
+                    with open(os.path.join(self.work_dir, "corrupted_slc.txt"), "r") as f2:
+                        corrupted_file = f2.read().split('\n')[0]
+                        if corrupted_file in file:
+                            file = file.replace(corrupted_file, corrupted_file.replace('.psar', '.rslc'))
                 f.write(f"{file}\n")
         command = f"{self.calamp_path} {self.work_dir}/input/calamp.in {self.width} {self.work_dir}/input/calamp.out f 1 {self.maskfile}"
         

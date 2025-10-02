@@ -58,14 +58,16 @@ class StaMPSExporter:
             project_outputs = sorted(project_outputs, key=lambda x: int(x.split("_v")[-1]))
             mark = int(project_outputs[-1].split("_v")[-1])+1
             if self.renew_flag:
-                self.outputexportfolder = f"{self.config['project_definition']['stamp_folder']}{self.project_result}INSAR_{tail[:8]}_{self.core}_v{mark}"
+                self.main_result_folder = f"{self.config['project_definition']['stamp_folder']}{self.project_result}INSAR_{tail[:8]}_{self.core}_v{mark}"
             else:
-                self.outputexportfolder = f"{self.config['project_definition']['stamp_folder']}{self.project_result}INSAR_{tail[:8]}_{self.core}_v{mark-1}"
+                self.main_result_folder = f"{self.config['project_definition']['stamp_folder']}{self.project_result}INSAR_{tail[:8]}_{self.core}_v{mark-1}"
         else:
-            self.outputexportfolder = f"{self.config['project_definition']['stamp_folder']}{self.project_result}INSAR_{tail[:8]}_{self.core}_v1"
+            self.main_result_folder = f"{self.config['project_definition']['stamp_folder']}{self.project_result}INSAR_{tail[:8]}_{self.core}_v1"
 
-        self.outputexportfolder = os.path.join(self.outputexportfolder, "raw")
-        os.makedirs(self.outputexportfolder, exist_ok=True)
+        # For non-tiled exports, create the raw folder directly
+        if not hasattr(self, 'is_tiled') or not self.is_tiled:
+            self.outputexportfolder = os.path.join(self.main_result_folder, "raw")
+            os.makedirs(self.outputexportfolder, exist_ok=True)
 
     def _setup_logging(self):
         self.outlog = os.path.join(self.config['project_definition']['log_folder'], 'export_proc_stdout.log')
@@ -98,7 +100,17 @@ class StaMPSExporter:
         target_value = max(count_dict, key=count_dict.get)
         print(f"-> Keeping files with azimuth_lines = {target_value}")
         
-        master = self.config["processing_parameters"]["current_result"].split("/")[-1].split("_")[1]
+        current_result = self.config["processing_parameters"]["current_result"]
+        if "PART" in current_result:
+            # For PART folders: .../INSAR_20250510_PSDS_v1/PART1/raw
+            # Go up two levels to get INSAR_20250510_PSDS_v1
+            main_folder = os.path.basename(os.path.dirname(os.path.dirname(current_result)))
+            master = main_folder.split("_")[1]
+        else:
+            # For single folders: .../INSAR_20250510_PSDS_v1/raw
+            # Go up one level to get INSAR_20250510_PSDS_v1
+            main_folder = os.path.basename(os.path.dirname(current_result))
+            master = main_folder.split("_")[1]
         for par_file, value in file_line_map.items():
             if value != target_value:
                 # par_file: .../results/.../rslc/20220315.rslc.par
@@ -181,23 +193,29 @@ class StaMPSExporter:
         part_folders = self._detect_parts()
 
         if part_folders:
-            # Handle tiled data - export each part separately
+            # Handle tiled data - create main result folder first
             print(f"-> Detected {len(part_folders)} tiled parts: {part_folders}")
+            self.is_tiled = True
+            self._setup_folders()  # Setup main result folder
             for part_folder in part_folders:
                 part_num = part_folder.replace('part', '')
                 print(f"\n-> Processing {part_folder}...")
                 self._export_single_part(part_folder, part_num)
+                # Run checks for each part
+                self._check_diff()
+                self._check_rslc()
+                self._check_dims()
         else:
             # Original logic for non-tiled data
             print("-> No tiled data detected, using original export logic")
+            self.is_tiled = False
             self._export_original()
     
     def _export_single_part(self, part_folder, part_num):
         """Export data for a single part/tile."""
-        # Create part-specific output folder
-        _, tail = os.path.split(self.config["project_definition"]["master"])
-        base_output = f"{self.config['project_definition']['stamp_folder']}{self.project_result}INSAR_{tail[:8]}_{self.core}_PART{part_num}_v1/raw"
-        self.outputexportfolder = base_output
+        # Create part-specific output folder inside main result folder
+        part_output = os.path.join(self.main_result_folder, f"PART{part_num}", "raw")
+        self.outputexportfolder = part_output
         os.makedirs(self.outputexportfolder, exist_ok=True)
 
         # Update config with part-specific output
@@ -398,9 +416,11 @@ class StaMPSExporter:
     def process(self):
         self._update_config()
         self.export()
-        self._check_diff()
-        self._check_rslc()
-        self._check_dims()
+        # For non-tiled exports, run checks at the end
+        if not hasattr(self, 'is_tiled') or not self.is_tiled:
+            self._check_diff()
+            self._check_rslc()
+            self._check_dims()
         self.cleanup()
         self.out_file.close()
         self.err_file.close()

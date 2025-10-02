@@ -12,13 +12,12 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
-import scipy
 import scipy.io as sio
 from matplotlib import pyplot as plt
 from numpy.fft import fft2, fftshift, ifft2, ifftshift
 from scipy import sparse
 from scipy.interpolate import griddata
-from scipy.signal import convolve, convolve2d, windows, lfilter, resample_poly
+from scipy.signal import convolve, convolve2d, lfilter, resample_poly, windows
 from scipy.spatial import Delaunay, cKDTree
 from sklearn.utils import resample
 from tqdm import tqdm
@@ -179,7 +178,7 @@ class StaMPSStep:
             sio.savemat(os.path.join(self.current_result, patch_dir, f'psver.mat'), {'psver': self.psver})
 
     def _load_rslcpar(self):
-        master_date = [os.path.basename(file) for file in os.listdir(self.current_result.replace("process", "raw/geo")) if file.endswith(".par")][0].split(".")[0]
+        master_date = self.current_result.split("/")[-2].split("_")[1]
         with open(os.path.join(self.current_result.replace("process", "raw"), f'rslc/{master_date}.rslc.par'), 'r') as file:
             for line in file.readlines():
                 line = line.strip().split('\t')
@@ -382,7 +381,8 @@ class StaMPSStep:
 
         bperp = np.mean(bperp_mat, axis=0)
         if master_master_flag:
-            bperp_mat = bperp_mat[:, :master_ix, master_ix:]
+            # Master-master ifg is already included, no change needed
+            pass
         else:
             bperp = np.concatenate([bperp[:master_ix], [0], bperp[master_ix:]])
 
@@ -702,7 +702,7 @@ class StaMPSStep:
                 H = np.abs(ph_fft)
                 
                 # Smooth response
-                H = ifftshift(convolve(fftshift(H), B, mode='constant'))
+                H = ifftshift(convolve(fftshift(H), B, mode='same'))
                 
                 meanH = np.median(H)
                 if meanH != 0:
@@ -939,7 +939,7 @@ class StaMPSStep:
                         Prand = Prand[:-9]
 
                         # Assign probabilities to each PS
-                        Prand_ps = Prand[np.round(coh_ps * 1000).astype(int)+1]
+                        Prand_ps = Prand[np.round(coh_ps * 1000).astype(int)]
 
                         # Compute weighting
                         weighting = (1 - Prand_ps) ** 2
@@ -991,7 +991,7 @@ class StaMPSStep:
 
         ph_fft = fft2(ph)
         H = np.abs(ph_fft)
-        H = ifftshift(convolve(fftshift(H), B, mode='constant'))
+        H = ifftshift(convolve(fftshift(H), B, mode='same'))
         
         meanH = np.median(H)
         if meanH != 0:
