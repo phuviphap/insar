@@ -28,9 +28,17 @@ class Download:
     def __init__(self, search_result, download_on: list = [None, None], project_name="default"):
         super().__init__()
         
+        with open(os.path.join(project_path, "in.json"), "r") as config_file:
+            in_config = json.load(config_file)
+            if in_config["TOKEN"] is None or in_config["TOKEN"] == "":
+                self.token = None
+                raise ValueError("TOKEN is not set")
+            else:
+                self.token = in_config["TOKEN"]
+        
         self.logger = logging.getLogger()
         self.session = asf.ASFSession()
-        self.session.auth_with_creds("tnd2000", "Nick0327#@!!")  # Replace with real credentials
+        self.session.auth_with_token(self.token)
         self.search_result = search_result
         self.download_on = download_on
         self.progress_lock = threading.Lock()  # Lock for progress bar updates
@@ -41,14 +49,12 @@ class Download:
         self.project_name = project_name
         self.config_parser = ConfigParser(os.path.join(project_path, "config", "config.json"))
         self.config = self.config_parser.get_project_config(self.project_name)
-        
+
         # Read max_date from in.json
-        with open(os.path.join(project_path, "in.json"), "r") as config_file:
-            config = json.load(config_file)
-            if config["MAX_DATE"] is None:
-                self.max_date = 2
-            else:
-                self.max_date = config["MAX_DATE"]
+        if in_config["MAX_DATE"] is None:
+            self.max_date = 2
+        else:
+            self.max_date = in_config["MAX_DATE"]
         
         # Initialize monthly data tracking
         self.monthly_data = {}
@@ -700,6 +706,13 @@ class SLC_Search:
         self.project_name = project_name
         self.config_parser = ConfigParser(os.path.join(project_path, "config", "config.json"))
         self.config = self.config_parser.get_project_config(self.project_name)
+        with open(os.path.join(project_path, "in.json"), "r") as config_file:
+            in_config = json.load(config_file)
+            if in_config["TOKEN"] is None or in_config["TOKEN"] == "":
+                self.token = None
+                raise ValueError("TOKEN is not set")
+            else:
+                self.token = in_config["TOKEN"]
 
         # Define AOI
         self.AOI = f"POLYGON (({self.config['aoi_bbox']['lon_min']} {self.config['aoi_bbox']['lat_min']},{self.config['aoi_bbox']['lon_max']} {self.config['aoi_bbox']['lat_min']},{self.config['aoi_bbox']['lon_max']} {self.config['aoi_bbox']['lat_max']},{self.config['aoi_bbox']['lon_min']} {self.config['aoi_bbox']['lat_max']},{self.config['aoi_bbox']['lon_min']} {self.config['aoi_bbox']['lat_min']}))"
@@ -710,7 +723,7 @@ class SLC_Search:
         self.current_date = self.start_date
         self.final_results = []
         self.session = asf.ASFSession()
-        self.session.auth_with_creds("tnd2000", "Nick0327#@!!")
+        self.session.auth_with_token(self.token)
         self.resume = False
         # Ensure max_date is at least 1
         if max_date is None or max_date < 1:

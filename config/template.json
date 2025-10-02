@@ -1,5 +1,6 @@
 {
     "PROJECT_NAME": "my_insar_project",
+    "TOKEN": "",
     "BBOX": [],
     "DIRECTION": "DESCENDING",
     "FRAME": null,

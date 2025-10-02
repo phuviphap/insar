@@ -1,15 +1,18 @@
 #type: ignore
-import asf_search as asf
+import concurrent.futures
+import json
+import logging
 import os
 import sys
-import logging
 import threading
 import time
-import concurrent.futures
+
+import asf_search as asf
 
 project_path = os.path.join(os.path.dirname(__file__), "../..")
 sys.path.append(project_path)
 from config.parser import ConfigParser
+
 
 class Downloader:
     """ This is designed for redownloading when entering splitting phase but finding no data """
@@ -18,9 +21,16 @@ class Downloader:
         self.project_name = project_name
         self.config_parser = ConfigParser(os.path.join(project_path, "config", "config.json"))
         self.config = self.config_parser.get_project_config(self.project_name)
+        with open(os.path.join(project_path, "in.json"), "r") as config_file:
+            in_config = json.load(config_file)
+            if in_config["TOKEN"] is None or in_config["TOKEN"] == "":
+                self.token = None
+                raise ValueError("TOKEN is not set")
+            else:
+                self.token = in_config["TOKEN"]
         self.logger = logging.getLogger()
         self.session = asf.ASFSession()
-        self.session.auth_with_creds("tnd2000", "Nick0327#@!!")  # Replace with real credentials
+        self.session.auth_with_token(self.token)
         self.search_result = search_result
             
         self.print_lock = threading.Lock()  # Ensure thread-safe printing
@@ -105,9 +115,16 @@ class Downloader:
 
 class Search_Download:
     def __init__(self, project_name):
+        with open(os.path.join(project_path, "in.json"), "r") as config_file:
+            in_config = json.load(config_file)
+            if in_config["TOKEN"] is None or in_config["TOKEN"] == "":
+                self.token = None
+                raise ValueError("TOKEN is not set")
+            else:
+                self.token = in_config["TOKEN"]
         self.project_name = project_name
         self.session = asf.ASFSession()
-        self.session.auth_with_creds("tnd2000", "Nick0327#@!!")
+        self.session.auth_with_token(self.token)
 
         self.config_parser = ConfigParser(os.path.join(project_path, "config", "config.json"))
         self.config = self.config_parser.get_project_config(self.project_name)
