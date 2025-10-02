@@ -302,6 +302,67 @@
         "cache": "24G"
       }
     },
+    "caimep": {
+      "project_definition": {
+        "project_folder": "/home/viphap/insar_caimep/insar",
+        "graphs_folder": "/home/viphap/insar_caimep/insar/modules/snap2stamps/graphs/",
+        "log_folder": "/home/viphap/insar_caimep/insar/logs/",
+        "data_folder": "/home/viphap/insar_caimep/insar/data/",
+        "master_folder": "/home/viphap/insar_caimep/insar/data/master/",
+        "master": "",
+        "slaves_folder": "/home/viphap/insar_caimep/insar/data/slaves/",
+        "raw_data_folder": "/home/viphap/insar_caimep/insar/data/raw/",
+        "coreg_folder": "/home/viphap/insar_caimep/insar/process/coreg/",
+        "ifg_folder": "/home/viphap/insar_caimep/insar/process/ifg/",
+        "stamp_folder": "/home/viphap/insar_caimep/insar/results/",
+        "config_path": "/home/viphap/insar_caimep/insar/modules/snap2stamps/bin/project.conf"
+      },
+      "cache_files": {
+        "download_cache": "/home/viphap/insar_caimep/insar/data/download_cache.txt",
+        "broken_cache": "/home/viphap/insar_caimep/insar/data/broken_cache.txt",
+        "baseline_cache": "/home/viphap/insar_caimep/insar/data/baseline_cache.txt"
+      },
+      "search_parameters": {
+        "datalake": "/home/viphap/insar_caimep/insar/data/lake.json",
+        "direction": "DESCENDING",
+        "frame": 29
+      },
+      "processing_parameters": {
+        "iw1": "IW3",
+        "first_burst": 5,
+        "last_burst": 5,
+        "old_master": "",
+        "max_perp": 200.0,
+        "da_threshold": 0.4,
+        "reest_flag": 1,
+        "current_result": "",
+        "ministack": 5,
+        "unified": 0,
+        "ptype": 0
+      },
+      "aoi_bbox": {
+        "lon_min": 106.91340641,
+        "lat_min": 10.32038685,
+        "lon_max": 107.18081125,
+        "lat_max": 10.58470785
+      },
+      "snap_gpt": {
+        "gptbin_path": "/home/viphap/snap/bin/gpt"
+      },
+      "api_flags": {
+        "comsar": 0
+      },
+      "gnss": {
+        "remote_gnssfile": "C:/Users/ViphapCom2/Documents/GNSS_Viphap/gnss/data/output.csv",
+        "server_name": "ViphapCom2",
+        "server_ip": "192.168.101.100",
+        "nrovers": 2
+      },
+      "computing_resources": {
+        "cpu": 22,
+        "cache": "118G"
+      }
+    },
     "hnmetro": {
       "project_definition": {
         "project_folder": "D:/projects/insar",
