@@ -373,228 +373,355 @@ class StaMPSEXE:
         sio.savemat(os.path.join(self.config["processing_parameters"]["current_result"], identity, 'step8/lonlat_err.mat'), {"lonlat_err": self.lonlat_err})
 
     # ----------------- Safe Savitzky-Golay -----------------
-    def _safe_savgol(self, y, window_length=7, polyorder=2):
+    def _adaptive_savgol(self, y):
+        """Adaptive Savitzky - Golay smoothing with segment handling."""
         y = np.asarray(y, dtype=float)
+        n = len(y)
+        if n == 0:
+            return y
+
+        window_length = min(max(5, (n // 5) * 2 + 1), n if n % 2 == 1 else n - 1)
+        polyorder = 2 if n > 10 else 1
+
         out = np.full_like(y, np.nan)
         isnan = np.isnan(y)
-        start = None
-        for i in range(len(y)):
-            if not isnan[i] and start is None:
-                start = i
-            elif (isnan[i] or i == len(y)-1) and start is not None:
-                end = i if isnan[i] else i+1
-                seg = y[start:end]
+
+        # find segments of valid data
+        valid_idx = np.where(~isnan)[0]
+        if len(valid_idx) == 0:
+            return out
+
+        seg_start = valid_idx[0]
+        for i in range(1, len(valid_idx)):
+            if valid_idx[i] != valid_idx[i-1] + 1:
+                seg_end = valid_idx[i-1] + 1
+                seg = y[seg_start:seg_end]
                 if len(seg) >= window_length:
-                    wl = window_length if window_length % 2 == 1 else window_length+1
                     try:
-                        out[start:end] = savgol_filter(seg, wl, polyorder)
+                        out[seg_start:seg_end] = savgol_filter(seg, window_length, polyorder)
                     except Exception:
-                        out[start:end] = seg
+                        out[seg_start:seg_end] = seg
                 else:
-                    out[start:end] = seg
-                start = None
+                    out[seg_start:seg_end] = seg
+                seg_start = valid_idx[i]
+        # last segment
+        seg_end = valid_idx[-1] + 1
+        seg = y[seg_start:seg_end]
+        if len(seg) >= window_length:
+            try:
+                out[seg_start:seg_end] = savgol_filter(seg, window_length, polyorder)
+            except Exception:
+                out[seg_start:seg_end] = seg
+        else:
+            out[seg_start:seg_end] = seg
+
         return out
 
-    # ----------------- Main Extraction -----------------
-    def extract_seasonal(self, ts_df, min_points_for_seasonal=12,
-                        savgol_window=3, savgol_poly=2):
+
+    def extract_seasonal(self, ts_df, min_points=12):
         """
-        Extract seasonal, trend, and residual components from PS time-series adaptively.
-        - Automatically adjusts STL period based on sampling density.
-        - Robust to NaNs and outliers.
+        Faster seasonal extraction:
+        - Precompute sin/cos basis (annual)
+        - Adaptive Savitzky - Golay smoothing for trend
+        - Seasonal regression only when valid points >= min_points
         """
+        # --- Prepare date/time basis ---
         date_cols = [c for c in ts_df.columns if c.startswith('D')]
         dates = pd.to_datetime([c[1:] for c in date_cols], format='%Y%m%d')
         t_months = (dates - dates.min()).days / 30.437
+        n_dates = len(dates)
 
-        results = []
-        for _, row in ts_df.iterrows():
+        # Precompute sin/cos basis
+        sin_basis = np.sin(2 * np.pi * t_months / 12)
+        cos_basis = np.cos(2 * np.pi * t_months / 12)
+        A = np.vstack((sin_basis, cos_basis)).T  # (n_dates, 2)
+
+        # --- Initialize result containers ---
+        n_rows = len(ts_df)
+        trend_arr = np.full((n_rows, n_dates), np.nan)
+        seasonal_arr = np.zeros((n_rows, n_dates), dtype=float)
+        residual_arr = np.full((n_rows, n_dates), np.nan)
+        codes = ts_df['CODE'].values if 'CODE' in ts_df.columns else [None] * n_rows
+
+        # --- Main loop over each time series ---
+        for i, (_, row) in enumerate(ts_df.iterrows()):
             disp_raw = row[date_cols].values.astype(float)
+            valid = ~np.isnan(disp_raw)
 
-            # --- Step 1: Smooth for stable seasonal extraction
-            disp_smooth = self._safe_savgol(disp_raw, window_length=savgol_window, polyorder=savgol_poly)
+            if valid.sum() < min_points:
+                # not enough data
+                residual_arr[i, :] = disp_raw
+                continue
 
-            n = len(disp_raw)
-            seasonal = np.full(n, np.nan)
-            trend = np.full(n, np.nan)
-            residual = np.full(n, np.nan)
+            # 1. Trend
+            trend = self._adaptive_savgol(disp_raw)
+            trend_arr[i, :] = trend
 
-            # --- Step 2: Compute STL period based on data density ---
-            time_span_days = max((dates.max() - dates.min()).days, 1)
-            samples_per_day = np.count_nonzero(~np.isnan(disp_smooth)) / time_span_days
-            samples_per_year = max(12, int(np.round(samples_per_day * 365.25)))
-            period_for_stl = min(samples_per_year, n)
+            # 2. Detrend
+            detrended = disp_raw - trend
 
-            # --- Step 3: STL decomposition if enough data ---
-            if n >= min_points_for_seasonal and np.count_nonzero(~np.isnan(disp_smooth)) >= min_points_for_seasonal:
-                disp_filled = pd.Series(disp_smooth, index=dates).interpolate(limit_direction='both').to_numpy()
-                try:
-                    if HAVE_STL:
-                        s = pd.Series(disp_filled, index=dates)
-                        stl = STL(s, period=period_for_stl, seasonal=13, robust=True).fit()
-                        seasonal_tmp = stl.seasonal.values
-                        trend_tmp = stl.trend.values
-                    else:
-                        s = pd.Series(disp_filled, index=dates)
-                        dec = seasonal_decompose(s, model='additive', period=period_for_stl)
-                        seasonal_tmp = dec.seasonal.values
-                        trend_tmp = dec.trend.values
-                except Exception:
-                    seasonal_tmp = np.zeros_like(disp_raw)
-                    trend_tmp = np.polyval(np.polyfit(t_months[~np.isnan(disp_raw)], disp_raw[~np.isnan(disp_raw)], 1), t_months)
-
-                seasonal = seasonal_tmp
-                trend = trend_tmp
-                residual = disp_raw - seasonal - trend
-
-            # --- Step 4: Harmonic fallback for short series ---
-            elif np.count_nonzero(~np.isnan(disp_smooth)) >= 6:
-                try:
-                    t = t_months
-                    periods = [12.0]  # annual harmonic fallback
-                    cols = [np.ones_like(t), t]
-                    for P in periods:
-                        cols.append(np.sin(2*np.pi*t/P))
-                        cols.append(np.cos(2*np.pi*t/P))
-                    A = np.vstack(cols).T
-                    valid = ~np.isnan(disp_smooth)
-                    y = disp_raw[valid]
-                    A_valid = A[valid]
-                    lam = 1e-3
-                    ATA = A_valid.T @ A_valid + lam*np.eye(A_valid.shape[1])
-                    ATy = A_valid.T @ y
-                    coef = linalg.solve(ATA, ATy, assume_a='pos')
-                    trend = coef[0] + coef[1]*t
-                    seasonal = coef[2]*np.sin(2*np.pi*t/12) + coef[3]*np.cos(2*np.pi*t/12)
-                    residual = disp_raw - seasonal - trend
-                except Exception:
-                    valid = ~np.isnan(disp_raw)
-                    trend = np.polyval(np.polyfit(t_months[valid], disp_raw[valid], 1), t_months)
-                    seasonal = np.zeros_like(disp_raw)
-                    residual = disp_raw - trend
-
-            # --- Step 5: Kalman or linear fallback if very few points ---
+            # 3. Harmonic regression (annual)
+            valid_idx = np.where(valid)[0]
+            if len(valid_idx) >= min_points:
+                A_valid = A[valid_idx]
+                y_valid = detrended[valid_idx]
+                coef, _, _, _ = np.linalg.lstsq(A_valid, y_valid, rcond=None)
+                seasonal_arr[i, :] = A @ coef
             else:
-                valid = ~np.isnan(disp_raw)
-                if valid.sum() >= 2:
-                    trend = np.polyval(np.polyfit(t_months[valid], disp_raw[valid], 1), t_months)
-                    seasonal = np.zeros_like(disp_raw)
-                    residual = disp_raw - trend
+                seasonal_arr[i, :] = 0.0
+
+            # 4. Residual
+            residual_arr[i, :] = disp_raw - trend - seasonal_arr[i, :]
+
+        # --- Construct result DataFrame ---
+        out = pd.DataFrame({
+            'CODE': codes,
+            'TREND': list(trend_arr),
+            'SEASONAL': list(seasonal_arr),
+            'RESIDUAL': list(residual_arr)
+        })
+
+        return out
+
+    def update_ts_auto(self, ts_df, result_df, min_improvement=0.05, residual_threshold=0.4, master_date_str="20240515"):
+        """
+        Ultra-fast version: Auto-updates time-series using trend or trend+seasonal
+        based on RMSE improvement and residual contribution percentage.
+        Adds VLOS re-estimation logic depending on MODEL_USED.
+        """
+
+        ts_df = ts_df.copy()
+        date_cols = [c for c in ts_df.columns if c.startswith('D')]
+        data = ts_df[date_cols].to_numpy(dtype=float)
+
+        # Extract arrays from result_df
+        trends = np.vstack(result_df['TREND'].values)
+        seasonals = np.vstack(result_df['SEASONAL'].values)
+        residuals = np.vstack(result_df['RESIDUAL'].values)
+
+        n_rows, n_dates = data.shape
+        model_used = np.empty(n_rows, dtype=object)
+        rmse_raw_arr = np.zeros(n_rows)
+        rmse_trend_arr = np.zeros(n_rows)
+        rmse_trend_seasonal_arr = np.zeros(n_rows)
+        residual_ratio_arr = np.zeros(n_rows)
+        imp_trend_arr = np.zeros(n_rows)
+        imp_trend_seasonal_arr = np.zeros(n_rows)
+
+        # === Phase 1: Update time series based on improvement + residual ratio ===
+        for i in range(n_rows):
+            y = data[i]
+            valid = ~np.isnan(y)
+            if not np.any(valid):
+                model_used[i] = "original"
+                continue
+
+            yt = trends[i]
+            ys = seasonals[i]
+            yr = residuals[i]
+
+            y_valid = y[valid]
+            yt_valid = yt[valid]
+            ys_valid = ys[valid]
+            yr_valid = yr[valid]
+
+            # --- RMSE computation ---
+            y_mean = np.nanmean(y_valid)
+            rmse_raw = np.sqrt(np.nanmean((y_valid - y_mean) ** 2))
+            rmse_trend = np.sqrt(np.nanmean((y_valid - yt_valid) ** 2))
+            rmse_trend_seasonal = np.sqrt(np.nanmean((y_valid - (yt_valid + ys_valid)) ** 2))
+            rmse_residual = np.sqrt(np.nanmean((yr_valid - np.nanmean(yr_valid)) ** 2))
+
+            rmse_raw_arr[i] = rmse_raw
+            rmse_trend_arr[i] = rmse_trend
+            rmse_trend_seasonal_arr[i] = rmse_trend_seasonal
+            residual_ratio = rmse_residual / rmse_raw if rmse_raw > 0 else np.nan
+            residual_ratio_arr[i] = residual_ratio
+
+            # --- Improvement ratios ---
+            imp_trend = (rmse_raw - rmse_trend) / rmse_raw if rmse_raw > 0 else 0
+            imp_trend_seasonal = (rmse_raw - rmse_trend_seasonal) / rmse_raw if rmse_raw > 0 else 0
+            imp_trend_arr[i] = imp_trend
+            imp_trend_seasonal_arr[i] = imp_trend_seasonal
+
+            # --- Decision logic ---
+            if residual_ratio > residual_threshold:
+                model_used[i] = "original"
+            elif imp_trend_seasonal > imp_trend and imp_trend_seasonal > min_improvement:
+                data[i] = yt + ys
+                model_used[i] = "trend+seasonal"
+            elif imp_trend > min_improvement:
+                data[i] = yt
+                model_used[i] = "trend"
+            else:
+                model_used[i] = "original"
+
+        # === Update DataFrame with decision metrics ===
+        ts_df[date_cols] = data
+        ts_df["MODEL_USED"] = model_used
+        ts_df["RMSE_RAW"] = rmse_raw_arr
+        ts_df["RMSE_TREND"] = rmse_trend_arr
+        ts_df["RMSE_TREND_SEASONAL"] = rmse_trend_seasonal_arr
+        ts_df["IMP_TREND"] = imp_trend_arr
+        ts_df["IMP_TREND_SEASONAL"] = imp_trend_seasonal_arr
+        ts_df["RESIDUAL_RATIO"] = residual_ratio_arr
+
+        # === Phase 2: Re-estimate VLOS (based on MODEL_USED) ===
+        master_date = pd.to_datetime(master_date_str)
+        col_dates = [pd.to_datetime(c[1:], errors="coerce") for c in date_cols]
+        valid_idx = [i for i, dt in enumerate(col_dates) if pd.notnull(dt)]
+        valid_d_cols = [date_cols[i] for i in valid_idx]
+        col_dates = [col_dates[i] for i in valid_idx]
+
+        delta_days = np.array([(dt - master_date).days for dt in col_dates])
+        delta_years = delta_days / 365.25
+        G = np.column_stack([delta_years, np.ones_like(delta_years)])  # (n_dates, 2)
+        y_array = ts_df[valid_d_cols].to_numpy()
+
+        vlos_estimates = []
+        intercept_estimates = []
+
+        existing_vlos = ts_df["vlos_lsq"] if "vlos_lsq" in ts_df.columns else pd.Series([np.nan] * len(ts_df))
+        existing_intercept = ts_df["vlos_lsq_intercept"] if "vlos_lsq_intercept" in ts_df.columns else pd.Series([np.nan] * len(ts_df))
+
+        for i, row in enumerate(y_array):
+            mdl = model_used[i].lower() if model_used[i] is not None else "original"
+            if mdl == "original":
+                vlos_estimates.append(existing_vlos.iloc[i])
+                intercept_estimates.append(existing_intercept.iloc[i])
+            else:
+                mask = ~np.isnan(row)
+                if np.sum(mask) >= 2:
+                    G_valid = G[mask]
+                    y_valid = row[mask]
+                    coef, _, _, _ = np.linalg.lstsq(G_valid, y_valid, rcond=None)
+                    vlos_estimates.append(coef[0])
+                    intercept_estimates.append(coef[1])
                 else:
-                    trend = np.full(n, np.nan)
-                    seasonal = np.zeros(n)
-                    residual = disp_raw
+                    vlos_estimates.append(np.nan)
+                    intercept_estimates.append(np.nan)
 
-            results.append({
-                'CODE': row.get('CODE', None),
-                'LON': row.get('LON', None),
-                'LAT': row.get('LAT', None),
-                'SEASONAL': seasonal,
-                'TREND': trend,
-                'RESIDUAL': residual
-            })
+        ts_df["vlos_lsq"] = vlos_estimates
+        ts_df["vlos_lsq_intercept"] = intercept_estimates
+        ts_df["VLOS_UPDATED"] = np.where(
+            ts_df["MODEL_USED"].astype(str).str.lower() == "original",
+            ts_df.get("VLOS", ts_df["vlos_lsq"]),  # use original vlos if exists
+            ts_df["vlos_lsq"]                     # use re-estimated one
+        )
 
-        return pd.DataFrame(results)
-    
-    def compute_trend_from_Dcolumns(self, df, seasonal_series, residual_series):
+        return ts_df
+
+    def compute_trend_from_result(self, df, result_df):
         """
-        Compute trend from original displacement, seasonal, and residual arrays.
+        Reconstruct trend from the original df and extract_seasonal() results.
+        Ensures consistent alignment and starts all trends at zero.
         
-        Parameters:
-            df (pd.DataFrame): original displacement values with Dyyyymmdd columns
-            seasonal_series (pd.Series): each row is an array of seasonal values
-            residual_series (pd.Series): each row is an array of residual values
-            
-        Returns:
-            trend_df (pd.DataFrame): DataFrame of trend values
+        Parameters
+        ----------
+        df : pd.DataFrame
+            Original TS DataFrame with columns like 'DYYYYMMDD'
+        result_df : pd.DataFrame
+            Output from extract_seasonal(), containing TREND, SEASONAL, RESIDUAL
+        
+        Returns
+        -------
+        pd.DataFrame
+            Trend DataFrame aligned with df date columns
         """
-        # Extract date columns
+        # --- Identify date columns
         dcols = [c for c in df.columns if c.startswith('D')]
-        dates = pd.to_datetime([c[1:] for c in dcols], format='%Y%m%d')
+        dates = [pd.to_datetime(c[1:], format='%Y%m%d') for c in dcols]
 
-        # Convert series of arrays to 2D numpy array
-        seasonal = np.vstack(seasonal_series.values)
-        residual = np.vstack(residual_series.values)
-        original = df[dcols].values
+        # --- Extract arrays
+        seasonal = np.vstack(result_df['SEASONAL'].values)
+        residual = np.vstack(result_df['RESIDUAL'].values)
+        original = df[dcols].to_numpy(dtype=float)
 
-        # Replace NaNs in seasonal and residual
+        # --- Compute trend
         seasonal = np.nan_to_num(seasonal, nan=0.0)
         residual = np.nan_to_num(residual, nan=0.0)
-
         trend = original - seasonal - residual
-        dates = ['D' + date.strftime('%Y%m%d') for date in dates]
-        trend_df = pd.DataFrame(trend, columns=dates, index=df.index)
-        # Make each row subtract to the value of the first column (i.e., the value at [:, 0])
-        # This will adjust the trend so all time series start at zero
-        trend_df = trend_df.subtract(trend_df.iloc[:, 0], axis=0)
+
+        # --- Normalize to zero start
+        trend -= trend[:, [0]]
+
+        # --- Build output DataFrame
+        trend_df = pd.DataFrame(trend, columns=dcols, index=df.index)
         return trend_df
 
-    def plot_full_timeseries_by_code(self, df, trend_df, seasonal_series, residual_series, code):
+
+    import matplotlib.pyplot as plt
+    from scipy.interpolate import CubicSpline
+
+    def plot_decomposition(self, df, trend_df, seasonal_series, residual_series, ts_updated, code):
         """
-        Plot original, trend, seasonal, and residual time-series for a point selected by CODE.
-        Smooth lines between valid values, but do NOT connect across NaN gaps.
-        Also computes RMSE of seasonal.
+        Plot original, trend, seasonal, residual, and updated (ts_updated) time-series for a given CODE.
+        Smoothed and visually continuous, while still respecting NaN gaps.
         """
-        # Match the point index based on CODE
+        # --- Match index ---
         idx = df[df['CODE'] == code].index
         if len(idx) == 0:
             print(f"❌ No matching point found for CODE = {code}")
             return
         idx = idx[0]
 
-        # Extract date columns and numeric axis
+        # --- Prepare data ---
         dcols = [c for c in df.columns if c.startswith('D')]
         dates = pd.to_datetime([c[1:] for c in dcols], format='%Y%m%d')
         x = np.arange(len(dates))
 
-        # Extract series
         original = df.loc[idx, dcols].values.astype(float)
         trend = trend_df.loc[idx].values.astype(float)
-        seasonal = seasonal_series.loc[idx]
-        residual = residual_series.loc[idx]
+        seasonal = np.array(seasonal_series.loc[idx], dtype=float)
+        residual = np.array(residual_series.loc[idx], dtype=float)
+        updated = ts_updated.loc[idx, dcols].values.astype(float)
 
-        def smooth_segment(xseg, yseg, num_points=200):
-            """Cubic spline on a single valid segment."""
-            if len(xseg) < 2:
-                return xseg, yseg
-            cs = CubicSpline(xseg, yseg)
-            x_new = np.linspace(xseg[0], xseg[-1], num_points)
-            y_new = cs(x_new)
-            return x_new, y_new
+        # --- Helper: smooth entire series with cubic spline ignoring NaNs ---
+        def smooth_series(y, n_points=400):
+            valid = ~np.isnan(y)
+            if valid.sum() < 2:
+                return dates, y
+            x_valid = x[valid]
+            y_valid = y[valid]
+            cs = CubicSpline(x_valid, y_valid)
+            x_smooth = np.linspace(x_valid[0], x_valid[-1], n_points)
+            y_smooth = cs(x_smooth)
+            date_smooth = pd.to_datetime(np.interp(x_smooth, x, dates.view(np.int64))).to_pydatetime()
+            return date_smooth, y_smooth
 
-        def plot_with_gaps(x, y, label, style, color):
-            """Plot smooth curve segment by segment (NaN creates gaps)."""
-            isnan = np.isnan(y)
-            segments = []
-            start = None
-            for i in range(len(y)):
-                if not isnan[i] and start is None:
-                    start = i
-                elif (isnan[i] or i == len(y)-1) and start is not None:
-                    end = i if isnan[i] else i+1
-                    segments.append((start, end))
-                    start = None
+        # --- Helper: RMSE ---
+        def rmse(a, b=None):
+            valid = ~np.isnan(a) if b is None else (~np.isnan(a) & ~np.isnan(b))
+            if valid.sum() == 0:
+                return np.nan
+            if b is None:
+                return np.sqrt(np.nanmean(a[valid]**2))
+            return np.sqrt(np.nanmean((a[valid] - b[valid])**2))
 
-            for start, end in segments:
-                x_new, y_new = smooth_segment(x[start:end], y[start:end])
-                date_new = pd.to_datetime(np.interp(x_new, x, dates.view(np.int64))).to_pydatetime()
-                plt.plot(date_new, y_new, style, label=label, color=color)
-                label = None  # avoid duplicate legend
+        # --- Compute RMSEs ---
+        rmse_original = rmse(original)
+        rmse_trend = rmse(trend, original)
+        rmse_seasonal = rmse(seasonal)
+        rmse_residual = rmse(residual)
+        rmse_updated = rmse(updated, original)
 
-        # Compute RMSE
-        rmse_original = np.sqrt(np.nanmean(original ** 2))
-        rmse_residual = np.sqrt(np.nanmean(residual ** 2))
-        rmse_trend = np.sqrt(np.nanmean((trend - original) ** 2))
-        rmse_seasonal = np.sqrt(np.nanmean(seasonal ** 2))
-
-        # Plot
+        # --- Create plot ---
         plt.figure(figsize=(14, 6))
-        plt.scatter(dates, original, color='black', alpha=0.6, label=f'Original (RMSE={rmse_original:.2f})')
+        plt.scatter(dates, original, color='black', s=25, alpha=0.6, label=f'Original (RMSE={rmse_original:.2f})')
 
-        plot_with_gaps(x, trend, f'Trend (RMSE={rmse_trend:.2f})', '-', 'red')
-        plot_with_gaps(x, seasonal, f'Seasonal (RMSE={rmse_seasonal:.2f})', '--', 'blue')
-        plot_with_gaps(x, residual, f'Residual (RMSE={rmse_residual:.2f})', ':', 'green')
-        plot_with_gaps(x, original, None, '-', 'black')  # smooth original line
+        # Smooth continuous curves
+        for y, label, color, style in [
+            (trend, f'Trend (RMSE={rmse_trend:.2f})', 'red', '-'),
+            (seasonal, f'Seasonal (RMSE={rmse_seasonal:.2f})', 'blue', '--'),
+            (residual, f'Residual (RMSE={rmse_residual:.2f})', 'green', ':'),
+            (updated, f'Updated TS (RMSE={rmse_updated:.2f})', 'orange', '-.')
+        ]:
+            d_smooth, y_smooth = smooth_series(y)
+            plt.plot(d_smooth, y_smooth, style, color=color, lw=2.2, label=label)
+
+        # Smooth original black line
+        d_smooth, y_smooth = smooth_series(original)
+        plt.plot(d_smooth, y_smooth, '-', color='black', lw=1.8, alpha=0.7)
 
         plt.xlabel('Date')
         plt.ylabel('Displacement (mm)')
@@ -795,6 +922,12 @@ class StaMPSEXE:
         
         # Generate unique PS codes
         interpolated_data["CODE"] = [f"PS_{i}" for i in range(len(interpolated_data))]
+
+        # Update VLOS column with the new VLOS values
+        print("   -> Extracting time-series components...")
+        season_df = self.extract_seasonal(interpolated_data)
+        print("   -> Updating time-series...")
+        interpolated_data = self.update_ts_auto(interpolated_data, season_df, residual_threshold=0.5, master_date_str=os.path.basename(self.current_result_base).split('_')[1])
         
         del gis_data
         del gdf
@@ -803,7 +936,7 @@ class StaMPSEXE:
         n_classes = 10  # adjust based on how much detail you want
 
         # Compute Jenks natural breaks
-        vlos_values = interpolated_data['VLOS'].values
+        vlos_values = interpolated_data['VLOS_UPDATED'].values
         
         breaks = jenkspy.jenks_breaks(vlos_values, n_classes=n_classes)
 
@@ -818,7 +951,7 @@ class StaMPSEXE:
         group_df = interpolated_data.groupby('COLOR')
         legend_values = {"legend_settings": []}
         color_dict = []
-        for idx, row in group_df["VLOS"].describe().iterrows():
+        for idx, row in group_df["VLOS_UPDATED"].describe().iterrows():
             color_dict.append({
                 "upper_threshold": row["max"],
                 "color": idx
@@ -828,10 +961,6 @@ class StaMPSEXE:
         interpolated_data = interpolated_data.drop(columns=["BINS", "COLOR"])
         interpolated_data["COLOR"] = None
         interpolated_data.at[0, "COLOR"] = legend_values
-        
-        _df = interpolated_data.drop(columns=['COLOR'])
-        season_df = self.extract_seasonal(_df)
-        trend_df = self.compute_trend_from_Dcolumns(interpolated_data, season_df['SEASONAL'], season_df['RESIDUAL'])
         
         # # Correct the LON and LAT coordinates
         # expected_lon_center = ll0[0][0]
@@ -856,23 +985,6 @@ class StaMPSEXE:
         interpolated_data.drop(columns=["LON", "LAT"], inplace=True)
         interpolated_data.to_file(shapefile_name, driver='ESRI Shapefile')
         print(f"   -> Shapefile saved to {shapefile_name}")
-        
-        print("   -> Updating trend columns...")
-        trend_cols_interpolated_data = [c for c in interpolated_data.columns if isinstance(c, str) and c.startswith('D')]
-        # Only keep string columns starting with 'D' from actual_trend columns for transfer
-        trend_cols_trend_df = [c for c in trend_df.columns if isinstance(c, str) and c.startswith('D')]
-        common_trend_cols = [c for c in trend_cols_interpolated_data if c in trend_cols_trend_df]
-
-        if common_trend_cols:
-            n_update = min(len(interpolated_data), len(trend_df))
-            # Only assign matched columns, avoiding any Timestamp or non-str columns
-            interpolated_data.loc[:n_update-1, common_trend_cols] = trend_df.loc[:n_update-1, common_trend_cols].values
-        else:
-            print("Warning: No common string trend columns starting with 'D' between interpolated_data and trend_df. No updates performed.")
-        print("   -> Updating seasonal and residual columns...")
-        interpolated_data['SEASONAL'] = season_df['SEASONAL']
-        interpolated_data['RESIDUAL'] = season_df['RESIDUAL']
-        interpolated_data.to_csv(csv_filename.replace('_cr', '_trend_extracted'), index=False)
         
         # Clean up temporary files
         temp_files = ['temp_cr.shp', 'temp_cr.shx', 'temp_cr.dbf', 'temp_cr.prj', 'temp_cr.cpg']
