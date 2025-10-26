@@ -99,22 +99,6 @@ class StaMPSEXE:
             except (OSError, PermissionError):
                 pass
 
-        # Fallback: check for old structure PART folders at top level
-        try:
-            all_folders = [f for f in os.listdir(stamp_folder) if os.path.isdir(os.path.join(stamp_folder, f))]
-            part_folders = [f for f in all_folders if 'PART' in f and f.startswith('INSAR_')]
-            if part_folders:
-                # Sort by part number - handle both old and new formats
-                try:
-                    part_folders.sort(key=lambda x: int(x.split('_PART')[-1].split('_')[0]))
-                except (ValueError, IndexError):
-                    part_folders.sort()  # Fallback to alphabetical sort
-                result_paths = [os.path.join(stamp_folder, f, 'raw') for f in part_folders]
-                print(f"-> Found {len(part_folders)} PART folders (legacy structure) for StaMPS processing")
-                return result_paths
-        except (OSError, PermissionError):
-            pass
-
         # No PART folders found, use the main result folder structure
         print("-> No tiled PART folders found, using main result folder")
         # Set current_result to the main process folder for compatibility

@@ -447,26 +447,33 @@ class TomoSARControl:
                                        shp_pixelind, nlines, nwidths, 
                                        RadiusRow, RadiusCol, shp_width):
         """Vectorized coherence computation for entire chunk - 10-20x faster"""
+        # PAD the arrays to ensure full window size at edges (same as original method)
+        slc_ii_padded = np.pad(slc_ii, ((RadiusRow, RadiusRow), (RadiusCol, RadiusCol)), mode='symmetric')
+        slc_ss_padded = np.pad(slc_ss, ((RadiusRow, RadiusRow), (RadiusCol, RadiusCol)), mode='symmetric')
+        inf_ii_padded = np.pad(inf_ii, ((RadiusRow, RadiusRow), (RadiusCol, RadiusCol)), mode='symmetric')
+        inf_ss_padded = np.pad(inf_ss, ((RadiusRow, RadiusRow), (RadiusCol, RadiusCol)), mode='symmetric')
+        
         # Pre-compute interferogram for all pixels at once
-        Dphi = np.exp(1j * np.angle(inf_ii * np.conj(inf_ss)))
-        Interf = np.sqrt(slc_ii * slc_ss) * Dphi
+        Dphi = np.exp(1j * np.angle(inf_ii_padded * np.conj(inf_ss_padded)))
+        Interf = np.sqrt(slc_ii_padded * slc_ss_padded) * Dphi
         
         # Initialize output
         coherence_values = np.zeros((nlines, nwidths), dtype=np.complex64)
         
-        # Vectorized window processing
+        # Vectorized window processing with proper padding
         for kk in range(nlines):
             for jj in range(nwidths):
-                # Calculate window bounds
-                row_start = max(0, kk - RadiusRow)
-                row_end = min(nlines, kk + RadiusRow + 1)
-                col_start = max(0, jj - RadiusCol)
-                col_end = min(nwidths, jj + RadiusCol + 1)
+                # Coordinates in padded array
+                y_center = kk + RadiusRow
+                x_center = jj + RadiusCol
                 
-                # Extract windows (much faster with slicing)
-                master_window = slc_ii[row_start:row_end, col_start:col_end]
-                slave_window = slc_ss[row_start:row_end, col_start:col_end]
-                interf_window = Interf[row_start:row_end, col_start:col_end]
+                # Extract full windows from padded arrays
+                master_window = slc_ii_padded[y_center - RadiusRow:y_center + RadiusRow + 1,
+                                             x_center - RadiusCol:x_center + RadiusCol + 1]
+                slave_window = slc_ss_padded[y_center - RadiusRow:y_center + RadiusRow + 1,
+                                            x_center - RadiusCol:x_center + RadiusCol + 1]
+                interf_window = Interf[y_center - RadiusRow:y_center + RadiusRow + 1,
+                                      x_center - RadiusCol:x_center + RadiusCol + 1]
                 
                 # Map to SHP data space
                 shp_col = int(jj * shp_width / nwidths)
