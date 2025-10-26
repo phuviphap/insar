@@ -35,7 +35,20 @@
         "current_result": null,
         "ministack": 5,
         "unified": 0,
-        "ptype": null
+        "ptype": null,
+        "psds_optimization": {
+          "max_mle_iterations": 10,
+          "early_stopping_tolerance": 0.0001,
+          "block_processing_size": 1,
+          "adaptive_coherence_threshold": 0.6
+        },
+        "coherence_optimization": {
+          "vectorized_processing": true,
+          "parallel_chunks": true,
+          "n_coherence_workers": 12,
+          "use_stride_tricks": true,
+          "chunk_size_lines": 50
+        }
       },
       "aoi_bbox": {
         "lon_min": 106.6969,
@@ -95,7 +108,20 @@
         "reest_flag": 1,
         "current_result": "D:/projects/insar/results/INSAR_20200909_PSDS_v3",
         "ministack": 5,
-        "unified": 0
+        "unified": 0,
+        "psds_optimization": {
+          "max_mle_iterations": 10,
+          "early_stopping_tolerance": 0.0001,
+          "block_processing_size": 1,
+          "adaptive_coherence_threshold": 0.6
+        },
+        "coherence_optimization": {
+          "vectorized_processing": true,
+          "parallel_chunks": true,
+          "n_coherence_workers": 12,
+          "use_stride_tricks": true,
+          "chunk_size_lines": 50
+        }
       },
       "aoi_bbox": {
         "lon_min": 108.8721,
@@ -122,26 +148,26 @@
     },
     "maychai": {
       "project_definition": {
-        "project_folder": "D:/projects/insar",
-        "graphs_folder": "/home/viphap/insar_maychai/insar/modules/snap2stamps/graphs/",
-        "log_folder": "/home/viphap/insar_maychai/insar/logs/",
-        "data_folder": "D:/projects/insar/data/",
-        "master_folder": "/home/viphap/insar_maychai/insar/data/master/",
-        "master": "/home/viphap/insar_maychai/insar/data/master/20250215/20250215_M.dim",
-        "slaves_folder": "/home/viphap/insar_maychai/insar/data/slaves/",
-        "raw_data_folder": "/home/viphap/insar_maychai/insar/data/raw/",
-        "coreg_folder": "/home/viphap/insar_maychai/insar/process/coreg/",
-        "ifg_folder": "/home/viphap/insar_maychai/insar/process/ifg/",
-        "stamp_folder": "/home/viphap/insar_maychai/insar/results/",
-        "config_path": "/home/viphap/insar_maychai/insar/modules/snap2stamps/bin/project.conf"
+        "project_folder": "D:/VIPHAP/insar_py/insar",
+        "graphs_folder": "D:/VIPHAP/insar_py/insar/modules/snap2stamps/graphs/",
+        "log_folder": "D:/VIPHAP/insar_py/insar/logs/",
+        "data_folder": "D:/VIPHAP/insar_py/insar/data/",
+        "master_folder": "D:/VIPHAP/insar_py/insar/data/master/",
+        "master": "D:/VIPHAP/insar_py/insar/data/master/20250510/20250510_M.dim",
+        "slaves_folder": "D:/VIPHAP/insar_py/insar/data/slaves/",
+        "raw_data_folder": "D:/VIPHAP/insar_py/insar/data/raw/",
+        "coreg_folder": "D:/VIPHAP/insar_py/insar/process/coreg/",
+        "ifg_folder": "D:/VIPHAP/insar_py/insar/process/ifg/",
+        "stamp_folder": "D:/VIPHAP/insar_py/insar/results/",
+        "config_path": "D:/VIPHAP/insar_py/insar/modules/snap2stamps/bin/project.conf"
       },
       "cache_files": {
-        "download_cache": "/home/viphap/insar_maychai/insar/data/download_cache.txt",
-        "broken_cache": "/home/viphap/insar_maychai/insar/data/broken_cache.txt",
-        "baseline_cache": "/home/viphap/insar_maychai/insar/data/baseline_cache.txt"
+        "download_cache": "D:/VIPHAP/insar_py/insar/data/download_cache.txt",
+        "broken_cache": "D:/VIPHAP/insar_py/insar/data/broken_cache.txt",
+        "baseline_cache": "D:/VIPHAP/insar_py/insar/data/baseline_cache.txt"
       },
       "search_parameters": {
-        "datalake": "/home/viphap/insar_maychai/insar/data/lake.json",
+        "datalake": "D:/VIPHAP/insar_py/insar/data/lake.json",
         "direction": "DESCENDING",
         "frame": 522
       },
@@ -149,14 +175,27 @@
         "iw1": "IW1",
         "first_burst": 5,
         "last_burst": 5,
-        "old_master": "20250215",
+        "old_master": "20250510",
         "max_perp": 150.0,
         "da_threshold": 0.4,
         "reest_flag": 1,
-        "current_result": "D:/projects/insar/results/INSAR_20250522_PSDS_v4",
+        "current_result": "D:/VIPHAP/insar_py/insar/results/INSAR_20250510_PSDS_v1",
         "ministack": 5,
         "unified": 0,
-        "ptype": 0
+        "ptype": 0,
+        "psds_optimization": {
+          "max_mle_iterations": 10,
+          "early_stopping_tolerance": 0.0001,
+          "block_processing_size": 1,
+          "adaptive_coherence_threshold": 0.6
+        },
+        "coherence_optimization": {
+          "vectorized_processing": true,
+          "parallel_chunks": true,
+          "n_coherence_workers": 12,
+          "use_stride_tricks": true,
+          "chunk_size_lines": 50
+        }
       },
       "aoi_bbox": {
         "lon_min": 106.691059,
@@ -165,7 +204,7 @@
         "lat_max": 20.899435
       },
       "snap_gpt": {
-        "gptbin_path": "/home/viphap/snap/bin/gpt"
+        "gptbin_path": "C:/Program Files/snap/bin/gpt.exe"
       },
       "api_flags": {
         "comsar": 0
@@ -177,8 +216,8 @@
         "nrovers": 2
       },
       "computing_resources": {
-        "cpu": 22,
-        "cache": "118G"
+        "cpu": 13,
+        "cache": "25G"
       }
     },
     "metrohcm": {
@@ -217,7 +256,20 @@
         "current_result": "/home/viphap/insar_hcmmetro_py/insar/results/INSAR_20240416_PSDS_v1",
         "ministack": 5,
         "unified": 0,
-        "ptype": 0
+        "ptype": 0,
+        "psds_optimization": {
+          "max_mle_iterations": 10,
+          "early_stopping_tolerance": 0.0001,
+          "block_processing_size": 1,
+          "adaptive_coherence_threshold": 0.6
+        },
+        "coherence_optimization": {
+          "vectorized_processing": true,
+          "parallel_chunks": true,
+          "n_coherence_workers": 12,
+          "use_stride_tricks": true,
+          "chunk_size_lines": 50
+        }
       },
       "aoi_bbox": {
         "lon_min": 106.6729,
@@ -277,7 +329,20 @@
         "current_result": "D:/projects/insar/results/INSAR_20200909_PSDS_v3",
         "ministack": 5,
         "unified": 0,
-        "ptype": 0
+        "ptype": 0,
+        "psds_optimization": {
+          "max_mle_iterations": 10,
+          "early_stopping_tolerance": 0.0001,
+          "block_processing_size": 1,
+          "adaptive_coherence_threshold": 0.6
+        },
+        "coherence_optimization": {
+          "vectorized_processing": true,
+          "parallel_chunks": true,
+          "n_coherence_workers": 12,
+          "use_stride_tricks": true,
+          "chunk_size_lines": 50
+        }
       },
       "aoi_bbox": {
         "lon_min": 106.691059,
@@ -338,7 +403,20 @@
         "current_result": "",
         "ministack": 5,
         "unified": 0,
-        "ptype": 0
+        "ptype": 0,
+        "psds_optimization": {
+          "max_mle_iterations": 10,
+          "early_stopping_tolerance": 0.0001,
+          "block_processing_size": 1,
+          "adaptive_coherence_threshold": 0.6
+        },
+        "coherence_optimization": {
+          "vectorized_processing": true,
+          "parallel_chunks": true,
+          "n_coherence_workers": 12,
+          "use_stride_tricks": true,
+          "chunk_size_lines": 50
+        }
       },
       "aoi_bbox": {
         "lon_min": 106.91340641,
@@ -365,25 +443,26 @@
     },
     "hnmetro": {
       "project_definition": {
-        "project_folder": "D:/projects/insar",
-        "graphs_folder": "D:/projects/insar/modules/snap2stamps/graphs/",
-        "log_folder": "D:/projects/insar/logs/",
-        "data_folder": "D:/projects/insar/data/",
-        "master_folder": "D:/projects/insar/data/master/",
-        "slaves_folder": "D:/projects/insar/data/slaves/",
-        "raw_data_folder": "D:/projects/insar/data/raw/",
-        "coreg_folder": "D:/projects/insar/process/coreg/",
-        "ifg_folder": "D:/projects/insar/process/ifg/",
-        "stamp_folder": "D:/projects/insar/results/",
-        "config_path": "D:/projects/insar/modules/snap2stamps/bin/project.conf"
+        "project_folder": "D:/VIPHAP/insar_py/insar",
+        "graphs_folder": "D:/VIPHAP/insar_py/insar/modules/snap2stamps/graphs/",
+        "log_folder": "D:/VIPHAP/insar_py/insar/logs/",
+        "data_folder": "D:/VIPHAP/insar_py/insar/data/",
+        "master_folder": "D:/VIPHAP/insar_py/insar/data/master/",
+        "master": "D:/VIPHAP/insar_py/insar/data/master/20250510/20250510_M.dim",
+        "slaves_folder": "D:/VIPHAP/insar_py/insar/data/slaves/",
+        "raw_data_folder": "D:/VIPHAP/insar_py/insar/data/raw/",
+        "coreg_folder": "D:/VIPHAP/insar_py/insar/process/coreg/",
+        "ifg_folder": "D:/VIPHAP/insar_py/insar/process/ifg/",
+        "stamp_folder": "D:/VIPHAP/insar_py/insar/results/",
+        "config_path": "D:/VIPHAP/insar_py/insar/modules/snap2stamps/bin/project.conf"
       },
       "cache_files": {
-        "download_cache": "D:/projects/insar/data/download_cache.txt",
-        "broken_cache": "D:/projects/insar/data/broken_cache.txt",
-        "baseline_cache": "D:/projects/insar/data/baseline_cache.txt"
+        "download_cache": "D:/VIPHAP/insar_py/insar/data/download_cache.txt",
+        "broken_cache": "D:/VIPHAP/insar_py/insar/data/broken_cache.txt",
+        "baseline_cache": "D:/VIPHAP/insar_py/insar/data/baseline_cache.txt"
       },
       "search_parameters": {
-        "datalake": "D:/projects/insar/data/lake.json",
+        "datalake": "D:/VIPHAP/insar_py/insar/data/lake.json",
         "direction": "DESCENDING",
         "frame": 522
       },
@@ -391,14 +470,27 @@
         "iw1": "IW2",
         "first_burst": 5,
         "last_burst": 5,
-        "old_master": null,
-        "max_perp": 600.0,
+        "old_master": "20250510",
+        "max_perp": 150.0,
         "da_threshold": 0.4,
         "reest_flag": 1,
-        "current_result": "D:/projects/insar/results/INSAR_20241018_PSDS_v1",
+        "current_result": "D:/VIPHAP/insar_py/insar/results/INSAR_20250510_PSDS_v1",
         "ministack": 5,
         "unified": 0,
-        "ptype": 0
+        "ptype": 0,
+        "psds_optimization": {
+          "max_mle_iterations": 10,
+          "early_stopping_tolerance": 0.0001,
+          "block_processing_size": 1,
+          "adaptive_coherence_threshold": 0.6
+        },
+        "coherence_optimization": {
+          "vectorized_processing": true,
+          "parallel_chunks": true,
+          "n_coherence_workers": 12,
+          "use_stride_tricks": true,
+          "chunk_size_lines": 50
+        }
       },
       "aoi_bbox": {
         "lon_min": 105.732,
@@ -420,7 +512,7 @@
       },
       "computing_resources": {
         "cpu": 13,
-        "cache": "24G"
+        "cache": "25G"
       }
     }
   }

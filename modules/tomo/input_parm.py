@@ -28,6 +28,32 @@ class Input:
         self.Unified_flag = self.Unified_fetch.lower() in ('true', '1')
         print("-> Unified ComSAR Enabled" if self.Unified_flag else "-> Unified ComSAR Disabled")
 
+        # Load PSDS optimization parameters with smart defaults
+        psds_opt = self.config.get('processing_parameters', {}).get('psds_optimization', {})
+        self.max_mle_iterations = int(psds_opt.get('max_mle_iterations', 10))
+        self.early_stopping_tolerance = float(psds_opt.get('early_stopping_tolerance', 1e-4))
+        self.block_processing_size = int(psds_opt.get('block_processing_size', 1))
+        self.adaptive_coherence_threshold = float(psds_opt.get('adaptive_coherence_threshold', 0.6))
+        
+        print(f"-> PSDS Optimization: MLE iterations={self.max_mle_iterations}, "
+              f"early_stop_tol={self.early_stopping_tolerance}, "
+              f"block_size={self.block_processing_size}, "
+              f"adaptive_coh_thresh={self.adaptive_coherence_threshold}")
+        
+        # Load coherence optimization parameters with smart defaults  
+        coh_opt = self.config.get('processing_parameters', {}).get('coherence_optimization', {})
+        self.vectorized_processing = bool(coh_opt.get('vectorized_processing', True))
+        self.parallel_chunks = bool(coh_opt.get('parallel_chunks', True))
+        self.n_coherence_workers = int(coh_opt.get('n_coherence_workers', 12))
+        self.use_stride_tricks = bool(coh_opt.get('use_stride_tricks', True))
+        self.chunk_size_lines = int(coh_opt.get('chunk_size_lines', 50))
+        
+        print(f"-> Coherence Optimization: vectorized={self.vectorized_processing}, "
+              f"parallel={self.parallel_chunks}, "
+              f"workers={self.n_coherence_workers}, "
+              f"stride_tricks={self.use_stride_tricks}, "
+              f"chunk_lines={self.chunk_size_lines}")
+
         self.InSAR_processor = 'snap'
         # Use provided result_folder for tiling, otherwise use config
         self.InSAR_path = result_folder if result_folder else self.config['processing_parameters']['current_result']

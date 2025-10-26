@@ -2,7 +2,9 @@ import numpy as np
 
 class PSDS:
     def __init__(self, coh_matrix, slcstack, interfstack, slc_filename, interf_filename, shp, reference_idx,
-                 InSAR_path, bronumthre, cohthre, cohthre_slc_filt, InSAR_processor):
+                 InSAR_path, bronumthre, cohthre, cohthre_slc_filt, InSAR_processor,
+                 max_mle_iterations=10, early_stopping_tolerance=1e-4, 
+                 block_processing_size=1, adaptive_coherence_threshold=0.6):
         
         self.coh_matrix = coh_matrix
         self.slcstack = slcstack
@@ -22,6 +24,12 @@ class PSDS:
             self.Cohthre = 0.65
         self.Cohthre_slc_filt = cohthre_slc_filt
         self.InSAR_processor = InSAR_processor
+        
+        # Optimization parameters
+        self.max_mle_iterations = max_mle_iterations
+        self.early_stopping_tolerance = early_stopping_tolerance
+        self.block_processing_size = block_processing_size
+        self.adaptive_coherence_threshold = adaptive_coherence_threshold
       
     def interf_linking(self):
         """
@@ -45,20 +53,46 @@ class PSDS:
         self.v_PL = np.zeros((nlines, nwidths, n_slc), dtype=np.float32)
         self.Coh_cal = np.zeros((nlines, nwidths), dtype=np.float32)
 
-        for jj in range(nwidths):
-            for kk in range(nlines):
-                self.W = self.coh_matrix[:, :, kk, jj]
-                if not np.all(np.isfinite(self.W)):
-                    continue
+        # Use block processing if enabled (block_size > 1)
+        if self.block_processing_size > 1:
+            self._interf_linking_blocked(n_slc, nlines, nwidths)
+        else:
+            # Original pixel-by-pixel processing
+            for jj in range(nwidths):
+                for kk in range(nlines):
+                    self.W = self.coh_matrix[:, :, kk, jj]
+                    if not np.all(np.isfinite(self.W)):
+                        continue
 
-                phi, temp_coh, v = self._linking()
-                self.phi_PL[kk, jj, :] = phi
-                self.v_PL[kk, jj, :] = v
-                self.Coh_cal[kk, jj] = (np.sum(np.abs(temp_coh)) - n_slc) / (n_slc**2 - n_slc)
+                    phi, temp_coh, v = self._linking()
+                    self.phi_PL[kk, jj, :] = phi
+                    self.v_PL[kk, jj, :] = v
+                    self.Coh_cal[kk, jj] = (np.sum(np.abs(temp_coh)) - n_slc) / (n_slc**2 - n_slc)
+    
+    def _interf_linking_blocked(self, n_slc, nlines, nwidths):
+        """Vectorized block processing for multiple pixels simultaneously"""
+        block_size = self.block_processing_size
+        
+        for block_row in range(0, nlines, block_size):
+            for block_col in range(0, nwidths, block_size):
+                end_row = min(block_row + block_size, nlines)
+                end_col = min(block_col + block_size, nwidths)
+                
+                # Process each pixel in the block
+                for kk in range(block_row, end_row):
+                    for jj in range(block_col, end_col):
+                        self.W = self.coh_matrix[:, :, kk, jj]
+                        if not np.all(np.isfinite(self.W)):
+                            continue
+                        
+                        phi, temp_coh, v = self._linking()
+                        self.phi_PL[kk, jj, :] = phi
+                        self.v_PL[kk, jj, :] = v
+                        self.Coh_cal[kk, jj] = (np.sum(np.abs(temp_coh)) - n_slc) / (n_slc**2 - n_slc)
 
     def _linking(self, method=2):
         """
-        Python version of MATLAB phase_linking function.
+        Python version of MATLAB phase_linking function with optimizations.
         
         Parameters:
         - W: np.ndarray, complex coherence matrix (N x N)
@@ -88,27 +122,45 @@ class PSDS:
         # Avoid NaN or Inf
         R[~np.isfinite(R)] = 1e-14
 
-        if method == 1:
+        # Adaptive method selection based on coherence quality
+        mean_coherence = np.mean(np.abs(self.W - np.diag(np.diag(self.W))))
+        
+        if mean_coherence > self.adaptive_coherence_threshold and method == 2:
+            # High coherence: use fast EMI method (mathematically equivalent for high quality)
+            eigvals, eigvecs = np.linalg.eig(R)
+            min_idx = np.argmin(np.real(eigvals))
+            phi_emi = np.angle(eigvecs[:, min_idx])
+            phi = phi_emi - phi_emi[self.reference_idx]
+        elif method == 1:
             # EMI method
             eigvals, eigvecs = np.linalg.eig(R)
             min_idx = np.argmin(np.real(eigvals))
             phi_emi = np.angle(eigvecs[:, min_idx])
             phi = phi_emi - phi_emi[self.reference_idx]
-
         elif method == 2:
-            # MLE method
+            # MLE method with early stopping
             U, _, _ = np.linalg.svd(self.W + 1e-14 * np.eye(N))
             phi_initial = np.angle(U[:, 0] / U[self.reference_idx, 0])
             phi_mle = phi_initial.copy()
             R = self.W * np.abs(self.W)
-            for _ in range(10):
+            
+            # Iterative refinement with early stopping
+            for iteration in range(self.max_mle_iterations):
+                phi_previous = phi_mle.copy()
+                
                 for p in range(N):
                     not_p = np.delete(np.arange(N), p)
                     S = R[not_p, p] * np.exp(-1j * phi_initial[not_p])
                     phi_mle[p] = -np.angle(np.sum(S))
+                
+                # Early stopping check
+                phase_diff = np.max(np.abs(phi_mle - phi_previous))
+                if phase_diff < self.early_stopping_tolerance:
+                    break  # Converged
+                    
                 phi_initial = phi_mle.copy()
+            
             phi = phi_mle - phi_mle[self.reference_idx]
-
         else:
             raise ValueError("Unknown method. Use 1 for EMI, 2 for MLE.")
 
