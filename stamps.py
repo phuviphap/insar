@@ -477,15 +477,15 @@ class StaMPSEXE:
                 residual_arr[i, :] = disp_raw
                 continue
 
-            # 1. Hampel filter
-            disp_hampel, _ = self._hampel_filter(disp_raw)
+            # # 1. Hampel filter
+            # disp_hampel, _ = self._hampel_filter(disp_raw)
 
             # 2. Trend
-            trend = self._adaptive_savgol(disp_hampel)
+            trend = self._adaptive_savgol(disp_raw)
             trend_arr[i, :] = trend
 
             # 3. Detrend
-            detrended = disp_hampel - trend
+            detrended = disp_raw - trend
 
             # 4. Harmonic regression (annual)
             valid_idx = np.where(valid)[0]
