@@ -5,6 +5,7 @@ import json
 import math
 import os
 import re
+import subprocess
 from datetime import datetime
 
 from tqdm import tqdm
@@ -12,6 +13,7 @@ from tqdm import tqdm
 os.environ['TF_ENABLE_ONEDNN_OPTS'] = '0'
 
 import warnings
+
 import numpy as np
 import rasterio
 import tensorflow
@@ -24,14 +26,64 @@ from tensorflow.keras.layers import Conv2D
 from tensorflow.keras.models import Sequential
 from tensorflow.keras.optimizers import Adam
 
+from config.parser import ConfigParser
+
 warnings.filterwarnings("ignore", category=NotGeoreferencedWarning)
 
 
 class ModelTrainer:
-    def __init__(self, project_dir: str):
+    def __init__(self, project_name: str = None):
         super().__init__()
-        self.project_dir = project_dir
+        # Use provided project_name or default to 'default'
+        self.project_name = project_name if project_name else 'default'
+        
+        # Initialize default values
+        self.config = None
+        self.polygon = None
+        self.snap_region = None
+        self.subset_folder = None
+        self.project_dir = os.path.dirname(os.path.abspath(__file__))
+        
+        # Load project configuration
+        self._load_project_config()
+        
+        # Load model parameters
         self._load_model_params()
+
+    def _load_project_config(self):
+        """Load project configuration from config.json"""
+        try:
+            config_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'config', 'config.json')
+            self.config_parser = ConfigParser(config_path)
+            self.config = self.config_parser.get_project_config(self.project_name)
+            
+            # Create polygon from aoi_bbox like in snap2stamps
+            self.polygon = f"POLYGON (({self.config['aoi_bbox']['lon_min']} {self.config['aoi_bbox']['lat_min']},{self.config['aoi_bbox']['lon_max']} {self.config['aoi_bbox']['lat_min']},{self.config['aoi_bbox']['lon_max']} {self.config['aoi_bbox']['lat_max']},{self.config['aoi_bbox']['lon_min']} {self.config['aoi_bbox']['lat_max']},{self.config['aoi_bbox']['lon_min']} {self.config['aoi_bbox']['lat_min']}))"
+            
+            # Create SNAP-compatible region format (x,y,width,height)
+            lon_min = self.config['aoi_bbox']['lon_min']
+            lat_min = self.config['aoi_bbox']['lat_min']
+            lon_max = self.config['aoi_bbox']['lon_max']
+            lat_max = self.config['aoi_bbox']['lat_max']
+            width = lon_max - lon_min
+            height = lat_max - lat_min
+            self.snap_region = f"{lon_min},{lat_min},{width},{height}"
+            
+            # Set subset folder from project config
+            self.subset_folder = self.project_dir + '/process/subset'
+            os.makedirs(self.subset_folder, exist_ok=True)
+            
+            print(f"Loaded project config for: {self.project_name}")
+            print(f"AOI bbox: {self.config['aoi_bbox']}")
+            print(f"Polygon: {self.polygon}")
+            print(f"Subset folder: {self.subset_folder}")
+            
+        except Exception as e:
+            print(f"Warning: Could not load project config for '{self.project_name}': {e}")
+            self.config = None
+            self.polygon = None
+            self.snap_region = None
+            self.subset_folder = None
 
         # Session attributes set later during the pipeline
         self.is_complex_mode = False    # True when working with I/Q channels
@@ -51,11 +103,17 @@ class ModelTrainer:
         self.min_amp_log = None
         self.max_amp_log = None
 
+        # Subset parameters
+        self.subset_region = None  # [x0, y0, x1, y1] for subset region
+        # self.subset_folder is set in _load_project_config, don't override it here
+
     # ---------------------------
     # Config / parameters
     # ---------------------------
     def _load_model_params(self):
-        with open(os.path.join(self.project_dir, 'model.json'), 'r') as f:
+        # Load model.json from project directory
+        model_json_path = os.path.join(self.project_dir, 'model.json')
+        with open(model_json_path, 'r') as f:
             model_params = json.load(f)
 
         self.control = model_params['control']
@@ -73,6 +131,163 @@ class ModelTrainer:
         print("Model parameters:")
         for key, value in self.params.items():
             print(f"   {key}: {value}")
+        print(f"Model config loaded from: {model_json_path}")
+
+    def create_subset(self):
+        """
+        Create subset of SAR data using SNAP GPT with tosubset.xml template.
+        Uses polygon from project config (aoi_bbox) for subsetting.
+        Subsets all master and slave data files and saves them to process/subset folder.
+        """
+        # Check if subset folder is available
+        if not self.subset_folder:
+            print("No subset folder available. Skipping subset creation.")
+            return
+            
+        if not self.polygon:
+            print("No polygon available from project config. Skipping subset creation.")
+            return
+            
+        print(f"Creating subset with polygon: {self.polygon}")
+        print(f"Subset folder: {self.subset_folder}")
+        
+        # Get all DIM files to subset using project config paths
+        master_folder = self.project_dir + '/data/master'
+        slaves_folder = self.project_dir + '/data/slaves'
+        
+        master_files = glob.glob(f'{master_folder}/**/*.dim', recursive=True)
+        slave_files = glob.glob(f'{slaves_folder}/**/*.dim', recursive=True)
+        
+        all_files = master_files + slave_files
+        all_files = [f.replace('\\', '/') for f in all_files]
+        
+        if not all_files:
+            print("No DIM files found for subsetting.")
+            return
+            
+        print(f"   -> Found {len(all_files)} DIM files to subset")
+        
+        # Get SNAP GPT path from config or auto-detect
+        gpt_path = self._get_gpt_path()
+        if not gpt_path:
+            print("SNAP GPT not found. Please install SNAP or specify gpt_path in config.")
+            return
+            
+        # Process each file
+        for i, dim_file in enumerate(tqdm(all_files, desc="Creating subsets")):
+            try:
+                self._subset_single_file(dim_file, gpt_path)
+            except Exception as e:
+                print(f"Error subsetting {dim_file}: {e}")
+                continue
+                
+        print(f"Subset creation completed. Files saved to: {self.subset_folder}")
+
+    def _get_gpt_path(self):
+        """
+        Get SNAP GPT executable path from config or try common locations.
+        """
+        # First try to get from config
+        if self.config and 'snap_gpt' in self.config:
+            gpt_path = self.config['snap_gpt'].get('gptbin_path')
+            if gpt_path and os.path.exists(gpt_path):
+                return gpt_path
+        
+        # Try common SNAP installation paths
+        common_paths = [
+            r"C:\Program Files\snap\bin\gpt.exe",
+            r"C:\Users\{}\AppData\Local\snap\bin\gpt.exe".format(os.getenv('USERNAME', '')),
+            "/opt/snap/bin/gpt",
+            "/usr/local/snap/bin/gpt"
+        ]
+        
+        for path in common_paths:
+            if os.path.exists(path):
+                return path
+                
+        # Check if gpt is in PATH
+        try:
+            result = subprocess.run(['gpt', '--version'], capture_output=True, text=True)
+            if result.returncode == 0:
+                return 'gpt'
+        except:
+            pass
+            
+        return None
+
+    def _subset_single_file(self, input_dim, gpt_path):
+        """
+        Subset a single DIM file using SNAP GPT with tosubset.xml template.
+        Uses polygon from project config for geographic subsetting.
+        """
+        # Load the tosubset.xml template from project config
+        graphs_folder = self.project_dir + '/modules/snap2stamps/graphs'
+        template_path = os.path.join(graphs_folder, 'tosubset_model.xml')
+        if not os.path.exists(template_path):
+            print(f"Template not found: {template_path}")
+            return
+            
+        with open(template_path, 'r') as f:
+            template_content = f.read()
+            
+        # Create output path in subset folder maintaining master/slaves structure
+        # Determine if this is a master or slave file
+        master_folder = self.project_dir + '/data/master'
+        slaves_folder = self.project_dir + '/data/slaves'
+        
+        if input_dim.startswith(master_folder):
+            # This is a master file
+            relative_path = os.path.relpath(input_dim, master_folder)
+            output_path = os.path.join(self.subset_folder, 'master', relative_path)
+        elif input_dim.startswith(slaves_folder):
+            # This is a slave file
+            relative_path = os.path.relpath(input_dim, slaves_folder)
+            output_path = os.path.join(self.subset_folder, 'slaves', relative_path)
+        else:
+            # Fallback: use relative path from data folder
+            data_folder = self.project_dir + '/data'
+            relative_path = os.path.relpath(input_dim, data_folder)
+            output_path = os.path.join(self.subset_folder, relative_path)
+            
+        output_dir = os.path.dirname(output_path)
+        os.makedirs(output_dir, exist_ok=True)
+        
+        # Replace placeholders in template
+        template_content = template_content.replace('INPUT', input_dim)
+        template_content = template_content.replace('OUTPUT', output_path)
+        template_content = template_content.replace('SUBSETREGION', self.polygon)
+        
+        # Write temporary graph file
+        temp_graph = os.path.join(self.subset_folder, 'temp_subset.xml')
+        with open(temp_graph, 'w') as f:
+            f.write(template_content)
+            
+        # Get cache and CPU settings from config
+        cache_size = "2048"  # default
+        cpu_count = "4"      # default
+        
+        if self.config and 'computing_resources' in self.config:
+            cache_size = self.config['computing_resources'].get('cache', '2048')
+            cpu_count = str(self.config['computing_resources'].get('cpu', 4))
+        
+        # Run SNAP GPT
+        args = [gpt_path, temp_graph, '-c', cache_size, '-q', cpu_count]
+        try:
+            process = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            stdout, stderr = process.communicate()
+            
+            if process.returncode != 0:
+                print(f"SNAP GPT failed for {os.path.basename(input_dim)}: {stdout}")
+                return
+            else:
+                print(f"Successfully subsetted: {os.path.basename(input_dim)}")
+                
+        except Exception as e:
+            print(f"Error running SNAP GPT for {input_dim}: {e}")
+        finally:
+            # Clean up temporary file
+            if os.path.exists(temp_graph):
+                os.remove(temp_graph)
 
     # ---------------------------
     # I/Q helpers (INTERLEAVED)
@@ -127,22 +342,66 @@ class ModelTrainer:
         filtered = []
         for f in file_list:
             date = self.extract_date_from_path(f)
-            if date is not None and start_date <= date <= end_date:
-                filtered.append(f)
+            if date is not None:
+                # Handle different range cases
+                if start_date is None and end_date is None:
+                    # Case: [null, null] - include all files
+                    filtered.append(f)
+                elif start_date is None and end_date is not None:
+                    # Case: [null, end_date] - include files up to end_date
+                    if date <= end_date:
+                        filtered.append(f)
+                elif start_date is not None and end_date is None:
+                    # Case: [start_date, null] - include files from start_date onwards
+                    if date >= start_date:
+                        filtered.append(f)
+                else:
+                    # Case: [start_date, end_date] - include files in range
+                    if start_date <= date <= end_date:
+                        filtered.append(f)
         return filtered
 
     def reading_data(self):
         """
         Loads master and slave stacks as complex-valued cube (H, W, C).
         Channel 0 = master, channels 1..C-1 = slaves.
+        If subset folder exists, reads from subset data instead of original data.
         """
-        start_date, end_date = self.ranging
+        # Handle flexible range parameter
+        if isinstance(self.ranging, list) and len(self.ranging) == 2:
+            start_date, end_date = self.ranging
+        else:
+            # Fallback for backward compatibility
+            start_date, end_date = None, None
+            
+        # Print range information
+        if start_date is None and end_date is None:
+            print("Date range: No filtering (using all available data)")
+        elif start_date is None and end_date is not None:
+            print(f"Date range: All data up to {end_date}")
+        elif start_date is not None and end_date is None:
+            print(f"Date range: All data from {start_date} onwards")
+        else:
+            print(f"Date range: {start_date} to {end_date}")
 
-        self.i_mst_files_all = glob.glob(f'{self.project_dir}/data/master/**/*.data/i_*.img', recursive=True)
-        self.q_mst_files_all = glob.glob(f'{self.project_dir}/data/master/**/*.data/q_*.img', recursive=True)
-
-        self.i_slv_files_all = glob.glob(f'{self.project_dir}/data/slaves/**/*.data/i_*.img', recursive=True)
-        self.q_slv_files_all = glob.glob(f'{self.project_dir}/data/slaves/**/*.data/q_*.img', recursive=True)
+        # Check if subset folder exists and use it instead of original data
+        if self.subset_folder and os.path.exists(self.subset_folder):
+            print(f"Reading data from subset folder: {self.subset_folder}")
+            # Use subset folder paths with master/slaves structure
+            self.i_mst_files_all = glob.glob(f'{self.subset_folder}/master/**/*.data/i_*.img', recursive=True)
+            self.q_mst_files_all = glob.glob(f'{self.subset_folder}/master/**/*.data/q_*.img', recursive=True)
+            self.i_slv_files_all = glob.glob(f'{self.subset_folder}/slaves/**/*.data/i_*.img', recursive=True)
+            self.q_slv_files_all = glob.glob(f'{self.subset_folder}/slaves/**/*.data/q_*.img', recursive=True)
+        else:
+            print("Reading data from original data folder")
+            # Use project config paths for original data
+            master_folder = self.config['project_definition']['master_folder']
+            slaves_folder = self.config['project_definition']['slaves_folder']
+            
+            self.i_mst_files_all = glob.glob(f'{master_folder}/**/*.data/i_*.img', recursive=True)
+            self.q_mst_files_all = glob.glob(f'{master_folder}/**/*.data/q_*.img', recursive=True)
+            self.i_slv_files_all = glob.glob(f'{slaves_folder}/**/*.data/i_*.img', recursive=True)
+            self.q_slv_files_all = glob.glob(f'{slaves_folder}/**/*.data/q_*.img', recursive=True)
 
         self.i_slv_files = self.filter_files_by_date(self.i_slv_files_all, start_date, end_date)
         self.q_slv_files = self.filter_files_by_date(self.q_slv_files_all, start_date, end_date)
@@ -749,9 +1008,41 @@ class ModelTrainer:
             json.dump(new_dict, f, indent=4)
 
 if __name__ == "__main__":
-    project_dir = os.path.dirname(os.path.abspath(__file__))
-    model_trainer = ModelTrainer(project_dir)
+    import argparse
+    
+    # Set up command line argument parsing
+    parser = argparse.ArgumentParser(description='Model Trainer for InSAR processing')
+    parser.add_argument('--project', '-p', type=str, default=None, 
+                       help='Project name to use (e.g., noibai, maychai, default)')
+    parser.add_argument('--list-projects', action='store_true',
+                       help='List available projects and exit')
+    
+    args = parser.parse_args()
+    
+    # List available projects if requested
+    if args.list_projects:
+        try:
+            config_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'config', 'config.json')
+            with open(config_path, 'r') as f:
+                config = json.load(f)
+            print("Available projects:")
+            for project_name in config.get('projects', {}).keys():
+                print(f"  - {project_name}")
+            exit(0)
+        except Exception as e:
+            print(f"Error loading config: {e}")
+            exit(1)
+    
+    # Initialize ModelTrainer with project_name from command line or model.json
+    model_trainer = ModelTrainer(args.project)
     print("-"*50)
+    
+    # Create subset if requested
+    print("Creating subset...")
+    if model_trainer.control.get('create_subset', False):
+        model_trainer.create_subset()
+    print("-"*50)
+    
     print("Reading data...")
     if model_trainer.control.get('read_data', False):
         data = model_trainer.reading_data()
