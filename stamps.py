@@ -356,7 +356,47 @@ class StaMPSEXE:
         self.lonlat_err = np.array([Dlon, Dlat])
         sio.savemat(os.path.join(self.config["processing_parameters"]["current_result"], identity, 'step8/lonlat_err.mat'), {"lonlat_err": self.lonlat_err})
 
-    # ----------------- Safe Savitzky-Golay -----------------
+    def _hampel_filter(self, ts, window_size=3, n_sigma=3):
+        """
+        Detect outliers in a 1D time series using a Hampel filter,
+        then replace outliers with linearly interpolated values.
+        """
+        ts = np.array(ts, dtype=float)
+        ts_clean = ts.copy()
+        n = len(ts)
+
+        # --- Identify outliers ---
+        is_outlier = np.zeros(n, dtype=bool)
+        for i in range(n):
+            start = max(i - window_size, 0)
+            end = min(i + window_size + 1, n)
+            window = ts[start:end]
+            median = np.nanmedian(window)
+            mad = np.nanmedian(np.abs(window - median))
+            threshold = n_sigma * 1.4826 * mad if mad > 0 else np.nan
+            if np.isnan(ts[i]):
+                continue
+            if np.abs(ts[i] - median) > threshold:
+                is_outlier[i] = True
+
+        # --- Interpolate over outliers ---
+        ts_clean[is_outlier] = np.nan
+
+        # Try to interpolate across NaNs
+        valid_idx = np.where(~np.isnan(ts_clean))[0]
+        if len(valid_idx) >= 2:
+            interp_values = np.interp(
+                np.arange(n),
+                valid_idx,
+                ts_clean[valid_idx]
+            )
+            ts_clean[np.isnan(ts_clean)] = interp_values[np.isnan(ts_clean)]
+        else:
+            # fallback: fill all with median
+            ts_clean[:] = np.nanmedian(ts)
+
+        return ts_clean, is_outlier
+
     def _adaptive_savgol(self, y):
         """Adaptive Savitzky - Golay smoothing with segment handling."""
         y = np.asarray(y, dtype=float)
@@ -416,8 +456,8 @@ class StaMPSEXE:
         n_dates = len(dates)
 
         # Precompute sin/cos basis
-        sin_basis = np.sin(2 * np.pi * t_months / 12)
-        cos_basis = np.cos(2 * np.pi * t_months / 12)
+        sin_basis = np.sin(2 * np.pi * t_months / min_points)
+        cos_basis = np.cos(2 * np.pi * t_months / min_points)
         A = np.vstack((sin_basis, cos_basis)).T  # (n_dates, 2)
 
         # --- Initialize result containers ---
@@ -437,14 +477,17 @@ class StaMPSEXE:
                 residual_arr[i, :] = disp_raw
                 continue
 
-            # 1. Trend
-            trend = self._adaptive_savgol(disp_raw)
+            # 1. Hampel filter
+            disp_hampel, _ = self._hampel_filter(disp_raw)
+
+            # 2. Trend
+            trend = self._adaptive_savgol(disp_hampel)
             trend_arr[i, :] = trend
 
-            # 2. Detrend
-            detrended = disp_raw - trend
+            # 3. Detrend
+            detrended = disp_hampel - trend
 
-            # 3. Harmonic regression (annual)
+            # 4. Harmonic regression (annual)
             valid_idx = np.where(valid)[0]
             if len(valid_idx) >= min_points:
                 A_valid = A[valid_idx]
@@ -454,7 +497,7 @@ class StaMPSEXE:
             else:
                 seasonal_arr[i, :] = 0.0
 
-            # 4. Residual
+            # 5. Residual
             residual_arr[i, :] = disp_raw - trend - seasonal_arr[i, :]
 
         # --- Construct result DataFrame ---
