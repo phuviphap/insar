@@ -69,15 +69,6 @@ class ModelTrainer:
             height = lat_max - lat_min
             self.snap_region = f"{lon_min},{lat_min},{width},{height}"
             
-            # Set subset folder from project config
-            self.subset_folder = self.project_dir + '/process/subset'
-            os.makedirs(self.subset_folder, exist_ok=True)
-            
-            print(f"Loaded project config for: {self.project_name}")
-            print(f"AOI bbox: {self.config['aoi_bbox']}")
-            print(f"Polygon: {self.polygon}")
-            print(f"Subset folder: {self.subset_folder}")
-            
         except Exception as e:
             print(f"Warning: Could not load project config for '{self.project_name}': {e}")
             self.config = None
@@ -139,6 +130,10 @@ class ModelTrainer:
         Uses polygon from project config (aoi_bbox) for subsetting.
         Subsets all master and slave data files and saves them to process/subset folder.
         """
+        # Set subset folder from project config
+        self.subset_folder = self.project_dir + '/process/subset'
+        os.makedirs(self.subset_folder, exist_ok=True)
+
         # Check if subset folder is available
         if not self.subset_folder:
             print("No subset folder available. Skipping subset creation.")
@@ -395,8 +390,8 @@ class ModelTrainer:
         else:
             print("Reading data from original data folder")
             # Use project config paths for original data
-            master_folder = self.config['project_definition']['master_folder']
-            slaves_folder = self.config['project_definition']['slaves_folder']
+            master_folder = self.project_dir + '/data/master'
+            slaves_folder = self.project_dir + '/data/slaves'
             
             self.i_mst_files_all = glob.glob(f'{master_folder}/**/*.data/i_*.img', recursive=True)
             self.q_mst_files_all = glob.glob(f'{master_folder}/**/*.data/q_*.img', recursive=True)
@@ -406,6 +401,9 @@ class ModelTrainer:
         self.i_slv_files = self.filter_files_by_date(self.i_slv_files_all, start_date, end_date)
         self.q_slv_files = self.filter_files_by_date(self.q_slv_files_all, start_date, end_date)
 
+        print(self.i_slv_files)
+        print(self.q_slv_files)
+
         I_masters = self.load_envi_data(self.i_mst_files_all)
         Q_masters = self.load_envi_data(self.q_mst_files_all)
         master = I_masters + 1j * Q_masters
@@ -413,6 +411,9 @@ class ModelTrainer:
         I_slaves = self.load_envi_data(self.i_slv_files)
         Q_slaves = self.load_envi_data(self.q_slv_files)
         slaves = I_slaves + 1j * Q_slaves
+
+        print("master shape:", master.shape)
+        print("slaves shape:", slaves.shape)
 
         data = np.concatenate([master, slaves])        # (C, H, W)
         data = np.transpose(data, (1, 2, 0))           # (H, W, C)
