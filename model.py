@@ -417,11 +417,16 @@ class ModelTrainer:
 
         data = np.concatenate([master, slaves])        # (C, H, W)
         data = np.transpose(data, (1, 2, 0))           # (H, W, C)
+        data_amp = np.abs(data)
+        data_amp = self.log_transform(data_amp)
+        data_phase = np.angle(data)
+        data_phase = (data_phase - data_phase.min())/(data_phase.max() - data_phase.min())
+        data = np.stack([data_amp, data_phase], axis=-1)   # (N, H, W, 2)
+        data = np.transpose(data, (0, 2, 1, 3))            # (C, W, H, 2)
+        data = np.transpose(data, (1, 0, 2, 3))            # (N, H, W, 2)
         print("read data shape:", data.shape, "complex?:", np.iscomplexobj(data))
         return data
 
-    # ---------------------------
-    # (Optional) amplitude log-transform (legacy real-valued pipeline)
     # ---------------------------
     def log_transform(self, data):
         _amp = np.abs(data)
@@ -473,6 +478,7 @@ class ModelTrainer:
     def extract_patches(self, img, patch_size=128, stride=64):
         """
         Works on real-valued (H,W,C_real) OR complex (H,W,C).
+        Also supports batch mode: (N, H, W, C_real) or (N, H, W, C).
         If complex is passed, it converts to real channels (I/Q), normalizes across channels,
         and remembers:
           - self.is_complex_mode
@@ -481,56 +487,39 @@ class ModelTrainer:
           - self.tiles_padded_shapes (C_real, H_pad, W_pad)
           - self.orig_hw (H, W)
         Returns:
-          patches: (N, patch_size, patch_size, C_real)
-        """
-        if np.iscomplexobj(img):
-            self.is_complex_mode = True
-            self.orig_C = img.shape[-1]
-            img_channels = self.complex_to_channels(img)   # (H, W, orig_C*2)
-            # store original H/W
-            H, W = img_channels.shape[:2]
-            self.orig_hw = (H, W)
-
-            # compute normalization over the whole image and apply it
-            self.compute_normalization(img_channels)
-            img_real = self.apply_normalization(img_channels)
-        else:
-            self.is_complex_mode = False
-            img_real = img
-            H, W, _ = img_real.shape
-            self.orig_C = img_real.shape[-1]
-            self.orig_hw = (H, W)
-            # For non-complex path we do not auto-normalize here (keeping legacy behavior)
-
-        H, W, C_real = img_real.shape
-
-        pad_H = ((H - patch_size + stride - 1) // stride) * stride + patch_size
-        pad_W = ((W - patch_size + stride - 1) // stride) * stride + patch_size
-
-        pad_img = np.zeros((pad_H, pad_W, C_real), dtype=img_real.dtype)
-        pad_img[:H, :W, :] = img_real
-
-        patches = []
-        for y in range(0, pad_H - patch_size + 1, stride):
-            for x in range(0, pad_W - patch_size + 1, stride):
-                patch = pad_img[y:y+patch_size, x:x+patch_size, :]
-                patches.append(patch)
-
-        patches = np.stack(patches, axis=0)  # (N, ph, pw, C_real)
-
-        # Save metadata for reconstruction / model build
-        self.patch_channels = C_real
-        self.tiles_padded_shapes = (C_real, pad_H, pad_W)
-        return patches, (pad_H, pad_W, C_real)
-
-    def create_patches(self, data):
-        """
-        Wrapper that stores stride and calls extract_patches.
-        'data' can be complex (H,W,C) or real (H,W,C_real).
+          patches: (N_patches, patch_size, patch_size, C_real) where N_patches is total number of patches
         """
         self.stride = int(self.patch_size * (1 - self.ovlp_rate))
-        tiles, _ = self.extract_patches(data, self.patch_size, self.stride)
-        return tiles
+        img_real = img
+        
+        # Handle both single image (H, W, C) and batch (N, H, W, C) cases
+        if img_real.ndim == 3:
+            # Single image: (H, W, C_real)
+            img_real = img_real[np.newaxis, ...]  # Add batch dimension: (1, H, W, C_real)
+            is_single_image = True
+        else:
+            is_single_image = False
+        
+        N_batch, H, W, C_real = img_real.shape
+        pad_H = ((H - self.patch_size + self.stride - 1) // self.stride) * self.stride + self.patch_size
+        pad_W = ((W - self.patch_size + self.stride - 1) // self.stride) * self.stride + self.patch_size
+
+        patches = []
+        # Process each image in the batch
+        for i in range(N_batch):
+            pad_img = np.zeros((pad_H, pad_W, C_real), dtype=img_real.dtype)
+            pad_img[:H, :W, :] = img_real[i]  # Extract single image from batch
+            for y in range(0, pad_H - self.patch_size + 1, self.stride):
+                for x in range(0, pad_W - self.patch_size + 1, self.stride):
+                    patch = pad_img[y:y+self.patch_size, x:x+self.patch_size, :]
+                    patches.append(patch)
+
+        patches = np.stack(patches, axis=0)  # (N_patches, patch_size, patch_size, C_real)
+
+        # Save metadata for reconstruction / model build (use first image's dimensions)
+        self.patch_channels = C_real
+        self.tiles_padded_shapes = (C_real, pad_H, pad_W)
+        return patches
 
     # ---------------------------
     # Train/test sampling (master = Y, slaves = X)
@@ -538,60 +527,23 @@ class ModelTrainer:
     def create_training_samples(self, tiles):
         """
         tiles: (N, ph, pw, C_real)
-        Complex mode:
-          - C_real == 2 * C (I/Q interleaved). We take the first complex channel (master I/Q) as Y (2 channels),
-            and the remaining (C-1) complex channels (each 2 channels) as X.
-          - We then create per-slave samples:
-            X_train: (N*(C-1), ph, pw, 2)  ; one I/Q pair per sample
-            Y_train: (N*(C-1), ph, pw, 2)  ; master repeated to match
-        Non-complex mode (legacy):
-          - master is channel 0, slaves are 1..C-1. We create 1-channel pairs.
+        Split tiles into 80% for training and 20% for testing.
+        Use all training tiles (80%) for X_train/Y_train.
+        Use all test tiles (20%) for X_test/Y_test.
         """
-        N, H, W, C_real = tiles.shape
+        N, H, W, C = tiles.shape
 
-        if self.is_complex_mode:
-            C = self.orig_C
-            assert C_real == 2 * C, f"Expected {2*C} channels (I/Q), got {C_real}"
-
-            # Reshape to (N, H, W, C, 2) → last dim are [I, Q]
-            tiles_pairs = tiles.reshape(N, H, W, C, 2)
-
-            # Master (first complex channel) → (N,H,W,1,2)
-            Y_pairs = tiles_pairs[:, :, :, 0:1, :]
-
-            # Slaves (remaining complex channels) → (N,H,W,C-1,2)
-            X_pairs = tiles_pairs[:, :, :, 1:, :]
-
-            # Split into train/test (keep order)
-            X_train, X_test, Y_train, Y_test = train_test_split(
-                X_pairs, Y_pairs, test_size=0.2, random_state=42, shuffle=False
-            )
-
-            # Now convert from per-tile stacks to per-slave samples
-            # X_train: (N_tr, H, W, C-1, 2) → (N_tr*(C-1), H, W, 2)
-            self.X_train = X_train.transpose(0, 3, 1, 2, 4).reshape(-1, H, W, 2)
-            self.X_test  = X_test.transpose(0, 3, 1, 2, 4).reshape(-1, H, W, 2)
-
-            # Repeat master for each slave
-            self.Y_train = np.repeat(Y_train, repeats=(C-1), axis=0).reshape(-1, H, W, 2)
-            self.Y_test  = np.repeat(Y_test,  repeats=(C-1), axis=0).reshape(-1, H, W, 2)
-
-        else:
-            # Legacy real-valued path: master = channel 0, slaves = 1..C-1 (each 1-channel)
-            C = C_real
-            X = tiles[:, :, :, 1:]       # (N,H,W,C-1)
-            Y = tiles[:, :, :, 0:1]      # (N,H,W,1)
-
-            X_train, X_test, Y_train, Y_test = train_test_split(
-                X, Y, test_size=0.2, random_state=42, shuffle=False
-            )
-
-            # Create per-slave samples: (N*(C-1), H, W, 1)
-            self.X_train = X_train.reshape(-1, H, W, 1)
-            self.X_test  = X_test.reshape(-1, H, W, 1)
-
-            self.Y_train = np.repeat(Y_train, X_train.shape[-1], axis=0).reshape(-1, H, W, 1)
-            self.Y_test  = np.repeat(Y_test,  X_test.shape[-1],  axis=0).reshape(-1, H, W, 1)
+        # Step 1: Split tiles into 80% for training and 20% for testing
+        rate = int(0.8 * N)
+        train_tiles = tiles[:rate, :, :, :]  # 80% of tiles for training
+        self.test_tiles = tiles[rate:, :, :, :]   # 20% of tiles for testing
+        
+        # Step 2: Use all training tiles for training, and test_tiles for testing
+        # Use the same tiles for both X and Y (no master/slave separation)
+        self.X_train = train_tiles  # (N_train, H, W, C)
+        self.Y_train = train_tiles  # (N_train, H, W, C)
+        self.X_test = self.test_tiles  # (N_test, H, W, C)
+        self.Y_test = self.test_tiles  # (N_test, H, W, C)
 
         print("Training samples:")
         print("   X_train:", self.X_train.shape)
@@ -614,11 +566,10 @@ class ModelTrainer:
         self.model = Sequential([
             Input(shape=(self.patch_size, self.patch_size, in_ch)),
             Conv2D(64, (3, 3), activation='relu', padding='same'),
-            Dropout(0.2),
             Conv2D(64, (3, 3), activation='relu', padding='same'),
-            Dropout(0.2),
+            Dropout(0.1),
             Conv2D(64, (3, 3), activation='relu', padding='same'),
-            Dropout(0.2),
+            Dropout(0.1),
             Conv2D(32, (3, 3), activation='relu', padding='same'),
             Conv2D(out_ch, (3, 3), activation='linear', padding='same')
         ])
