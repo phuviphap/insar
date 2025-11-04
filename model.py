@@ -316,8 +316,15 @@ class ModelTrainer:
         """
         Loads data from a list of ENVI format files using rasterio.
         Returns (N_files, H, W) float array.
+        Handles cases where images may have different widths by cropping to minimum common size.
         """
+        if not file_list:
+            return np.array([])
+        
         data_arrays = []
+        shapes = []
+        
+        # First pass: load all data and collect shapes
         for file_path in file_list:
             with rasterio.open(file_path) as src:
                 data = src.read(1)
@@ -325,7 +332,29 @@ class ModelTrainer:
                 data = np.flip(np.flip(data, axis=1), axis=0)
                 data = np.flip(data, axis=0)
                 data_arrays.append(data)
-        return np.array(data_arrays)
+                shapes.append(data.shape)
+        
+        # Check if all shapes are the same
+        first_shape = shapes[0]
+        all_same_shape = all(s == first_shape for s in shapes)
+        
+        if all_same_shape:
+            # All images have the same shape, can directly stack
+            return np.array(data_arrays)
+        else:
+            # Images have different shapes, crop to minimum common size
+            print(f"Warning: Images have different shapes. Shapes found: {shapes}")
+            min_height = min(s[0] for s in shapes)
+            min_width = min(s[1] for s in shapes)
+            print(f"Cropping all images to common size: ({min_height}, {min_width})")
+            
+            # Crop all arrays to minimum size
+            cropped_arrays = []
+            for data in data_arrays:
+                cropped = data[:min_height, :min_width]
+                cropped_arrays.append(cropped)
+            
+            return np.array(cropped_arrays)
 
     def extract_date_from_path(self, path):
         match = re.search(r'(\d{8})', path)
@@ -420,13 +449,18 @@ class ModelTrainer:
         data_amp = np.abs(data)
         data_amp = self.log_transform(data_amp)
         data_phase = np.angle(data)
-        data_phase = (data_phase - data_phase.min())/(data_phase.max() - data_phase.min())
+        # Store phase normalization bounds for inverse transform after prediction
+        self.min_phase = float(data_phase.min())
+        self.max_phase = float(data_phase.max())
+        data_phase = (data_phase - self.min_phase)/(self.max_phase - self.min_phase + 1e-8)
         data = np.stack([data_amp, data_phase], axis=-1)   # (N, H, W, 2)
         data = np.transpose(data, (0, 2, 1, 3))            # (C, W, H, 2)
         data = np.transpose(data, (1, 0, 2, 3))            # (N, H, W, 2)
         print("read data shape:", data.shape, "complex?:", np.iscomplexobj(data))
         return data
 
+    # ---------------------------
+    # (Optional) amplitude log-transform (legacy real-valued pipeline)
     # ---------------------------
     def log_transform(self, data):
         _amp = np.abs(data)
@@ -519,6 +553,12 @@ class ModelTrainer:
         # Save metadata for reconstruction / model build (use first image's dimensions)
         self.patch_channels = C_real
         self.tiles_padded_shapes = (C_real, pad_H, pad_W)
+        self.orig_hw = (H, W)
+        # Track batch reconstruction info
+        num_patches_y = (pad_H - self.patch_size) // self.stride + 1
+        num_patches_x = (pad_W - self.patch_size) // self.stride + 1
+        self.num_images = N_batch
+        self.patches_per_image = num_patches_y * num_patches_x
         return patches
 
     # ---------------------------
@@ -594,65 +634,20 @@ class ModelTrainer:
         self.model.save(self.control['model_path'])
 
     # ---------------------------
-    # Prediction (returns per-tile per-channel I/Q predictions)
+    # Prediction (real-valued path only)
     # ---------------------------
-    def predict(self, tiles):
+    def predict(self, tiles=None):
         """
-        tiles: (N, ph, pw, C_real)  — the same patch tensor produced by create_patches().
-        For complex mode:
-          - tiles are reshaped to (N, ph, pw, C, 2)
-          - model predicts ONLY slave outputs (I/Q), excluding master since it's the reference.
-          - We build preds_pairs shape (N, ph, pw, C-1, 2) containing only predicted slaves.
-          - We save flattened preds_flat = preds_pairs.reshape(N, ph, pw, (C-1)*2) for backward compatibility.
-        Returns:
-          preds_pairs (N, ph, pw, C-1, 2) - only slaves, master excluded
+        Unified prediction:
+          - If tiles is provided (N, ph, pw, C), predict on tiles.
+          - Else, predict on ALL created samples (X_train + X_test). Requires create_training_samples.
         """
         if self.control.get('model_path') and os.path.exists(self.control['model_path']):
             self.model = tensorflow.keras.models.load_model(self.control['model_path'], compile=False)
 
-        if self.is_complex_mode:
-            N, ph, pw, C_real = tiles.shape
-            C = self.orig_C
-            assert C_real == 2 * C
-            tiles_pairs = tiles.reshape(N, ph, pw, C, 2)  # (N, ph, pw, C, 2)
-
-            # Only predict slaves (exclude master since it's the reference)
-            slaves = tiles_pairs[..., 1:, :]  # (N, ph, pw, C-1, 2)
-            X_in = slaves.transpose(0, 3, 1, 2, 4).reshape(-1, ph, pw, 2)  # (N*(C-1), ph, pw, 2)
-            print("Predict (complex) on slaves only (excluding master):", X_in.shape)
-
-            Y_pred_per_slave = self.model.predict(X_in, batch_size=self.batch_size, verbose=1)  # (N*(C-1), ph, pw, 2)
-
-            # reshape back to (N, ph, pw, C-1, 2) - this is our final prediction output
-            preds_pairs = Y_pred_per_slave.reshape(N, (C - 1), ph, pw, 2).transpose(0, 2, 3, 1, 4)
-
-            # For backward compatibility, create flattened version as (N, ph, pw, (C-1)*2)
-            preds_flat = preds_pairs.reshape(N, ph, pw, (C - 1) * 2)
-
-            # save flattened preds (backwards compatible)
-            preds_dir = f'{self.project_dir}/data/preds'
-            os.makedirs(preds_dir, exist_ok=True)
-            pred_name = os.path.join(
-                preds_dir,
-                f'preds_{os.path.split(self.control.get("model_path",""))[1].split(".")[0]}_{datetime.now().strftime("%Y%m%d_%H%M%S")}_flat.npy'
-            )
-            np.save(pred_name, preds_flat)
-            self.control['pred_path'] = pred_name
-            # Update the JSON file with the new prediction path
-            self.update_json()
-            print("Saved flattened predictions:", pred_name)
-
-            # also save structured preds (optional, easier debugging)
-            pred_struct_name = pred_name.replace("_flat.npy", "_pairs.npy")
-            np.save(pred_struct_name, preds_pairs)
-            print("Saved structured (pairs) predictions:", pred_struct_name)
-
-            return preds_pairs
-
-        else:
-            # Legacy path (single band)
-            print("Predict (real) on:", tiles.shape)
-            preds = self.model.predict(tiles, batch_size=self.batch_size, verbose=1)  # (N, ph, pw, 1)
+        if tiles is not None:
+            print("Predict on tiles:", tiles.shape)
+            preds = self.model.predict(tiles, batch_size=self.batch_size, verbose=1)
             preds_dir = f'{self.project_dir}/data/preds'
             os.makedirs(preds_dir, exist_ok=True)
             pred_name = os.path.join(
@@ -661,7 +656,6 @@ class ModelTrainer:
             )
             np.save(pred_name, preds)
             self.control['pred_path'] = pred_name
-            # Update the JSON file with the new prediction path
             self.update_json()
             print("Saved predictions:", pred_name)
             return preds
@@ -692,125 +686,85 @@ class ModelTrainer:
 
     def merge_patches(self):
         """
-        Loads saved structured predictions (N, ph, pw, C, 2) and stitches them back to full image:
-          - Complex mode: loads _pairs.npy -> reshape to (N, ph, pw, C*2) -> reconstruct (H,W,C*2) -> inverse-normalize -> save as (H_orig, W_orig, C*2)
-          - Real mode:    preds are (N, ph, pw, 1)  -> reconstruct (H,W,1)
-        Saves merged output and returns it.
+        Load saved predictions (N_total_patches, ph, pw, C) and stitch back to full image(s).
+        Uses metadata saved by extract_patches: tiles_padded_shapes, orig_hw,
+        num_images, patches_per_image.
         """
         if not self.control.get('pred_path'):
             print("No prediction path found. Run prediction first.")
             return None
 
-        if self.is_complex_mode:
-            # Load the structured pairs file instead of flattened
-            pairs_path = self.control['pred_path'].replace("_flat.npy", "_pairs.npy")
-            if not os.path.exists(pairs_path):
-                print(f"Pairs file not found: {pairs_path}. Using flattened predictions instead.")
-                preds_pairs = np.load(self.control['pred_path'])  # fallback to flat
-                print("Loaded flattened preds shape:", preds_pairs.shape)
-                # Try to infer C_slaves and reshape back to (N, ph, pw, C_slaves, 2) if possible
-                N, ph, pw, C_slaves_times_2 = preds_pairs.shape
-                if C_slaves_times_2 % 2 == 0:
-                    C_slaves = C_slaves_times_2 // 2
-                    preds_pairs = preds_pairs.reshape(N, ph, pw, C_slaves, 2)
-                    print("Reshaped flattened preds back to pairs format:", preds_pairs.shape)
-                else:
-                    raise ValueError(f"Cannot reshape flattened preds with {C_slaves_times_2} channels to (C_slaves, 2) format")
-            else:
-                preds_pairs = np.load(pairs_path)  # (N, ph, pw, C-1, 2) - slaves only
-                print("Loaded pairs preds shape:", preds_pairs.shape)
-
-            # Keep the pairs structure for separate reconstruction per slave image
-            N, ph, pw, C_slaves, _ = preds_pairs.shape
-            print(f"Will reconstruct {C_slaves} slave images separately, each with 2 bands (master excluded)")
-        else:
-            preds_pairs = np.load(self.control['pred_path'])  # flattened preds: (N, ph, pw, channels)
-            print("Loaded preds shape:", preds_pairs.shape)
+        preds_pairs = np.load(self.control['pred_path'])
+        print("Loaded preds shape:", preds_pairs.shape)
 
         # Reconstruct directly in channels-last order
         # tiles_padded_shapes stored as (C_real, H_pad, W_pad)
         C_real, H_pad, W_pad = self.tiles_padded_shapes
         H_orig, W_orig = self.orig_hw if self.orig_hw is not None else (H_pad, W_pad)
 
-        if self.is_complex_mode:
-            # Reconstruct each slave image separately (master excluded)
-            N, ph, pw, C_slaves, _ = preds_pairs.shape
-            reconstructed_images = []
+        # Support batched inputs from extract_patches
+        channels_out = preds_pairs.shape[-1]
+        if hasattr(self, 'num_images') and hasattr(self, 'patches_per_image') and self.num_images is not None and self.patches_per_image is not None:
+            N_total = preds_pairs.shape[0]
+            expected = self.num_images * self.patches_per_image
+            if N_total != expected:
+                raise ValueError(f"Pred patches {N_total} != expected {expected} (= {self.num_images} * {self.patches_per_image})")
 
-            for c in range(C_slaves):
-                # Extract patches for this slave image: (N, ph, pw, 2)
-                image_patches = preds_pairs[:, :, :, c, :]  # (N, ph, pw, 2)
-
-                # Reconstruct spatial dimensions for this slave image
-                image_shape = (H_pad, W_pad, 2)  # 2 bands (I/Q)
-                reconstructed_image = self.reconstruct_from_patches_numpy(
-                    patches=image_patches,
+            images = []
+            for i in range(self.num_images):
+                s = i * self.patches_per_image
+                e = (i + 1) * self.patches_per_image
+                img_patches = preds_pairs[s:e, ...]
+                image_shape = (H_pad, W_pad, channels_out)
+                img_rec = self.reconstruct_from_patches_numpy(
+                    patches=img_patches,
                     image_shape=image_shape,
                     patch_size=self.patch_size,
                     stride=self.stride
-                )  # (H_pad, W_pad, 2)
-
-                # Crop to original shape
-                reconstructed_image = reconstructed_image[:H_orig, :W_orig, :]
-                reconstructed_images.append(reconstructed_image)
-
-            # Stack all slave images: (C_slaves, H_orig, W_orig, 2)
-            reconstructed = np.stack(reconstructed_images, axis=0)
-            print("Merged slaves (C_slaves, H_orig, W_orig, 2):", reconstructed.shape)
+                )
+                img_rec = img_rec[:H_orig, :W_orig, :]
+                images.append(img_rec)
+            reconstructed = np.stack(images, axis=0)  # (N_images, H, W, C)
+            print("Merged batched images shape:", reconstructed.shape)
         else:
-            # Original logic for non-complex mode
-            # image_shape for reconstruction expects (H_pad, W_pad, channels_out)
-            image_shape = (H_pad, W_pad, preds_pairs.shape[-1])
+            # Single-image fallback
+            image_shape = (H_pad, W_pad, channels_out)
             reconstructed = self.reconstruct_from_patches_numpy(
                 patches=preds_pairs,
                 image_shape=image_shape,
                 patch_size=self.patch_size,
                 stride=self.stride
-            )  # (H_pad, W_pad, C_out)
-
-            # Crop to original shape
+            )
             reconstructed = reconstructed[:H_orig, :W_orig, :]
             print("Merged (H_orig,W_orig,C_out):", reconstructed.shape)
 
-        if self.is_complex_mode:
-            # We have C images each with I/Q components: (C, H, W, 2)
-            if self.norm_min is None or self.norm_max is None:
-                raise RuntimeError("Normalization parameters missing — did you run create_patches with complex data?")
-
-            # Denormalize each slave image separately (skip master, start from index 1)
-            C_slaves, H, W, _ = reconstructed.shape
-            reconstructed_denorm_images = []
-
-            for c in range(C_slaves):
-                # Extract normalization parameters for this slave image (skip master, so indices 2,3 for c=0; 4,5 for c=1; etc.)
-                slave_idx = c + 1  # slaves start from index 1 (after master at index 0)
-                img_norm_min = self.norm_min[2*slave_idx:2*slave_idx+2]  # (2,)
-                img_norm_max = self.norm_max[2*slave_idx:2*slave_idx+2]  # (2,)
-
-                # Denormalize this slave image: (H, W, 2)
-                image = reconstructed[c]  # (H, W, 2)
-                image_denorm = (image * (img_norm_max.reshape((1, 1, -1)) - img_norm_min.reshape((1, 1, -1)))) + img_norm_min.reshape((1, 1, -1))
-                reconstructed_denorm_images.append(image_denorm)
-
-            # Stack back: (C_slaves, H, W, 2)
-            reconstructed_denorm = np.stack(reconstructed_denorm_images, axis=0)
-
-            # Save the denormalized result with shape (C, H_orig, W_orig, 2)
-            out_name = self.control['pred_path'].replace("preds_", "merged_").replace("_flat.npy", "_merged.npy")
-            np.save(out_name, reconstructed_denorm)
-            self.control['merged_path'] = out_name
-            # Update the JSON file with the new merged path
-            self.update_json()
-            print(f"Merged image saved: {out_name} shape: {reconstructed_denorm.shape}")
-            return reconstructed_denorm
+        # Inverse normalization back to real-value scales for amplitude and phase
+        # Expect channel order: [amp_norm, phase_norm]
+        if reconstructed.ndim == 4:
+            # Batched images: (N_images, H, W, 2)
+            amp_norm = reconstructed[..., 0]
+            phase_norm = reconstructed[..., 1]
+            # amplitude: inverse min-max in log domain then exp()-1
+            amp_log = amp_norm * (self.max_amp_log - self.min_amp_log) + self.min_amp_log
+            amp_real = np.exp(amp_log) - 1.0
+            # phase: inverse min-max
+            phase_real = phase_norm * (self.max_phase - self.min_phase) + self.min_phase
+            reconstructed = np.stack([amp_real, phase_real], axis=-1)
         else:
-            out_name = self.control['pred_path'].replace("preds_", "merged_").replace(".npy", "_merged.npy")
-            np.save(out_name, reconstructed)
-            self.control['merged_path'] = out_name
-            # Update the JSON file with the new merged path
-            self.update_json()
-            print(f"Merged image saved: {out_name} shape: {reconstructed.shape}")
-            return reconstructed
+            # Single image: (H, W, 2)
+            amp_norm = reconstructed[..., 0]
+            phase_norm = reconstructed[..., 1]
+            amp_log = amp_norm * (self.max_amp_log - self.min_amp_log) + self.min_amp_log
+            amp_real = np.exp(amp_log) - 1.0
+            phase_real = phase_norm * (self.max_phase - self.min_phase) + self.min_phase
+            reconstructed = np.stack([amp_real, phase_real], axis=-1)
+
+        out_name = self.control['pred_path'].replace("preds_", "merged_").replace(".npy", "_merged.npy")
+        np.save(out_name, reconstructed)
+        self.control['merged_path'] = out_name
+        self.update_json()
+        print(f"Merged image saved: {out_name} shape: {reconstructed.shape}")
+        return reconstructed
 
     def save_data(self):
         """
@@ -1043,28 +997,13 @@ if __name__ == "__main__":
     print("Reading data...")
     if model_trainer.control.get('read_data', False):
         data = model_trainer.reading_data()
-    print("-"*50)
-
-    # If data is complex, use I/Q pipeline (skip amplitude log_transform)
-    if np.iscomplexobj(locals().get('data', np.zeros((1,1,1)))):
-        print("Complex-valued data detected => using I/Q pipeline.")
-        amp = None
-        model_trainer.is_complex_mode = True
-    else:
-        model_trainer.is_complex_mode = False
-        print("Real-valued data detected.")
-        if model_trainer.control.get('log_transform', False):
-            print("-"*50)
-            print("Log transforming data...")
-            amp = model_trainer.log_transform(data)
-        else:
-            amp = data
+        print(f"Data shape: {data.shape}")
+        print("-"*50)
 
     print("-"*50)
     print("Creating patches...")
     if model_trainer.control.get('create_patches', False):
-        to_patch = data if model_trainer.is_complex_mode else amp
-        tiles = model_trainer.create_patches(to_patch)
+        tiles = model_trainer.extract_patches(data)
         print("Tiles shape:", tiles.shape)
     print("-"*50)
 
@@ -1086,7 +1025,6 @@ if __name__ == "__main__":
     print("Predicting...")
     if model_trainer.control.get('predict', False):
         preds = model_trainer.predict(tiles)
-        # returns preds_pairs shape (N, ph, pw, C, 2) in complex-mode
     print("-"*50)
 
     print("Merging patches...")
