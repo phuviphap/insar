@@ -949,12 +949,20 @@ class StaMPSEXE:
         
         # Generate unique PS codes
         interpolated_data["CODE"] = [f"PS_{i}" for i in range(len(interpolated_data))]
+        interpolated_data.to_csv(f'{csv_filename.replace('_cr.csv', '_decomposed.csv')}', index=False)
 
         # Update VLOS column with the new VLOS values
         print("   -> Extracting time-series components...")
         season_df = self.extract_seasonal(interpolated_data)
         print("   -> Updating time-series...")
         interpolated_data = self.update_ts_auto(interpolated_data, season_df, residual_threshold=0.5, master_date_str=os.path.basename(self.current_result_base).split('_')[1])
+        # Re-subtract the first date column (re-reference) for all D* columns
+        d_cols = [c for c in interpolated_data.columns if isinstance(c, str) and c.startswith('D')]
+        if d_cols:
+            first_col = sorted(d_cols, key=lambda x: int(x[1:]))[0]
+            first_vals = interpolated_data[first_col].values
+            for c in d_cols:
+                interpolated_data[c] = interpolated_data[c] - first_vals
         
         del gis_data
         del gdf
