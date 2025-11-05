@@ -949,7 +949,7 @@ class StaMPSEXE:
         
         # Generate unique PS codes
         interpolated_data["CODE"] = [f"PS_{i}" for i in range(len(interpolated_data))]
-        interpolated_data.to_csv(f'{csv_filename.replace('_cr.csv', '_decomposed.csv')}', index=False)
+        interpolated_data.to_csv(f'{csv_filename.replace('_cr.csv', '_interpolated.csv')}', index=False)
 
         # Update VLOS column with the new VLOS values
         print("   -> Extracting time-series components...")
