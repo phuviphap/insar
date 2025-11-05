@@ -17,14 +17,14 @@ import warnings
 import numpy as np
 import rasterio
 import tensorflow
-from keras.layers import Input
 from rasterio.errors import NotGeoreferencedWarning
-from skimage.util import view_as_windows
-from sklearn.model_selection import train_test_split
-from tensorflow.keras.callbacks import EarlyStopping
-from tensorflow.keras.layers import Conv2D, Dropout
-from tensorflow.keras.models import Sequential
+from tensorflow.keras.layers import (
+            Input, Conv2D, BatchNormalization, LeakyReLU, Dropout
+        )
+from tensorflow.keras.models import Model
 from tensorflow.keras.optimizers import Adam
+from tensorflow.keras.callbacks import EarlyStopping
+from tensorflow.keras.layers import Subtract
 
 from config.parser import ConfigParser
 
@@ -596,27 +596,61 @@ class ModelTrainer:
     # ---------------------------
     def model_building(self):
         """
-        Build a simple CNN with input channels driven by prepared training tensors:
-          - complex mode: in_ch = 2  (I/Q per sample)
-          - real legacy:  in_ch = 1  (single band)
-        Output channels follow Y_train shape (so model outputs 2 channels for I/Q).
+        Build an optimized Noise2Noise CNN model for InSAR amplitude+phase or I/Q data.
+        - Supports 1 or 2 input channels.
+        - Uses residual learning: predicts noise and subtracts it from the input.
+        - Deeper and more stable with BatchNorm + LeakyReLU.
+        - Tuned for small 64x64 patches.
         """
         in_ch = int(self.X_train.shape[-1])
         out_ch = int(self.Y_train.shape[-1])
-        self.model = Sequential([
-            Input(shape=(self.patch_size, self.patch_size, in_ch)),
-            Conv2D(64, (3, 3), activation='relu', padding='same'),
-            Conv2D(64, (3, 3), activation='relu', padding='same'),
-            Dropout(0.1),
-            Conv2D(64, (3, 3), activation='relu', padding='same'),
-            Dropout(0.1),
-            Conv2D(32, (3, 3), activation='relu', padding='same'),
-            Conv2D(out_ch, (3, 3), activation='linear', padding='same')
-        ])
-        self.model.compile(optimizer=Adam(self.learning_rate), loss='mse')
+
+        inp = Input(shape=(self.patch_size, self.patch_size, in_ch))
+
+        # ===== Encoder-like convolution stack =====
+        x = Conv2D(64, (3, 3), padding='same')(inp)
+        x = BatchNormalization()(x)
+        x = LeakyReLU(alpha=0.1)(x)
+        x = Conv2D(64, (3, 3), padding='same')(x)
+        x = BatchNormalization()(x)
+        x = LeakyReLU(alpha=0.1)(x)
+        x = Dropout(0.1)(x)
+
+        x = Conv2D(128, (3, 3), padding='same')(x)
+        x = BatchNormalization()(x)
+        x = LeakyReLU(alpha=0.1)(x)
+        x = Dropout(0.1)(x)
+
+        x = Conv2D(64, (3, 3), padding='same')(x)
+        x = BatchNormalization()(x)
+        x = LeakyReLU(alpha=0.1)(x)
+
+        x = Conv2D(32, (3, 3), padding='same')(x)
+        x = BatchNormalization()(x)
+        x = LeakyReLU(alpha=0.1)(x)
+
+        # ===== Predict residual noise =====
+        noise_pred = Conv2D(out_ch, (3, 3), activation='linear', padding='same')(x)
+
+        # ===== Residual learning: denoised = input - noise_pred =====
+        out = Subtract()([inp, noise_pred])
+
+        self.model = Model(inputs=inp, outputs=out, name="Noise2Noise_InSAR")
+
+        # ===== Compile =====
+        self.model.compile(
+            optimizer=Adam(self.learning_rate),
+            loss='mse',
+            metrics=['mae']
+        )
+
         self.model.summary()
+
+        # ===== Early stopping =====
         self.early_stop = EarlyStopping(
-            monitor='loss', patience=self.patience, restore_best_weights=self.restore_best_weights
+            monitor='val_loss',
+            patience=self.patience,
+            restore_best_weights=self.restore_best_weights
         )
 
     def training(self):
@@ -768,127 +802,123 @@ class ModelTrainer:
 
     def save_data(self):
         """
-        Save the merged data back to original I and Q format using the original file paths.
-        Loads the merged data (H, W, C*2) and splits it back into separate I and Q files
-        using the exact same filenames and paths that were loaded during reading_data().
+        Save the merged slave data (exclude master) back to original I and Q format using the original file paths.
+        Loads the merged data (N, H, W, 2) where the first image is the master (should be excluded),
+        and splits the rest (slaves) into separate I and Q files using the same filenames as in reading_data().
         """
         if not self.control.get('merged_path'):
             print("No merged data path found. Run merge_patches first.")
             return None
-            
+
         if not self.is_complex_mode:
             print("save_data is only implemented for complex mode.")
             return None
-            
+
         # Check if we have the original file paths stored
-        if not hasattr(self, 'i_mst_files_all') or not hasattr(self, 'q_mst_files_all'):
+        if not hasattr(self, 'i_slv_files') or not hasattr(self, 'q_slv_files'):
             print("Original file paths not found. Make sure to run reading_data() first.")
             return None
-            
-        # Load the merged data (C, H, W, 2)
+
+        # Load the merged data (N, H, W, 2) where N is 1 (master) + number of slave images
         merged_data = np.load(self.control['merged_path'])
         print(f"Loaded merged data shape: {merged_data.shape}")
 
-        C_slaves, H, W, _ = merged_data.shape  # number of slave images (master excluded)
+        # Check shape
+        if merged_data.ndim != 4 or merged_data.shape[-1] != 2:
+            print("Merged data must have shape (N, H, W, 2) where N=1+number of slave images.")
+            return None
 
-        # Extract I and Q components - already in (C_slaves, H, W) format
-        I_data = merged_data[..., 0]  # (C_slaves, H, W) - slave I components
-        Q_data = merged_data[..., 1]  # (C_slaves, H, W) - slave Q components
+        N_total, H, W, C2 = merged_data.shape
+        if C2 != 2:
+            print("Last dimension of merged data must be 2 (I and Q channels).")
+            return None
+
+        # Exclude master: slaves start at index 1
+        slave_data = merged_data[1:]
+        num_slaves = slave_data.shape[0]
+
+        # Extract I and Q components of slaves (num_slaves, H, W)
+        amp_data = slave_data[..., 0]
+        phase_data = slave_data[..., 1]
+
+        I_data = amp_data * np.cos(phase_data)
+        Q_data = amp_data * np.sin(phase_data)
 
         saved_files = []
 
         # Prepare slave file lists only (exclude master since it's not predicted)
         all_i_files = self.i_slv_files
         all_q_files = self.q_slv_files
-        
-        print(f"Saving to {len(all_i_files)} I files and {len(all_q_files)} Q files")
-        
-        # Save each slave image back to its original file location
-        for c in range(C_slaves):
+
+        print(f"Saving to {len(all_i_files)} I files and {len(all_q_files)} Q files for {num_slaves} slaves.")
+
+        for c in range(num_slaves):
             if c >= len(all_i_files) or c >= len(all_q_files):
                 print(f"Warning: Not enough original files for slave image {c}")
                 continue
-                
-            # Get original file paths
+
             original_i_path = all_i_files[c]
             original_q_path = all_q_files[c]
-            
-            # Prepare data for saving (flip back to match original ENVI format)
+
             i_data = I_data[c]  # (H, W)
             q_data = Q_data[c]  # (H, W)
-            
-            # Apply the reverse flipping that was done during loading
-            i_data = np.flip(i_data, axis=0)
-            i_data = np.flip(np.flip(i_data, axis=1), axis=0)
-            
-            q_data = np.flip(q_data, axis=0)
-            q_data = np.flip(np.flip(q_data, axis=1), axis=0)
-            
-            # Use original paths to overwrite the original data
+
             i_output_path = original_i_path
             q_output_path = original_q_path
-            
+
             # Ensure output directories exist
             os.makedirs(os.path.dirname(i_output_path), exist_ok=True)
             os.makedirs(os.path.dirname(q_output_path), exist_ok=True)
-            
-            # Save as ENVI format using rasterio with proper metadata
+
             try:
                 # Read original metadata to preserve ENVI format parameters
                 original_i_hdr_path = original_i_path.replace('.img', '.hdr')
                 original_q_hdr_path = original_q_path.replace('.img', '.hdr')
-                
-                # Get metadata from original files if they exist
+
                 i_meta = self._get_envi_metadata(original_i_path, original_i_hdr_path)
                 q_meta = self._get_envi_metadata(original_q_path, original_q_hdr_path)
-                
-                # Update metadata for processed data
+
                 i_meta.update({
                     'height': i_data.shape[0],
                     'width': i_data.shape[1],
                     'dtype': i_data.dtype
                 })
                 q_meta.update({
-                    'height': q_data.shape[0], 
+                    'height': q_data.shape[0],
                     'width': q_data.shape[1],
                     'dtype': q_data.dtype
                 })
-                
-                # Save I component with metadata
+
                 with rasterio.open(i_output_path, 'w', **i_meta) as dst:
                     dst.write(i_data, 1)
-                
-                # Save Q component with metadata
                 with rasterio.open(q_output_path, 'w', **q_meta) as dst:
                     dst.write(q_data, 1)
-                
-                # Copy and update header files with proper band names
+
                 self._copy_and_update_header_simple(original_i_path, i_output_path)
                 self._copy_and_update_header_simple(original_q_path, q_output_path)
-                    
+
                 saved_files.extend([i_output_path, q_output_path])
-                print(f"Saved complex image {c}:")
+                print(f"Saved complex slave image {c}:")
                 print(f"  I: {os.path.basename(i_output_path)}")
                 print(f"  Q: {os.path.basename(q_output_path)}")
-                
+
             except Exception as e:
-                print(f"Error saving complex image {c} as ENVI: {e}")
+                print(f"Error saving complex slave image {c} as ENVI: {e}")
                 # Fallback to numpy save
                 i_npy_path = i_output_path.replace('.img', '.npy')
                 q_npy_path = q_output_path.replace('.img', '.npy')
                 np.save(i_npy_path, i_data)
                 np.save(q_npy_path, q_data)
                 saved_files.extend([i_npy_path, q_npy_path])
-                print(f"Saved complex image {c} as numpy:")
+                print(f"Saved complex slave image {c} as numpy:")
                 print(f"  I: {os.path.basename(i_npy_path)}")
                 print(f"  Q: {os.path.basename(q_npy_path)}")
-        
-        # Update control with saved file paths
+
         self.control['saved_files'] = saved_files
-        
+
         print(f"Total files saved: {len(saved_files)}")
-        print("Original files have been overwritten with processed data")
-        
+        print("Original slave files have been overwritten with processed data")
+
         return saved_files
 
     def _get_envi_metadata(self, img_path, hdr_path):
