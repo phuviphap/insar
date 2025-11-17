@@ -1604,25 +1604,59 @@ class StaMPSStep:
         ps_max = np.zeros((n_ps, 1))
 
         if n_ps != 0 and no_weed_noisy == False:
-            
-            # Assume xy_weed is a NumPy array of shape (n_points, 3)
-            # xy_weed is a (n, 3) numpy array; use columns 1 and 2 like MATLAB
-            points = xy_weed[:, 1:3]  # corresponds to xy_weed(:,2:3) in MATLAB
+            try:
+                base_dir = self.config["processing_parameters"]["current_result"]
+                if not 'process' in base_dir:
+                    base_dir += '/process' 
+                nodename = os.path.join(base_dir, self.patch_dir, 'step4', 'psweed.1.node')
+                # Write .node file, matching MATLAB 1-based and float output
+                with open(nodename, 'w') as fid:
+                    fid.write(f"{n_ps} 2 0 0\n")
+                    for i in range(n_ps):
+                        # MATLAB uses 1-based indexing and writes as floats.
+                        fid.write(f"{i} {xy_weed[i, 1]:.7f} {xy_weed[i, 2]:.7f}\n")
+                # Call triangle; save log in triangle_weed.log (match ps_weed.m logic)
+                triangle_log = os.path.join(base_dir, self.patch_dir, 'step4', 'triangle_weed.log')
+                ret = os.system(f"triangle -e {nodename} > {triangle_log}")
+                if ret != 0:
+                    raise RuntimeError("triangle command failed")
+                # Read .edge file (step4/psweed.2.edge)
+                edge_fname = os.path.join(base_dir, self.patch_dir, 'step4', 'psweed.2.edge')
+                with open(edge_fname, 'r') as fid:
+                    header = fid.readline()
+                    header_vals = [int(val) for val in header.strip().split()]
+                    N = header_vals[0]
+                    edgs = []
+                    for _ in range(N):
+                        parts = fid.readline().strip().split()
+                        # MATLAB code: edgs(i,:)=str2num(fgetl(fid));
+                        edgs.append([int(x) for x in parts])
+                edgs = np.array(edgs)
+                # Select columns 1 and 2 from MATLAB (2:3 zero-based = 1:3 in Python)
+                edgs = edgs[:, 1:3]
+                n_edge = edgs.shape[0]
+                if n_edge != N:
+                    raise RuntimeError('missing lines in psweed.2.edge')
+            except:
+                pass
+                # Assume xy_weed is a NumPy array of shape (n_points, 3)
+                # xy_weed is a (n, 3) numpy array; use columns 1 and 2 like MATLAB
+                points = xy_weed[:, 1:3]  # corresponds to xy_weed(:,2:3) in MATLAB
 
-            # Perform Delaunay triangulation using scipy (triangle package doesn't directly expose delaunay)
-            delaunay = Delaunay(points)
-            triangles = delaunay.simplices  # shape (n_tri, 3), indices of triangle vertices
+                # Perform Delaunay triangulation using scipy (triangle package doesn't directly expose delaunay)
+                delaunay = Delaunay(points)
+                triangles = delaunay.simplices  # shape (n_tri, 3), indices of triangle vertices
 
-            # Now extract edges from triangles
-            edges = set()
-            for tri in triangles:
-                edges.update([
-                    tuple(sorted((tri[0], tri[1]))),
-                    tuple(sorted((tri[1], tri[2]))),
-                    tuple(sorted((tri[2], tri[0])))
-                ])
+                # Now extract edges from triangles
+                edges = set()
+                for tri in triangles:
+                    edges.update([
+                        tuple(sorted((tri[0], tri[1]))),
+                        tuple(sorted((tri[1], tri[2]))),
+                        tuple(sorted((tri[2], tri[0])))
+                    ])
 
-            edgs = np.array(list(edges))  # convert set to numpy array
+                edgs = np.array(list(edges))  # convert set to numpy array
 
             n_edge = edgs.shape[0]
             # Calculate phase for weeded points with proper array shapes
@@ -3030,6 +3064,24 @@ class StaMPSStep:
         if predef_flag == 'y':
             ph_uw_predef_all = np.zeros_like(ph_in_predef, dtype=float)  # <<< CHANGED
 
+        # Pre-compute grid indices as integers for vectorized operations (if grid_size != 0)
+        if options['grid_size'] != 0:
+            grid_r = (grid_ij[:, 0] - 1).astype(int)
+            grid_c = (grid_ij[:, 1] - 1).astype(int)
+        else:
+            # For direct mapping case, pre-compute indices
+            grid_r = (xy_in[:, 1].astype(int) - 1) * n_i
+            grid_c = xy_in[:, 2].astype(int)
+
+        # Load PS2 data once if needed (moved outside loop for performance)
+        if options['goldfilt_flag'].lower() == 'y' or options['lowfilt_flag'].lower() == 'y':
+            ps2_file = os.path.join(self.config["processing_parameters"]["current_result"], 
+                                  self.patch_dir, 'step4/ps2.mat')
+            ps2 = sio.loadmat(ps2_file)
+            lons = ps2['lonlat'][:,0]
+            lats = ps2['lonlat'][:,1]
+            ps2_loaded = True
+
         for i1 in tqdm(range(n_ifg), desc="      -> Processing interferograms"):
             if np.isrealobj(ph_in):
                 ph_this = np.exp(1j * ph_in[:, i1])
@@ -3043,36 +3095,32 @@ class StaMPSStep:
 
             ph_grid.fill(0)
             if options['grid_size'] == 0:
-                # direct mapping case
-                ph_grid[(xy_in[:, 1].astype(int)-1)*n_i, xy_in[:, 2].astype(int)] = ph_this
+                # direct mapping case - vectorized assignment
+                ph_grid[grid_r, grid_c] = ph_this
                 if predef_flag == 'y':
-                    ph_grid_uw[(xy_in[:, 1].astype(int)-1)*n_i, xy_in[:, 2].astype(int)] = ph_this_uw
+                    ph_grid_uw[grid_r, grid_c] = ph_this_uw
             else:
-                # accumulate into grid (temporary representation)
-                for i in range(n_ps):
-                    r, c = int(grid_ij[i, 0]-1), int(grid_ij[i, 1]-1)
-                    ph_grid[r, c] += ph_this[i]
+                # accumulate into grid using vectorized operations
+                np.add.at(ph_grid, (grid_r, grid_c), ph_this)
                 if predef_flag == 'y':
-                    for i in range(n_ps):
-                        if not np.isnan(ph_this_uw[i]):
-                            r, c = int(grid_ij[i, 0]-1), int(grid_ij[i, 1]-1)
-                            ph_grid_uw[r, c] += ph_this_uw[i]
-                            N_grid_uw[r, c] += 1
-                    ph_grid_uw[N_grid_uw != 0] = ph_grid_uw[N_grid_uw != 0] / N_grid_uw[N_grid_uw != 0]
+                    # Vectorized accumulation for predefined unwrapped phase
+                    valid_mask = ~np.isnan(ph_this_uw)
+                    if np.any(valid_mask):
+                        np.add.at(ph_grid_uw, (grid_r[valid_mask], grid_c[valid_mask]), ph_this_uw[valid_mask])
+                        np.add.at(N_grid_uw, (grid_r[valid_mask], grid_c[valid_mask]), 1)
+                    # Vectorized division
+                    valid_cells = N_grid_uw != 0
+                    ph_grid_uw[valid_cells] = ph_grid_uw[valid_cells] / N_grid_uw[valid_cells]
 
             # <<< CHANGED: Here you would apply low-pass/prefilter operations on ph_grid
             ph_grid_filtered = ph_grid.copy()  # placeholder (replace with actual filtering step)
 
-            # <<< CHANGED: Map filtered grid back to every PS
-            for i in range(n_ps):
-                r, c = int(grid_ij[i, 0]-1), int(grid_ij[i, 1]-1)
-                ph_filtered_all[i, i1] = ph_grid_filtered[r, c]
+            # <<< CHANGED: Map filtered grid back to every PS using vectorized indexing
+            ph_filtered_all[:, i1] = ph_grid_filtered[grid_r, grid_c]
 
             if predef_flag == 'y':
                 ph_grid_uw_filtered = ph_grid_uw.copy()  # placeholder if filtering is also applied
-                for i in range(n_ps):
-                    r, c = int(grid_ij[i, 0]-1), int(grid_ij[i, 1]-1)
-                    ph_uw_predef_all[i, i1] = ph_grid_uw_filtered[r, c]
+                ph_uw_predef_all[:, i1] = ph_grid_uw_filtered[grid_r, grid_c]
 
             if i1 == 0:
                 nzix = ph_grid != 0
@@ -3088,29 +3136,24 @@ class StaMPSStep:
                     ph_uw_predef = np.array([])
 
             if options['goldfilt_flag'].lower() == 'y' or options['lowfilt_flag'].lower() == 'y':
-                # Load PS2 data for lat/lon coordinates
-                ps2_file = os.path.join(self.config["processing_parameters"]["current_result"], 
-                                      self.patch_dir, 'step4/ps2.mat')
-                ps2 = sio.loadmat(ps2_file)
-                
-                # Get lat/lon from PS2
-                lons = ps2['lonlat'][:,0]
-                lats = ps2['lonlat'][:,1]
-                
                 # Create lat/lon grids matching ph_grid dimensions
                 lon_grid = np.zeros(ph_grid.shape)
                 lat_grid = np.zeros(ph_grid.shape)
                 
-                # Fill grids with lat/lon values where we have data
-                for i in range(len(lons)):
-                    if options['grid_size'] == 0:
-                        row_idx = int(xy_in[i,2] - 1)
-                        col_idx = int(xy_in[i,1] - 1)
-                    else:
-                        row_idx = int(grid_ij[i,0] - 1)
-                        col_idx = int(grid_ij[i,1] - 1)
-                    lon_grid[row_idx, col_idx] = lons[i]
-                    lat_grid[row_idx, col_idx] = lats[i]
+                # Fill grids with lat/lon values using vectorized indexing
+                if options['grid_size'] == 0:
+                    # For direct mapping, lat/lon uses different indexing than ph_grid
+                    # Original: row_idx = xy_in[i,2] - 1, col_idx = xy_in[i,1] - 1
+                    row_idx = (xy_in[:, 2] - 1).astype(int)
+                    col_idx = (xy_in[:, 1] - 1).astype(int)
+                else:
+                    # Use pre-computed grid indices
+                    row_idx = grid_r
+                    col_idx = grid_c
+                
+                # Vectorized assignment
+                lon_grid[row_idx, col_idx] = lons
+                lat_grid[row_idx, col_idx] = lats
 
                 # # Plot original phase before Goldstein filtering
                 # plt.figure(figsize=(20,10))
@@ -3193,14 +3236,50 @@ class StaMPSStep:
         y, x = np.where(nzix)
         xy = np.column_stack((np.arange(n_ps), x, y))
 
-        ele = Delaunay(xy[:, [1, 2]]).simplices
-        edges_set = set()
-        for tri in ele:
-            for i in range(3):
-                edge = tuple(sorted((tri[i], tri[(i + 1) % 3])))
-                edges_set.add(edge)
-        edgs = np.array(list(edges_set))
-        edgs = np.hstack((np.arange(len(edgs)).reshape(-1, 1), edgs))
+        try:
+            base_dir = self.config["processing_parameters"]["current_result"]
+            if not 'process' in base_dir:
+                base_dir += '/process' 
+            nodename = os.path.join(base_dir, self.patch_dir, 'step6', 'unwrap.1.node')
+            with open(nodename, 'w') as fid:
+                fid.write(f"{uw['n_ps'][0][0]} 2 0 0\n")
+                for row in xy:
+                    fid.write(f"{int(row[0])} {int(row[1])} {int(row[2])}\n")
+
+            import os
+            os.system(f"triangle -e {nodename} > {nodename.replace('unwrap.1.node', 'triangle.log')}")
+
+            # Read edges
+            with open(os.path.join(base_dir, self.patch_dir, 'step6', 'unwrap.2.edge'), 'r') as fid:
+                header = list(map(int, fid.readline().split()))
+                N = header[0]
+                edgs = []
+                for _ in range(N):
+                    edgs.append(list(map(int, fid.readline().split())))
+            n_edge = len(edgs)
+            if n_edge != N:
+                raise RuntimeError('missing lines in unwrap.2.edge')
+
+            # Read elements
+            with open(os.path.join(base_dir, self.patch_dir, 'step6', 'unwrap.2.ele'), 'r') as fid:
+                header = list(map(int, fid.readline().split()))
+                N = header[0]
+                ele = []
+                for _ in range(N):
+                    ele.append(list(map(int, fid.readline().split())))
+            n_ele = len(ele)
+            if n_ele != N:
+                raise RuntimeError('missing lines in unwrap.2.ele')
+        except:
+            pass
+            ele = Delaunay(xy[:, [1, 2]]).simplices
+            edges_set = set()
+            for tri in ele:
+                for i in range(3):
+                    edge = tuple(sorted((tri[i], tri[(i + 1) % 3])))
+                    edges_set.add(edge)
+            edgs = np.array(list(edges_set))
+            edgs = np.hstack((np.arange(len(edgs)).reshape(-1, 1), edgs))
 
         # Grid mesh
         X, Y = np.meshgrid(np.arange(ncol), np.arange(nrow))
@@ -4176,13 +4255,13 @@ class StaMPSStep:
         # Dynamic parameter configuration from config - use MATLAB defaults
         try:
             cost_params = self.config.get('unwrapping', {})
-            costscale = cost_params.get('costscale', 50)  # Standard MATLAB value
-            nshortcycle = cost_params.get('nshortcycle', 150)  # Standard MATLAB value  
-            maxshort = cost_params.get('maxshort', 32000)
+            costscale = cost_params.get('costscale', 20)  # Standard MATLAB value
+            nshortcycle = cost_params.get('nshortcycle', 100)  # Standard MATLAB value  
+            maxshort = cost_params.get('maxshort', 1000)
         except Exception as e:
-            costscale = 50
-            nshortcycle = 150  # Use standard MATLAB default
-            maxshort = 32000
+            costscale = 80
+            nshortcycle = 200  # Use standard MATLAB default
+            maxshort = 16000
         
         print(f'         -> Cost parameters: scale={costscale}, nshortcycle={nshortcycle}, maxshort={maxshort}')
 
@@ -4326,6 +4405,15 @@ class StaMPSStep:
             f"OUTFILE {self.config['processing_parameters']['current_result']}/{self.patch_dir}/step6/snaphu.out\n"
             f"COSTINFILE {self.config['processing_parameters']['current_result']}/{self.patch_dir}/step6/snaphu.costinfile\n"
             "STATCOSTMODE  DEFO\n"
+            "NTILEROW 10\n"
+            "NTILECOL 10\n"
+            f"NEARRANGE {self.parms['near_range_slc']}\n"
+            "LAMBDA 0.031\n" 
+            "NLOOKSRANGE 4\n"
+            "NLOOKSAZ 4\n"
+            "ROWOVRLP 8\n"
+            "COLOVRLP 8\n"
+            "TILECOSTTHRESH 100\n"
             "INFILEFORMAT  COMPLEX_DATA\n"
             "OUTFILEFORMAT FLOAT_DATA\n"
             f"NPROC {self.config['computing_resources']['cpu']}\n"
@@ -5293,12 +5381,42 @@ class StaMPSStep:
 
         print(f"      -> Number of points per ifg: {n_ps}")
 
-        xy = ps['xy'].astype('float64')
-        tri = Delaunay(xy[:,1:3]).simplices
-        edgs = np.unique(np.sort(np.vstack((tri[:,[0,1]], 
-                                            tri[:,[1,2]], 
-                                            tri[:,[2,0]])), axis=1), axis=0)
-        n_edge = edgs.shape[0]
+        try:
+            base_dir = self.config["processing_parameters"]["current_result"]
+            if not 'process' in base_dir:
+                base_dir += '/process'
+            nodename = os.path.join(base_dir, self.patch_dir, 'step7', 'scla.1.node')
+            with open(nodename, 'w') as fid:
+                fid.write(f"{n_ps} 2 0 0\n")
+                xy = ps['xy']
+                xy[:, 0] = np.arange(n_ps)
+                for row in xy:
+                    fid.write(f"{int(row[0])} {row[1]:.7f} {row[2]:.7f}\n")
+
+            # Call triangle to generate edges
+            os.system(f"triangle -e {nodename} > {os.path.join(base_dir, self.patch_dir, 'step7', 'triangle_scla.log')}")
+
+            # Read edges back
+            with open(os.path.join(base_dir, self.patch_dir, 'step7', 'scla.2.edge'), 'r') as fid:
+                header = [int(x) for x in fid.readline().split()]
+                N = header[0]
+                edgs = []
+                for _ in range(N):
+                    # Each edge line: edge-idx, from, to, boundary
+                    parts = fid.readline().split()
+                    if len(parts) >= 4:
+                        edgs.append([int(parts[1]), int(parts[2])])  # zero-based indexing
+            edgs = np.array(edgs)
+            n_edge = edgs.shape[0]
+            if n_edge != N:
+                raise RuntimeError('missing lines in scla.2.edge')
+        except:
+            xy = ps['xy'].astype('float64')
+            tri = Delaunay(xy[:,1:3]).simplices
+            edgs = np.unique(np.sort(np.vstack((tri[:,[0,1]], 
+                                                tri[:,[1,2]], 
+                                                tri[:,[2,0]])), axis=1), axis=0)
+            n_edge = edgs.shape[0]
 
         print(f"      -> Number of arcs per ifg: {n_edge}")
 
