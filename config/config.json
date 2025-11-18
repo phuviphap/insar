@@ -514,6 +514,67 @@
         "cpu": 13,
         "cache": "25G"
       }
+    },
+    "mexico_city": {
+      "project_definition": {
+        "project_folder": "D:/projects/insar",
+        "graphs_folder": "D:/projects/insar/modules/snap2stamps/graphs/",
+        "log_folder": "D:/projects/insar/logs/",
+        "data_folder": "D:/projects/insar/data/",
+        "master_folder": "D:/projects/insar/data/master/",
+        "master": "D:/projects/insar/data/master/20240626/20240626_M.dim",
+        "slaves_folder": "D:/projects/insar/data/slaves/",
+        "raw_data_folder": "D:/projects/insar/data/raw/",
+        "coreg_folder": "D:/projects/insar/process/coreg/",
+        "ifg_folder": "D:/projects/insar/process/ifg/",
+        "stamp_folder": "D:/projects/insar/results/",
+        "config_path": "D:/projects/insar/modules/snap2stamps/bin/project.conf"
+      },
+      "cache_files": {
+        "download_cache": "D:/projects/insar/data/download_cache.txt",
+        "broken_cache": "D:/projects/insar/data/broken_cache.txt",
+        "baseline_cache": "D:/projects/insar/data/baseline_cache.txt"
+      },
+      "search_parameters": {
+        "datalake": "D:/projects/insar/data/lake.json",
+        "direction": "ASCENDING",
+        "frame": 460
+      },
+      "processing_parameters": {
+        "iw1": "",
+        "first_burst": 5,
+        "last_burst": 5,
+        "old_master": "20240626",
+        "max_perp": 250.0,
+        "da_threshold": 0.4,
+        "reest_flag": 1,
+        "current_result": "D:/projects/insar/results/INSAR_20240626_NORMAL_v3",
+        "ministack": 5,
+        "unified": 0,
+        "ptype": 0
+      },
+      "aoi_bbox": {
+        "lon_min": null,
+        "lat_min": null,
+        "lon_max": null,
+        "lat_max": null
+      },
+      "snap_gpt": {
+        "gptbin_path": "C:/Program Files/snap/bin/gpt.exe"
+      },
+      "api_flags": {
+        "comsar": 0
+      },
+      "gnss": {
+        "remote_gnssfile": "C:/Users/ViphapCom2/Documents/GNSS_Viphap/gnss/data/output.csv",
+        "server_name": "ViphapCom2",
+        "server_ip": "192.168.101.100",
+        "nrovers": 2
+      },
+      "computing_resources": {
+        "cpu": 13,
+        "cache": "24G"
+      }
     }
   }
 }

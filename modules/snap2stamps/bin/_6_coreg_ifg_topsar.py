@@ -259,10 +259,21 @@ class CoregIFG:
             elif self.time_range[1] == None and self.time_range[0] != None:
                 sorted_slavesplittedfolder = [f for f in sorted_slavesplittedfolder if int(os.path.split(f)[1].split("_")[0]) >= int(self.time_range[0])]
         
+        # Initialize progress tracking
+        total_pairs = len(sorted_slavesplittedfolder)
+        if total_pairs > 0:
+            print(f"PROGRESS:coreg_ifg:0/{total_pairs}:0")
+        
+        successful_pairs = 0
         for dimfile in sorted_slavesplittedfolder:
             k += 1
             _, tail = os.path.split(os.path.join(self.config["project_definition"]["slaves_folder"], dimfile))
             if tail[0:8] != tailm:
+                # Print progress at start of iteration (before processing)
+                if total_pairs > 0:
+                    percent = ((k - 1) / total_pairs * 100) if total_pairs > 0 else 0
+                    print(f"PROGRESS:coreg_ifg:{k-1}/{total_pairs}:{percent:.1f}")
+                    sys.stdout.flush()  # Ensure immediate output
                 # # --- Burst count check using .dim file parsing ---
                 # master_dim = self.config["project_definition"]["master"]
                 # slave_dim = dimfile
@@ -302,6 +313,10 @@ class CoregIFG:
                         print(f"Slave {outputname}: Poor Interferogram (Bperp = {baseline} m) for PS processing. Skipping...")
                     else:
                         print(f"-> {outputname}: Valid baseline = {baseline}\n")
+                        # Count as processed if already coregistered and has valid baseline
+                        successful_pairs += 1
+                        percent = (successful_pairs / total_pairs * 100) if total_pairs > 0 else 100
+                        print(f"PROGRESS:coreg_ifg:{successful_pairs}/{total_pairs}:{percent:.1f}")
                     continue
 
                 # **Check if outputname is in broken_cache.txt**
@@ -326,6 +341,12 @@ class CoregIFG:
                     file.write(filedata)
 
                 args = [self.config["snap_gpt"]["gptbin_path"], self.graph2run, '-c', str(self.config["computing_resources"]["cache"]), '-q', str(self.config["computing_resources"]["cpu"])]
+
+                # Print progress right before subprocess starts
+                if total_pairs > 0:
+                    percent = ((k - 1) / total_pairs * 100) if total_pairs > 0 else 0
+                    print(f"PROGRESS:coreg_ifg:{k-1}/{total_pairs}:{percent:.1f}")
+                    sys.stdout.flush()  # Ensure immediate output
 
                 # **Launch the processing**
                 process = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
@@ -369,6 +390,13 @@ class CoregIFG:
                     print(f"Slave {outputname}: Poor Interferogram (Bperp = {baseline} m) for PS processing. Skipping...")
                 else:
                     print(f"-> {outputname}: Valid baseline = {baseline}\n")
+                    successful_pairs += 1
+                    
+                    # Update progress
+                    percent = (successful_pairs / total_pairs * 100) if total_pairs > 0 else 100
+                    print(f"PROGRESS:coreg_ifg:{successful_pairs}/{total_pairs}:{percent:.1f}")
+                    sys.stdout.flush()  # Ensure immediate output
+                    
                 print(self.bar_message)
                 self.out_file.write(self.bar_message)
 

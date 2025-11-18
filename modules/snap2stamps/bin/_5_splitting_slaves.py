@@ -85,11 +85,29 @@ class SlavesSplitter:
             out_file.write('## TOPSAR Splitting and Apply Orbit\n')
             out_file.write(self.bar_message)
             
+            # Get total number of slave folders to process
+            slaves_folders = sorted(os.listdir(self.config["project_definition"]["slaves_folder"]))
+            total_folders = len([f for f in slaves_folders if os.path.isdir(os.path.join(self.config["project_definition"]["slaves_folder"], f))])
+            
+            if total_folders > 0:
+                print(f"PROGRESS:slaves_split:0/{total_folders}:0")
+            
             k = 0
-            for acdatefolder in sorted(os.listdir(self.config["project_definition"]["slaves_folder"])):
+            successful_splits = 0
+            for acdatefolder in sorted(slaves_folders):
+                folder_path = os.path.join(self.config["project_definition"]["slaves_folder"], acdatefolder)
+                if not os.path.isdir(folder_path):
+                    continue
+                    
                 k += 1
                 print(f'[{k}] Folder: {acdatefolder}')
                 out_file.write(f'[{k}] Folder: {acdatefolder}\n')
+
+                # Print progress at start of iteration (before processing)
+                if total_folders > 0:
+                    percent = ((k - 1) / total_folders * 100) if total_folders > 0 else 0
+                    print(f"PROGRESS:slaves_split:{k-1}/{total_folders}:{percent:.1f}")
+                    sys.stdout.flush()  # Ensure immediate output
 
                 folder_path = os.path.join(self.config["project_definition"]["slaves_folder"], acdatefolder)
                 files = glob.glob(folder_path + '/*.zip')
@@ -141,6 +159,10 @@ class SlavesSplitter:
                         out_file.write(f"Slave image {tail[17:25]} is already processed.\n")
                         if files and files[0].endswith(".zip"):
                             os.remove(files[0])
+                        # Count as processed even if already done
+                        successful_splits += 1
+                        percent = (successful_splits / total_folders * 100) if total_folders > 0 else 100
+                        print(f"PROGRESS:slaves_split:{successful_splits}/{total_folders}:{percent:.1f}")
                         continue  
                 
                     if files[0].endswith(".zip"):
@@ -172,6 +194,10 @@ class SlavesSplitter:
                                     write_cache.writelines(lines)
                                 cache.close()
                                 write_cache.close()
+                                # Count as processed even if no valid bursts (error case, but still counted)
+                                successful_splits += 1
+                                percent = (successful_splits / total_folders * 100) if total_folders > 0 else 100
+                                print(f"PROGRESS:slaves_split:{successful_splits}/{total_folders}:{percent:.1f}")
                                 continue
                         except:
                             try:
@@ -197,6 +223,12 @@ class SlavesSplitter:
                         message = f'Split slave {files[0]} successfully completed.\n'
                         print(message)
                         out_file.write(message)
+                        successful_splits += 1
+                        
+                        # Update progress
+                        percent = (successful_splits / total_folders * 100) if total_folders > 0 else 100
+                        print(f"PROGRESS:slaves_split:{successful_splits}/{total_folders}:{percent:.1f}")
+                        sys.stdout.flush()  # Ensure immediate output
                     except Exception as e:
                         message = f'Error splitting slaves {files[0]}\n{str(e)}'
                         print(message)
@@ -204,6 +236,30 @@ class SlavesSplitter:
                         
                     out_file.write(self.bar_message)
                 else:
+                    # No files found after attempting download/check - might be already processed or empty
+                    # Check if output file already exists (already processed without zip)
+                    already_counted = False
+                    try:
+                        # Try to find if there's already a .dim file for this date
+                        date_str = acdatefolder if len(acdatefolder) == 8 else acdatefolder[:8] if len(acdatefolder) >= 8 else ""
+                        if date_str:
+                            # Check for any .dim file in the folder (already processed)
+                            dim_files = glob.glob(os.path.join(folder_path, '*.dim'))
+                            if dim_files:
+                                # Already processed, count it
+                                successful_splits += 1
+                                percent = (successful_splits / total_folders * 100) if total_folders > 0 else 100
+                                print(f"PROGRESS:slaves_split:{successful_splits}/{total_folders}:{percent:.1f}")
+                                already_counted = True
+                    except:
+                        pass
+                    
+                    # If not already counted and folder exists (not empty directory means it might have been processed)
+                    if not already_counted and os.path.exists(folder_path) and os.listdir(folder_path):
+                        # Folder has contents but no zip files - likely already processed
+                        successful_splits += 1
+                        percent = (successful_splits / total_folders * 100) if total_folders > 0 else 100
+                        print(f"PROGRESS:slaves_split:{successful_splits}/{total_folders}:{percent:.1f}")
                     continue
 
 if __name__ == "__main__":

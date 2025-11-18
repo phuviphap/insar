@@ -228,6 +228,13 @@ class StaMPSExporter:
         sorted_dimfiles = sorted(glob.glob(os.path.join(coreg_part_path, f'*{self.config["processing_parameters"]["iw1"]}.dim')))
 
         print(f"-> Found {len(sorted_dimfiles)} files in {part_folder}")
+        
+        # Initialize progress tracking for this part
+        total_files = len(sorted_dimfiles)
+        if total_files > 0:
+            print(f"PROGRESS:stamps_export:0/{total_files}:0")
+        
+        successful_exports = 0
 
         # Process baseline cache cleanup for this part
         if os.path.exists(self.config['cache_files']['baseline_cache']):
@@ -251,6 +258,13 @@ class StaMPSExporter:
         for k, dimfile in enumerate(sorted_dimfiles, start=1):
             _, tail = os.path.split(dimfile)
             message = f'[{part_folder}:{k}] Exporting pair: master-slave pair {tail}'
+            
+            # Print progress at start of iteration (before processing)
+            if total_files > 0:
+                percent = ((k - 1) / total_files * 100) if total_files > 0 else 0
+                print(f"PROGRESS:stamps_export:{k-1}/{total_files}:{percent:.1f}")
+                sys.stdout.flush()  # Ensure immediate output
+            
             ifgdim = Path(os.path.join(ifg_part_path, tail))
 
             if ifgdim.is_file():
@@ -263,6 +277,10 @@ class StaMPSExporter:
                         tail.replace(f"_{self.IW}.dim", ".diff") in os.listdir(os.path.join(self.outputexportfolder, "diff0")) and \
                         tail.replace(f"_{self.IW}.dim", ".diff.par") in os.listdir(os.path.join(self.outputexportfolder, "diff0")):
                             print(f"-> Result of {tail} exported. Skipping...\n")
+                            # Count as processed even if already exported
+                            successful_exports += 1
+                            percent = (successful_exports / total_files * 100) if total_files > 0 else 100
+                            print(f"PROGRESS:stamps_export:{successful_exports}/{total_files}:{percent:.1f}")
                             continue
 
                 graphxml = self.config["project_definition"]["graphs_folder"] + 'export.xml'
@@ -300,6 +318,12 @@ class StaMPSExporter:
                     message = f'Stamps export of {tail} successfully completed.\n'
                     print(message)
                     self.out_file.write(message)
+                    successful_exports += 1
+                    
+                    # Update progress
+                    percent = (successful_exports / total_files * 100) if total_files > 0 else 100
+                    print(f"PROGRESS:stamps_export:{successful_exports}/{total_files}:{percent:.1f}")
+                    sys.stdout.flush()  # Ensure immediate output
 
                 print(self.bar_message)
                 self.out_file.write(self.bar_message)
@@ -310,6 +334,13 @@ class StaMPSExporter:
         self._setup_folders()
 
         sorted_dimfiles = sorted(glob.glob(self.config['project_definition']['coreg_folder'] + '/*' + self.config['processing_parameters']['iw1'] + '.dim'))
+        
+        # Initialize progress tracking
+        total_files = len(sorted_dimfiles)
+        if total_files > 0:
+            print(f"PROGRESS:stamps_export:0/{total_files}:0")
+        
+        successful_exports = 0
         
         with open(self.config['cache_files']['baseline_cache'], "r") as file:
             for line in file.readlines():
@@ -342,6 +373,10 @@ class StaMPSExporter:
                         tail.replace(f"_{self.IW}.dim", ".diff") in os.listdir(os.path.join(self.outputexportfolder, "diff0")) and \
                         tail.replace(f"_{self.IW}.dim", ".diff.par") in os.listdir(os.path.join(self.outputexportfolder, "diff0")):
                             print(f"-> Result of {tail} exported. Skipping...\n")
+                            # Count as processed even if already exported
+                            successful_exports += 1
+                            percent = (successful_exports / total_files * 100) if total_files > 0 else 100
+                            print(f"PROGRESS:stamps_export:{successful_exports}/{total_files}:{percent:.1f}")
                             continue
 
                 graphxml = self.config["project_definition"]["graphs_folder"] + 'export.xml'
@@ -395,6 +430,12 @@ class StaMPSExporter:
                     message = f'Stamps export of {tail} successfully completed.\n'
                     print(message)
                     self.out_file.write(message)
+                    successful_exports += 1
+                    
+                    # Update progress
+                    percent = (successful_exports / total_files * 100) if total_files > 0 else 100
+                    print(f"PROGRESS:stamps_export:{successful_exports}/{total_files}:{percent:.1f}")
+                    sys.stdout.flush()  # Ensure immediate output
 
                 print(self.bar_message)
                 self.out_file.write(self.bar_message)

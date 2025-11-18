@@ -1,16 +1,16 @@
 # type: ignore
 
-import os
-import time
-import sys
-import shutil
 import json
+import os
+import shutil
+import sys
+import time
 
 project_path = os.path.abspath(os.path.dirname(__file__))
 sys.path.append(project_path)
 
 from config.parser import ConfigParser, Initialize
-from modules.snap2stamps.bin._1_download import SLC_Search, Download
+from modules.snap2stamps.bin._1_download import Download, SLC_Search
 from modules.snap2stamps.bin._2_master_sel import MasterSelect
 from modules.snap2stamps.bin._3_find_bursts import Burst
 from modules.snap2stamps.bin._4_splitting_master import MasterSplitter
@@ -18,8 +18,14 @@ from modules.snap2stamps.bin._5_splitting_slaves import SlavesSplitter
 from modules.snap2stamps.bin._6_coreg_ifg_topsar import CoregIFG
 from modules.snap2stamps.bin._6b_coreg_ifg_topsar import ImageTiler
 from modules.snap2stamps.bin._7_stamps_export import StaMPSExporter
-from modules.snap2stamps.bin._9_0_stamps_prep import StaMPSPrep
 
+with open(os.path.join(project_path, "in.json"), "r") as definition:
+    defi = json.load(definition)
+    ENGINE = defi["ENGINE"]
+    if ENGINE == "PYTHON":
+        from modules.snap2stamps.bin._9_0_stamps_prep_py import StaMPSPrep
+    elif ENGINE == "MATLAB":
+        from modules.snap2stamps.bin._9_0_stamps_prep_mat import StaMPSPrep
 
 class Manager:
     def __init__(self, bbox, direction, frame, sub_swath: str = None, download_on: list = [None, None], max_date: int = None, reest_flag=1, identity_master=None, max_perp=150.0, da_threshold=0.45,

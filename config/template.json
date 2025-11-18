@@ -1,5 +1,6 @@
 {
     "PROJECT_NAME": "my_insar_project",
+    "ENGINE": "PYTHON",
     "TOKEN": "",
     "BBOX": [],
     "DIRECTION": "DESCENDING",

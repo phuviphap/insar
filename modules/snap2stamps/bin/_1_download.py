@@ -619,6 +619,10 @@ class Download:
                     if master_file:
                         master_success = True
                         self._log_status(f"Master download successful: {master_file}")
+                        # Update download progress (master completed)
+                        total_items = 1 + total_slaves if total_slaves > 0 else 1
+                        percent = (1 / total_items * 100) if total_items > 0 else 100
+                        print(f"PROGRESS:download:1/{total_items}:{percent:.1f}")
                     else:
                         self._log_status("Master download failed!")
                         download_success = False
@@ -626,6 +630,10 @@ class Download:
                     # Master is an existing product
                     self._log_status("Master is an existing product, no download needed")
                     master_success = True
+                    # Update download progress (master skipped but counted)
+                    total_items = 1 + total_slaves if total_slaves > 0 else 1
+                    percent = (1 / total_items * 100) if total_items > 0 else 100
+                    print(f"PROGRESS:download:1/{total_items}:{percent:.1f}")
                 
                 # Download slaves by months (only new products)
                 self._log_status("=== Downloading Slave Products by Month ===")
@@ -643,6 +651,14 @@ class Download:
                         month_slaves = month_products
                     total_slaves += len(month_slaves)
                 
+                # Calculate total items to download (master + slaves)
+                total_items = 1 if master_result in self.search_result else 0
+                total_items += total_slaves
+                
+                # Initialize download progress
+                if total_items > 0:
+                    print(f"PROGRESS:download:0/{total_items}:0")
+                
                 # Process each month
                 for month_key in sorted(monthly_products.keys()):
                     month_products = monthly_products[month_key]
@@ -656,6 +672,11 @@ class Download:
                         self._log_status(f"Processing month {month_key}: {len(month_slaves)} slave products")
                         month_successful = self._download_slaves(month_slaves)
                         successful_slaves += len(month_successful)
+                        
+                        # Update download progress
+                        current_downloaded = (1 if master_success else 0) + successful_slaves
+                        percent = (current_downloaded / total_items * 100) if total_items > 0 else 0
+                        print(f"PROGRESS:download:{current_downloaded}/{total_items}:{percent:.1f}")
                         
                         if month_successful:
                             self._log_status(f"Month {month_key}: {len(month_successful)} products downloaded successfully")

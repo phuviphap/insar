@@ -1,10 +1,18 @@
 #type:ignore
-import warnings
-from snap2stamps import Manager
-from stamps import StaMPSEXE
-from crlink import CRLink
-import time
 import json
+import time
+import warnings
+
+with open("in.json", "r") as config_file:
+    config = json.load(config_file)
+    ENGINE = config["ENGINE"]
+    if ENGINE == "PYTHON":
+        from stamps_py import StaMPSEXE
+    elif ENGINE == "MATLAB":
+        from stamps_mat import StaMPSEXE
+
+from crlink import CRLink
+from snap2stamps import Manager
 
 # Suppress pkg_resources deprecation warnings
 warnings.filterwarnings("ignore", message="pkg_resources is deprecated as an API", category=UserWarning)

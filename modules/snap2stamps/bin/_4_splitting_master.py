@@ -32,17 +32,36 @@ class MasterSplitter:
             out_file.write('## TOPSAR Splitting and Apply Orbit\n')
             out_file.write(self.bar_message)
             
+            # Get total number of master folders to process
+            master_folders = sorted(os.listdir(self.config["project_definition"]["master_folder"]))
+            total_folders = len([f for f in master_folders if os.path.isdir(os.path.join(self.config["project_definition"]["master_folder"], f))])
+            
+            if total_folders > 0:
+                print(f"PROGRESS:master_split:0/{total_folders}:0")
+            
             k = 0
-            for acdatefolder in sorted(os.listdir(self.config["project_definition"]["master_folder"])):
+            for acdatefolder in sorted(master_folders):
+                if not os.path.isdir(os.path.join(self.config["project_definition"]["master_folder"], acdatefolder)):
+                    continue
+                    
                 k += 1
                 print(f'[{k}] Folder: {acdatefolder}')
                 out_file.write(f'[{k}] Folder: {acdatefolder}\n')
+                
+                # Print progress at start of iteration (before processing)
+                if total_folders > 0:
+                    percent = ((k - 1) / total_folders * 100) if total_folders > 0 else 0
+                    print(f"PROGRESS:master_split:{k-1}/{total_folders}:{percent:.1f}")
+                    sys.stdout.flush()  # Ensure immediate output
                 
                 folder_path = os.path.join(self.config["project_definition"]["master_folder"], acdatefolder)
                 files = glob.glob(folder_path + '/*.zip')
                 out_file.write(str(files) + '\n')
                 
                 if not files:
+                    # Still count as processed if folder exists but no zip files (already processed)
+                    percent = (k / total_folders * 100) if total_folders > 0 else 100
+                    print(f"PROGRESS:master_split:{k}/{total_folders}:{percent:.1f}")
                     continue
                 
                 _, tail = os.path.split(files[0])
@@ -52,12 +71,18 @@ class MasterSplitter:
                     if tail in os.listdir(folder_path):
                         print("Raw data detected. Deleting...")
                         os.remove(files[0])
+                    # Count as processed even if already done
+                    percent = (k / total_folders * 100) if total_folders > 0 else 100
+                    print(f"PROGRESS:master_split:{k}/{total_folders}:{percent:.1f}")
                     continue
                 
                 if len(files) == 1:
                     found_burst, subswath, first_burst, last_burst = Burst(self.project_name).find_burst(folder_path, return_burst_info=True)
                     if not found_burst:
                         print("No valid bursts found for master")
+                        # Count as processed even if no valid bursts (error case, but still counted)
+                        percent = (k / total_folders * 100) if total_folders > 0 else 100
+                        print(f"PROGRESS:master_split:{k}/{total_folders}:{percent:.1f}")
                         continue
                     self.config["processing_parameters"]["iw1"] = subswath
                     self.config["processing_parameters"]["first_burst"] = first_burst
@@ -79,6 +104,12 @@ class MasterSplitter:
                 print(args)
                 out_file.write(str(args) + '\n')
                 
+                # Print progress right before subprocess starts
+                if total_folders > 0:
+                    percent = ((k - 1) / total_folders * 100) if total_folders > 0 else 0
+                    print(f"PROGRESS:master_split:{k-1}/{total_folders}:{percent:.1f}")
+                    sys.stdout.flush()  # Ensure immediate output
+                
                 process = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
                 timeStarted = time.time()
                 stdout, stderr = process.communicate()
@@ -98,6 +129,11 @@ class MasterSplitter:
                     message = f'Split master {files[0]} successfully completed.\n'
                     print(message)
                     out_file.write(message)
+                    
+                    # Update progress
+                    percent = (k / total_folders * 100) if total_folders > 0 else 100
+                    print(f"PROGRESS:master_split:{k}/{total_folders}:{percent:.1f}")
+                    sys.stdout.flush()  # Ensure immediate output
                     
                 # Delete raw data
                 if files[0]:
