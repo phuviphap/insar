@@ -1,12 +1,13 @@
 import concurrent.futures
 import glob
 import json
+import math
 import os
 import platform
 import subprocess
 import sys
 import time
-from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -19,10 +20,9 @@ from scipy import sparse
 from scipy.interpolate import griddata
 from scipy.signal import convolve, convolve2d, lfilter, resample_poly, windows
 from scipy.spatial import Delaunay, cKDTree
-from sklearn.utils import resample
 from tqdm import tqdm
 
-project_path = os.path.join(os.path.dirname(__file__), '../..')
+project_path = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(__file__)))))
 sys.path.append(project_path)
 
 from config.parser import ConfigParser
@@ -630,7 +630,7 @@ class StaMPSStep:
             plt.plot(bperp, wphase, 'bo', linewidth=2)
             plt.ylim([-np.pi, np.pi])
             plt.ylabel('Wrapped Phase', fontdict={'fontsize': 12, 'fontweight': 'bold'})
-            plt.xlabel('B_{\perp} (m)', fontdict={'fontsize': 12, 'fontweight': 'bold'})
+            plt.xlabel('Bperp (m)', fontdict={'fontsize': 12, 'fontweight': 'bold'})
             plt.subplot(2, 1, 1)
             plt.plot(np.pi/4/bperp_range*trial_mult, coh_trial, 'g')
             plt.ylabel('\\gamma_x', fontdict={'fontsize': 12, 'fontweight': 'bold'})
@@ -729,6 +729,13 @@ class StaMPSStep:
             est_gamma_parm: Restart flag (0: new run, 1: restart, 2: restart patch only)
         """
         self.parms.load()
+        clap_parallel_workers = self.parms.get('clap_parallel_workers')
+        try:
+            self.clap_parallel_workers = int(clap_parallel_workers) if clap_parallel_workers else self.config['computing_resources']['cpu']
+        except (TypeError, ValueError):
+            self.clap_parallel_workers = 0
+        print(f"   -> Clap parallel workers: {self.clap_parallel_workers}")
+
         if est_gamma_parm is None:
             est_gamma_parm = 0
 
@@ -869,15 +876,81 @@ class StaMPSStep:
             self.ph_grid = np.zeros((int(n_i), int(n_j), int(n_ifg)), dtype=np.complex64)
             ph_filt = self.ph_grid.copy()
             ph_weight = ph * np.exp(-1j * bp['bperp_mat'] * K_ps) * weighting.reshape(-1, 1)
-            
-            for i in range(n_ps):
-                self.ph_grid[grid_ij[i, 0].astype(int)-1, grid_ij[i, 1].astype(int)-1, :] += ph_weight[i, :]
 
-            for i in range(n_ifg):
-                ph_filt[:, :, i] = self._clap_filt(self.ph_grid[:, :, i], self.clap_alpha, self.clap_beta, self.n_win*0.75, self.n_win*0.25, self.low_pass)
+            # Vectorized accumulation of PS contributions on the grid
+            grid_idx = grid_ij.astype(np.int64) - 1
+            grid_idx[:, 0] = np.clip(grid_idx[:, 0], 0, n_i - 1)
+            grid_idx[:, 1] = np.clip(grid_idx[:, 1], 0, n_j - 1)
+            flat_idx = grid_idx[:, 0] * n_j + grid_idx[:, 1]
+            ph_grid_flat = self.ph_grid.reshape(-1, int(n_ifg))
+            np.add.at(ph_grid_flat, flat_idx.astype(np.int64), ph_weight)
+            self.ph_grid = ph_grid_flat.reshape(int(n_i), int(n_j), int(n_ifg))
 
-            for i in range(n_ps):
-                self.ph_patch[i, 0:n_ifg] = np.squeeze(ph_filt[grid_ij[i, 0].astype(int)-1, grid_ij[i, 1].astype(int)-1, :])
+            filter_kwargs = {
+                "alpha": self.clap_alpha,
+                "beta": self.clap_beta,
+                "n_win": int(self.n_win * 0.75),
+                "n_pad": int(self.n_win * 0.25),
+                "low_pass": self.low_pass
+            }
+
+            max_workers = self.clap_parallel_workers
+            if not max_workers or max_workers < 1:
+                max_workers = os.cpu_count() or 1
+            max_workers = min(int(max_workers), int(n_i))
+
+            pad_required = max(filter_kwargs["n_win"] + filter_kwargs["n_pad"], 1)
+            n_segments = min(max_workers, int(n_i))
+            rows_per_seg = max(1, math.ceil(int(n_i) / n_segments))
+
+            def _filter_rows(seg_idx):
+                row_start = seg_idx * rows_per_seg
+                if row_start >= int(n_i):
+                    return None
+                row_end = min(row_start + rows_per_seg, int(n_i))
+
+                pad_top = min(row_start, pad_required)
+                pad_bottom = min(int(n_i) - row_end, pad_required)
+                src_start = row_start - pad_top
+                src_end = row_end + pad_bottom
+
+                ph_chunk = self.ph_grid[int(src_start):int(src_end), :, :]
+                chunk_filtered = np.zeros_like(ph_chunk)
+                for idx in range(int(n_ifg)):
+                    chunk_filtered[:, :, idx] = self._clap_filt(
+                        ph_chunk[:, :, idx],
+                        filter_kwargs["alpha"],
+                        filter_kwargs["beta"],
+                        filter_kwargs["n_win"],
+                        filter_kwargs["n_pad"],
+                        filter_kwargs["low_pass"]
+                    )
+
+                trim_start = pad_top
+                trim_end = trim_start + (row_end - row_start)
+                return row_start, row_end, chunk_filtered[int(trim_start):int(trim_end), :, :]
+
+            tqdm_desc = "      -> Filtering pixels"
+
+            if max_workers > 1:
+                with ThreadPoolExecutor(max_workers=max_workers) as executor:
+                    futures = [executor.submit(_filter_rows, seg_idx) for seg_idx in range(n_segments)]
+                    for future in tqdm(as_completed(futures), total=len(futures), desc=tqdm_desc, unit="segment"):
+                        result = future.result()
+                        if result is None:
+                            continue
+                        row_start, row_end, chunk = result
+                        ph_filt[row_start:row_end, :, :] = chunk
+            else:
+                for seg_idx in tqdm(range(n_segments), desc=tqdm_desc, unit="segment"):
+                    result = _filter_rows(seg_idx)
+                    if result is None:
+                        continue
+                    row_start, row_end, chunk = result
+                    ph_filt[row_start:row_end, :, :] = chunk
+
+            ph_patch_flat = ph_filt.reshape(-1, int(n_ifg))
+            self.ph_patch[:, 0:n_ifg] = ph_patch_flat[flat_idx.astype(np.int64), :]
 
             del ph_filt
             ix = self.ph_patch != 0
@@ -1010,6 +1083,11 @@ class StaMPSStep:
             self._update_psver(1, self.patch_dir)
 
         self.parms.load()
+        clap_parallel_workers = self.parms.get('clap_parallel_workers')
+        try:
+            self.clap_parallel_workers = int(clap_parallel_workers) if clap_parallel_workers else self.config['computing_resources']['cpu']
+        except (TypeError, ValueError):
+            self.clap_parallel_workers = 0
         self.slc_osf = self.parms.get('slc_osf')
         self.clap_alpha = self.parms.get('clap_alpha')
         self.clap_beta = self.parms.get('clap_beta')
@@ -1090,38 +1168,87 @@ class StaMPSStep:
         min_coh=np.zeros((len(D_A_max)-1, 1))
         D_A_mean=np.zeros((D_A_max.shape[0]-1, 1))
         Nr_dist=pm['Nr'].reshape(-1, 1)[:, 0]
+        coh_bins_flat = pm['coh_bins'].flatten()
+
+        def _build_da_histogram(D_A_vals, D_A_edges, coh_vals):
+            """Pre-compute D_A means and coherence histograms per DA bin."""
+            da_edges = np.asarray(D_A_edges).flatten()
+            if da_edges.ndim == 0:
+                da_edges = np.array([0, 1])
+            D_A_flat = np.asarray(D_A_vals).astype(float).reshape(-1)
+            coh_flat = np.asarray(coh_vals).astype(float).reshape(-1)
+            n_da_bins = len(da_edges) - 1
+            if n_da_bins <= 0:
+                return np.zeros((0, len(coh_bins_flat))), np.zeros((0, 1))
+
+            da_idx = np.searchsorted(da_edges, D_A_flat, side='right') - 1
+            da_idx = np.clip(da_idx, 0, n_da_bins - 1)
+
+            counts = np.bincount(da_idx, minlength=n_da_bins)
+            sums = np.bincount(da_idx, weights=D_A_flat, minlength=n_da_bins)
+            da_mean = np.zeros((n_da_bins, 1))
+            valid_mean = counts > 0
+            da_mean[valid_mean, 0] = sums[valid_mean] / counts[valid_mean]
+            da_mean[~valid_mean, 0] = np.nan
+
+            # Exclude zero coherence values from histograms
+            valid_coh = coh_flat != 0
+            hist = np.zeros((n_da_bins, len(coh_bins_flat)), dtype=np.int64)
+            if np.any(valid_coh):
+                da_idx_valid = da_idx[valid_coh]
+                coh_idx = np.digitize(coh_flat[valid_coh], coh_bins_flat, right=True) - 1
+                coh_idx = np.clip(coh_idx, 0, len(coh_bins_flat) - 1)
+                np.add.at(hist, (da_idx_valid, coh_idx), 1)
+
+            return hist, da_mean
+
+        def _derive_min_coh(hist_counts):
+            """Convert histograms into minimum coherence thresholds per DA bin."""
+            min_coh_local = np.zeros((hist_counts.shape[0], 1))
+            for bin_idx in range(hist_counts.shape[0]):
+                Na = hist_counts[bin_idx].astype(float)
+                if np.sum(Na) == 0:
+                    min_coh_local[bin_idx] = np.nan
+                    continue
+
+                Nr = Nr_dist * np.sum(Na[:self.low_coh_thresh]) / max(np.sum(Nr_dist[:self.low_coh_thresh]), 1)
+
+                Na_safe = Na.copy()
+                Na_safe[Na_safe == 0] = 1
+                if select_method.upper() == 'PERCENT':
+                    percent_rand = np.flip(np.cumsum(np.flip(Nr)) / np.cumsum(np.flip(Na_safe)) * 100)
+                else:
+                    percent_rand = np.flip(np.cumsum(np.flip(Nr)))
+
+                ok_ix = np.where(percent_rand < self.max_percent_rand)[0]
+                if len(ok_ix) == 0:
+                    min_coh_local[bin_idx] = 1
+                    continue
+
+                min_fit_ix = np.amin(ok_ix) - 3
+                if min_fit_ix <= 0:
+                    min_coh_local[bin_idx] = np.nan
+                    continue
+
+                max_fit_ix = np.amin(ok_ix) + 2
+                max_fit_ix = min(max_fit_ix, len(percent_rand))
+                if max_fit_ix - min_fit_ix < 4:
+                    min_coh_local[bin_idx] = np.nan
+                    continue
+
+                fit_range = np.arange(min_fit_ix * 0.01, max_fit_ix * 0.01, 0.01)
+                coeffs = np.polyfit(percent_rand[min_fit_ix:max_fit_ix], fit_range, 3)
+                min_coh_local[bin_idx] = np.polyval(coeffs, self.max_percent_rand)
+
+            return min_coh_local
+
+        hist_counts, D_A_mean = _build_da_histogram(D_A, D_A_max, pm['coh_ps'])
 
         if reselect==3:
             coh_thresh=0
             coh_thresh_coeffs=[]
         else:
-            for i in tqdm(range(len(D_A_max)-1), desc='   -> Filtering coherence', unit=' bins'):
-                # Convert to numpy arrays and ensure proper shapes
-                mask = (D_A > D_A_max[i]) & (D_A <= D_A_max[i+1])
-                coh_chunk = pm['coh_ps'][mask]
-                    
-                D_A_mean[i] = np.mean(D_A[mask])
-                coh_chunk = coh_chunk[coh_chunk != 0]
-                Na = np.array([np.sum(np.digitize(coh_chunk, pm['coh_bins'].flatten()) == i) for i in range(1, len(pm['coh_bins'].flatten())+1)])
-                Nr = Nr_dist * np.sum(Na[:self.low_coh_thresh]) / np.sum(Nr_dist[:self.low_coh_thresh])
-                
-                Na[Na==0] = 1  # avoid divide by zero
-                if select_method.upper() == 'PERCENT':
-                    percent_rand = np.flip(np.cumsum(np.flip(Nr)) / np.cumsum(np.flip(Na)) * 100)
-                else:
-                    percent_rand = np.flip(np.cumsum(np.flip(Nr)))
-                ok_ix = np.where(percent_rand < self.max_percent_rand)[0]
-                if len(ok_ix) == 0:
-                    min_coh[i] = 1
-                else:
-                    min_fit_ix = np.amin(ok_ix) - 3
-                    if min_fit_ix <= 0:
-                        min_coh[i] = np.nan
-                    else:
-                        max_fit_ix = np.amin(ok_ix) + 2
-                        max_fit_ix[max_fit_ix > 100] = 100
-                        coeffs = np.polyfit(percent_rand[min_fit_ix:max_fit_ix], np.arange(min_fit_ix*0.01, max_fit_ix*0.01, 0.01), 3)
-                        min_coh[i] = np.polyval(coeffs, self.max_percent_rand)
+            min_coh = _derive_min_coh(hist_counts)
 
             nonnanix = ~np.isnan(min_coh)
             if sum(nonnanix)[0] < 1:
@@ -1153,12 +1280,24 @@ class StaMPSStep:
         n_boot = 100
         if gamma_stdev_reject > 0:
             ph_res_cpx = np.exp(1j * pm['ph_res'][:, ifg_index])
-            coh_std = np.zeros((len(self.ix), 1))
-            for i in range(len(self.ix)):
-                ph_values = ph_res_cpx[self.ix[i], ifg_index]
-                boot_vals = np.array([np.abs(np.sum(resample(ph_values))) / len(ph_values)
-                                      for _ in range(n_boot)])
-                coh_std[i] = np.std(boot_vals)
+            ph_values = ph_res_cpx[self.ix, :]
+            n_samples = ph_values.shape[1]
+            if n_samples == 0:
+                coh_std = np.zeros((len(self.ix), 1))
+            else:
+                rng = np.random.default_rng()
+                boot_mean = np.zeros((len(self.ix), 1), dtype=np.float64)
+                boot_M2 = np.zeros((len(self.ix), 1), dtype=np.float64)
+                for b in range(n_boot):
+                    sample_idx = rng.integers(0, n_samples, size=n_samples)
+                    boot_sample = np.take(ph_values, sample_idx, axis=1)
+                    boot_val = np.abs(np.sum(boot_sample, axis=1)) / n_samples
+                    boot_val = boot_val.reshape(-1, 1)
+                    delta = boot_val - boot_mean
+                    boot_mean += delta / (b + 1)
+                    boot_M2 += delta * (boot_val - boot_mean)
+                denom = max(n_boot - 1, 1)
+                coh_std = np.sqrt(boot_M2 / denom)
             del ph_res_cpx
             self.ix = self.ix[coh_std < gamma_stdev_reject]
             n_ps = len(self.ix)
@@ -1192,37 +1331,43 @@ class StaMPSStep:
                 self.low_pass = pm['low_pass'][0][0]
                 hw = self.n_win // 2  # half window size
 
-                for i in tqdm(range(n_ps), desc="   -> Smoothing pixels", unit="pixels"):
-                    ps_ij = pm['grid_ij'][self.ix[i], :]  # (row, col) index
-                    i_min = max(ps_ij[0] - hw, 0)
-                    i_max = i_min + self.n_win - 1
-                    if i_max >= self.n_i:
-                        i_min = i_min - (i_max - self.n_i + 1)
-                        i_max = self.n_i - 1
+                # Pre-compute all window bounds for all PS pixels
+                ps_ij_all = pm['grid_ij'][self.ix, :]
+                i_mins = np.maximum(ps_ij_all[:, 0] - hw, 0)
+                i_maxs = np.minimum(i_mins + self.n_win - 1, self.n_i - 1)
+                i_mins = np.maximum(i_mins - np.maximum(i_maxs - (self.n_i - 1), 0), 0)
+                
+                j_mins = np.maximum(ps_ij_all[:, 1] - hw, 0)
+                j_maxs = np.minimum(j_mins + self.n_win - 1, self.n_j - 1)
+                j_mins = np.maximum(j_mins - np.maximum(j_maxs - (self.n_j - 1), 0), 0)
 
-                    j_min = max(ps_ij[1] - hw, 0)
-                    j_max = j_min + self.n_win - 1
-                    if j_max >= self.n_j:
-                        j_min = j_min - (j_max - self.n_j + 1)
-                        j_max = self.n_j - 1
+                # Parallel processing function
+                def _smooth_pixel(i):
+                    ps_ij = ps_ij_all[i, :]
+                    i_min = int(i_mins[i])
+                    i_max = int(i_maxs[i])
+                    j_min = int(j_mins[i])
+                    j_max = int(j_maxs[i])
 
-                    i_min = max(i_min, 0)
-                    j_min = max(j_min, 0)
-
-                    ph_bit = pm['ph_grid'][int(i_min):int(i_max+1), int(j_min):int(j_max+1), :]
-
+                    ph_bit = pm['ph_grid'][i_min:i_max+1, j_min:j_max+1, :].copy()
                     ps_bit_i = ps_ij[0] - i_min
                     ps_bit_j = ps_ij[1] - j_min
 
                     if 0 <= ps_bit_i < ph_bit.shape[0] and 0 <= ps_bit_j < ph_bit.shape[1]:
-                        ph_bit[ps_bit_i.astype(int), ps_bit_j.astype(int), :] = 0
+                        ph_bit[int(ps_bit_i), int(ps_bit_j), :] = 0
 
                         ix_i = np.arange(ps_bit_i - (self.slc_osf - 1), ps_bit_i + (self.slc_osf - 1) + 1)
                         ix_j = np.arange(ps_bit_j - (self.slc_osf - 1), ps_bit_j + (self.slc_osf - 1) + 1)
                         ix_i = ix_i[(ix_i >= 0) & (ix_i < ph_bit.shape[0])]
                         ix_j = ix_j[(ix_j >= 0) & (ix_j < ph_bit.shape[1])]
 
-                        ph_bit[ix_i.astype(int), ix_j.astype(int)] = 0
+                        if len(ix_i) > 0 and len(ix_j) > 0:
+                            # Zero out all combinations of ix_i and ix_j (rectangular region)
+                            ix_i_int = ix_i.astype(int)
+                            ix_j_int = ix_j.astype(int)
+                            # Use meshgrid for efficient broadcasting
+                            ii_grid, jj_grid = np.meshgrid(ix_i_int, ix_j_int, indexing='ij')
+                            ph_bit[ii_grid, jj_grid, :] = 0
 
                         ph_filt = np.zeros((ph_bit.shape[0], ph_bit.shape[1], n_ifg), dtype=complex)
                         for i_ifg in range(n_ifg):
@@ -1230,9 +1375,26 @@ class StaMPSStep:
                                 ph_bit[:, :, i_ifg], self.clap_alpha, self.clap_beta, self.low_pass
                             )
 
-                        ph_patch2[i, :] = ph_filt[ps_bit_i.astype(int), ps_bit_j.astype(int), :]
+                        return i, ph_filt[int(ps_bit_i), int(ps_bit_j), :]
                     else:
-                        ph_patch2[i, :] = 0
+                        return i, np.zeros(n_ifg, dtype=np.complex64)
+
+                # Parallel execution
+                max_workers = self.clap_parallel_workers
+                if not max_workers or max_workers < 1:
+                    max_workers = os.cpu_count() or 1
+                max_workers = min(int(max_workers), n_ps)
+
+                if max_workers > 1 and n_ps > 1:
+                    with ThreadPoolExecutor(max_workers=max_workers) as executor:
+                        futures = {executor.submit(_smooth_pixel, i): i for i in range(n_ps)}
+                        for future in tqdm(as_completed(futures), total=n_ps, desc="   -> Smoothing pixels", unit="pixels"):
+                            i, result = future.result()
+                            ph_patch2[i, :] = result
+                else:
+                    for i in tqdm(range(n_ps), desc="   -> Smoothing pixels", unit="pixels"):
+                        _, result = _smooth_pixel(i)
+                        ph_patch2[i, :] = result
 
                 pm.pop('ph_grid', None)
                 bp = sio.loadmat(bpname)
@@ -1262,33 +1424,8 @@ class StaMPSStep:
                 ph_patch2 = sl['ph_patch2']
 
             pm['coh_ps'][self.ix] = coh_ps2
-            for i in range(len(D_A_max) - 1):
-                # Convert to numpy arrays and ensure proper shapes
-                mask = (D_A > D_A_max[i]) & (D_A <= D_A_max[i+1])
-                coh_chunk = pm['coh_ps'][mask]
-                D_A_mean[i] = np.mean(D_A[mask])
-                coh_chunk = coh_chunk[coh_chunk != 0]
-                Na = np.array([np.sum(np.digitize(coh_chunk, pm['coh_bins'][0]) == i) for i in range(1, len(pm['coh_bins'][0])+1)])
-                Nr = Nr_dist * np.sum(Na[:self.low_coh_thresh]) / np.sum(Nr_dist[:self.low_coh_thresh])
-                
-                Na[Na == 0] = 1  # avoid divide by zero
-                if select_method.upper() == 'PERCENT':
-                    percent_rand = np.flip(np.cumsum(np.flip(Nr)) / np.cumsum(np.flip(Na)))
-                else:
-                    percent_rand = np.flip(np.cumsum(np.flip(Nr)))
-                
-                ok_ix = np.where(percent_rand < self.max_percent_rand)[0]
-                if len(ok_ix) == 0:
-                    min_coh[i] = 1
-                else:
-                    min_fit_ix = np.amin(ok_ix) - 3
-                    if min_fit_ix <= 0:
-                        min_coh[i] = np.nan
-                    else:
-                        max_fit_ix = np.amin(ok_ix) + 2
-                        max_fit_ix[max_fit_ix > 100] = 100
-                        coeffs = np.polyfit(percent_rand[min_fit_ix:max_fit_ix], range(min_fit_ix * 0.01, max_fit_ix * 0.01, 0.01), 3)
-                        min_coh[i] = np.polyval(coeffs, self.max_percent_rand)
+            hist_counts, D_A_mean = _build_da_histogram(D_A, D_A_max, pm['coh_ps'])
+            min_coh = _derive_min_coh(hist_counts)
 
             nonnanix = ~np.isnan(min_coh)
             if sum(nonnanix.flatten()) < 1:
@@ -1617,7 +1754,7 @@ class StaMPSStep:
                         fid.write(f"{i} {xy_weed[i, 1]:.7f} {xy_weed[i, 2]:.7f}\n")
                 # Call triangle; save log in triangle_weed.log (match ps_weed.m logic)
                 triangle_log = os.path.join(base_dir, self.patch_dir, 'step4', 'triangle_weed.log')
-                ret = os.system(f"triangle -e {nodename} > {triangle_log}")
+                ret = os.system(f"{self.triangle_path} -e {nodename} > {triangle_log}")
                 if ret != 0:
                     raise RuntimeError("triangle command failed")
                 # Read .edge file (step4/psweed.2.edge)
@@ -3242,12 +3379,11 @@ class StaMPSStep:
                 base_dir += '/process' 
             nodename = os.path.join(base_dir, self.patch_dir, 'step6', 'unwrap.1.node')
             with open(nodename, 'w') as fid:
-                fid.write(f"{uw['n_ps'][0][0]} 2 0 0\n")
+                fid.write(f"{n_ps} 2 0 0\n")
                 for row in xy:
-                    fid.write(f"{int(row[0])} {int(row[1])} {int(row[2])}\n")
+                    fid.write(f"{row[0]} {row[1]} {row[2]}\n")
 
-            import os
-            os.system(f"triangle -e {nodename} > {nodename.replace('unwrap.1.node', 'triangle.log')}")
+            os.system(f"{self.triangle_path} -e {nodename} > {nodename.replace('unwrap.1.node', 'triangle.log')}")
 
             # Read edges
             with open(os.path.join(base_dir, self.patch_dir, 'step6', 'unwrap.2.edge'), 'r') as fid:
@@ -3270,16 +3406,9 @@ class StaMPSStep:
             n_ele = len(ele)
             if n_ele != N:
                 raise RuntimeError('missing lines in unwrap.2.ele')
-        except:
+        except Exception as e:
+            print(f"Warning: Error in _uw_interp: {e}")
             pass
-            ele = Delaunay(xy[:, [1, 2]]).simplices
-            edges_set = set()
-            for tri in ele:
-                for i in range(3):
-                    edge = tuple(sorted((tri[i], tri[(i + 1) % 3])))
-                    edges_set.add(edge)
-            edgs = np.array(list(edges_set))
-            edgs = np.hstack((np.arange(len(edgs)).reshape(-1, 1), edgs))
 
         # Grid mesh
         X, Y = np.meshgrid(np.arange(ncol), np.arange(nrow))
@@ -3668,6 +3797,16 @@ class StaMPSStep:
     def _uw_sb_unwrap_space_time(self, day, ifgday_ix, bperp, options):
         print('      -> Unwrapping in time-space...')
         start_time = time.perf_counter()
+        
+        # Initialize parallel workers if not already set
+        if not hasattr(self, 'clap_parallel_workers'):
+            self.parms.load()
+            clap_parallel_workers = self.parms.get('clap_parallel_workers')
+            try:
+                self.clap_parallel_workers = int(clap_parallel_workers) if clap_parallel_workers else self.config['computing_resources']['cpu']
+            except (TypeError, ValueError):
+                self.clap_parallel_workers = 0
+        
         uw = sio.loadmat(f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/step6/uw_grid.mat', squeeze_me=True)
         ui = sio.loadmat(f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/step6/uw_interp.mat', squeeze_me=True)
 
@@ -3717,95 +3856,6 @@ class StaMPSStep:
         for idx in zc_ix:
             ifgday_ix[ifgday_ix > idx] -= 1
         n = G.shape[1]
-
-        if np.size(options['temp']) != 0:
-            temp_flag = True
-        else:
-            temp_flag = False
-        
-        if temp_flag:
-            print(f"         -> Estimating temperature correlation (elapsed time={round(time.perf_counter() - start_time)}s)")
-    
-            ix = np.abs(bperp) < options['max_bperp_for_temp_est']
-            temp_sub = options['temp'][ix]
-            temp_range = np.amax(options['temp']) - np.amin(options['temp'])
-            temp_range_sub = np.amax(temp_sub) - np.amin(temp_sub)
-            dph_sub = dph_space[:, ix]  # only ifgs using ith image
-            
-            n_temp_wraps = options['n_temp_wraps'] * (temp_range_sub / temp_range)
-            
-            trial_mult = np.arange(-np.ceil(8 * n_temp_wraps), np.ceil(8 * n_temp_wraps)).astype(int)
-            n_trials = len(trial_mult)
-            trial_phase = temp_sub / temp_range_sub * (np.pi / 4)
-            
-            # Create a matrix of exp(-1j * trial_phase * trial_mult)
-            # trial_phase is (N,), trial_mult is (M,)
-            # Want a (N, M) matrix: each element exp(-1j * trial_phase[n] * trial_mult[m])
-            trial_phase_mat = np.exp(-1j * np.outer(trial_phase, trial_mult))
-            
-            Kt = np.zeros(ui['n_edge'], dtype=np.float32)
-            coh = np.zeros(ui['n_edge'], dtype=np.float32)
-            
-            for i in range(ui['n_edge']):
-                cpxphase = dph_sub[i, :].conj().T  # complex conjugate transpose, (N,)
-                cpxphase_mat = np.tile(cpxphase[:, np.newaxis], (1, n_trials))  # (N, n_trials)
-                phaser = trial_phase_mat * cpxphase_mat  # element-wise multiply (N, n_trials)
-                phaser_sum = np.sum(phaser, axis=0)      # sum over N for each trial, (n_trials,)
-                
-                coh_trial = np.abs(phaser_sum) / np.sum(np.abs(cpxphase))
-                coh_max_ix = np.argmax(coh_trial)
-                coh_max = coh_trial[coh_max_ix]
-                
-                # Find falling indices before peak
-                diff_before_peak = np.diff(coh_trial[:coh_max_ix])
-                falling_ix = np.where(diff_before_peak < 0)[0]
-                if falling_ix.shape[0] > 0:
-                    peak_start_ix = falling_ix[-1] + 1
-                else:
-                    peak_start_ix = 0
-                
-                # Find rising indices after peak
-                diff_after_peak = np.diff(coh_trial[coh_max_ix:])
-                rising_ix = np.where(diff_after_peak > 0)[0]
-                if rising_ix.shape[0] > 0:
-                    peak_end_ix = rising_ix[0] + coh_max_ix
-                else:
-                    peak_end_ix = n_trials
-                
-                # Zero out values between peak_start_ix and peak_end_ix (inclusive)
-                coh_trial[peak_start_ix:peak_end_ix + 1] = 0
-                
-                if coh_max - np.max(coh_trial) > 0.1:  # check peak prominence
-                    K0 = np.pi / 4 / temp_range_sub * trial_mult[coh_max_ix]
-                    resphase = cpxphase * np.exp(-1j * (K0 * temp_sub))
-                    
-                    offset_phase = np.sum(resphase)
-                    resphase = np.angle(resphase * np.conj(offset_phase))
-                    
-                    weighting = np.abs(cpxphase)
-                    # weighted least squares: mopt = (w*temp_sub) \ (w*resphase)
-                    # In Python: mopt = (w*temp_sub).T @ (w*resphase) / (w*temp_sub).T @ (w*temp_sub)
-                    numerator = np.sum(weighting * temp_sub * weighting * resphase)
-                    denominator = np.sum(weighting * temp_sub * weighting * temp_sub)
-                    mopt = numerator / denominator if denominator != 0 else 0
-                    
-                    Kt[i] = K0 + mopt
-                    
-                    phase_residual = cpxphase * np.exp(-1j * (Kt[i] * temp_sub))
-                    mean_phase_residual = np.sum(phase_residual)
-                    coh[i] = np.abs(mean_phase_residual) / np.sum(np.abs(phase_residual))
-            
-            # Set unreliable correlations to zero
-            Kt[coh < 0.31] = 0
-            
-            # Update dph_space by removing temperature phase term
-            dph_space = dph_space * np.exp(-1j * np.outer(Kt, options['temp'].T))
-            
-            if predef_flag:
-                dph_temp = np.dot(Kt, options['temp'].T)
-                dph_space_uw = dph_space_uw - dph_temp[predef_ix]
-                del dph_temp
-            dph_sub = dph_sub * np.exp(-1j * np.outer(Kt, temp_sub.T))
         
         if options['la_flag'].lower() == 'y':
             print(f"         -> Estimating look angle error (elapsed time={round(time.perf_counter() - start_time)}s)")
@@ -3879,7 +3929,8 @@ class StaMPSStep:
             K = np.zeros(ui['n_edge'], dtype=np.float32)
             coh = np.zeros(ui['n_edge'], dtype=np.float32)
             
-            for i in tqdm(range(ui['n_edge']), desc='         -> Reestimating edges info', unit="edges"):
+            # Parallel processing function for edge estimation
+            def _process_edge(i):
                 cpxphase = dph_sub[i, :].reshape(-1, 1)
                 cpxphase_mat = np.tile(cpxphase, (1, n_trials))
                 phaser = trial_phase_mat * cpxphase_mat
@@ -3905,20 +3956,36 @@ class StaMPSStep:
                     resphase = np.angle(resphase * np.conj(offset_phase))
                     weighting = np.abs(cpxphase).ravel()
                     mopt = np.linalg.lstsq((weighting * bperp_sub).reshape(-1, 1), weighting * resphase, rcond=None)[0]
-                    K[i] = K0 + mopt.item()
-                    phase_residual = cpxphase.ravel() * np.exp(-1j * (K[i] * bperp_sub))
+                    K_val = K0 + mopt.item()
+                    phase_residual = cpxphase.ravel() * np.exp(-1j * (K_val * bperp_sub))
                     mean_phase_residual = np.sum(phase_residual)
-                    coh[i] = np.abs(mean_phase_residual) / np.sum(np.abs(phase_residual))
+                    coh_val = np.abs(mean_phase_residual) / np.sum(np.abs(phase_residual))
+                    return i, K_val, coh_val
+                else:
+                    return i, 0.0, 0.0
+            
+            # Parallel execution
+            max_workers = self.clap_parallel_workers
+            if not max_workers or max_workers < 1:
+                max_workers = os.cpu_count() or 1
+            max_workers = min(int(max_workers), ui['n_edge'])
+            
+            if max_workers > 1 and ui['n_edge'] > 1:
+                with ThreadPoolExecutor(max_workers=max_workers) as executor:
+                    futures = {executor.submit(_process_edge, i): i for i in range(ui['n_edge'])}
+                    for future in tqdm(as_completed(futures), total=ui['n_edge'], desc='         -> Reestimating edges info', unit="edges"):
+                        i, K_val, coh_val = future.result()
+                        K[i] = K_val
+                        coh[i] = coh_val
+            else:
+                for i in tqdm(range(ui['n_edge']), desc='         -> Reestimating edges info', unit="edges"):
+                    _, K_val, coh_val = _process_edge(i)
+                    K[i] = K_val
+                    coh[i] = coh_val
                     
-            del cpxphase_mat
             del trial_phase_mat
-            del phaser
             del dph_sub
             K[coh < 0.31] = 0
-            if temp_flag:
-                dph_space[K==0, :] = dph_space[K==0, :] * np.exp(1j * Kt[K==0] * options['temp'].T)
-                Kt[K==0] = 0
-                K[Kt==0] = 0
             dph_space = dph_space * np.exp(-1j * np.outer(K, bperp.T))
             if predef_flag:
                 dph_scla = K * bperp.T
@@ -3930,8 +3997,6 @@ class StaMPSStep:
             dph_space_uw = np.angle(dph_space)
             if options['la_flag'].lower() == 'y':
                 dph_space_uw = dph_space_uw + K * bperp.T
-            if temp_flag:
-                dph_space_uw = dph_space_uw + Kt * options['temp'].T
             dph_noise = np.array([], dtype=np.complex128)
             sio.savemat(f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/step6/uw_space_time.mat', {'dph_space_uw': dph_space_uw, 'spread': spread, 'dph_noise': dph_noise})
         elif options['unwrap_method'] == '3D_NO_DEF':
@@ -3939,8 +4004,6 @@ class StaMPSStep:
             dph_space_uw = np.angle(dph_space)
             if options['la_flag'].lower() == 'y':
                 dph_space_uw = dph_space_uw + K * bperp.T
-            if temp_flag:
-                dph_space_uw = dph_space_uw + Kt * options['temp'].T
             sio.savemat(f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/step6/uw_space_time.mat', {'dph_space_uw': dph_space_uw, 'dph_noise': dph_noise, 'spread': spread})
         else:
             print(f'         -> Smoothing in time (elapsed time={round(time.perf_counter() - start_time)}s)')
@@ -3971,28 +4034,36 @@ class StaMPSStep:
                         dph_sub_angle = np.angle(dph_sub)
                         n_sub = len(day_sub)
                         dph_smooth = np.zeros((ui['n_edge'], n_sub), dtype=complex)
+                        
+                        # Pre-compute time differences matrix (n_sub x n_sub)
+                        time_win_sq = 2 * options['time_win']**2
+                        time_diff_matrix = day_sub[:, np.newaxis] - day_sub[np.newaxis, :]  # (n_sub, n_sub)
+                        
+                        # Pre-compute all weight factors at once
+                        weight_matrix = np.exp(-(time_diff_matrix**2) / time_win_sq)  # (n_sub, n_sub)
+                        weight_matrix = weight_matrix / np.sum(weight_matrix, axis=1, keepdims=True)  # Normalize each row
+                        
+                        # Vectorized computation for all time points
                         for i1 in range(n_sub):
-                            time_diff = (day_sub[i1] - day_sub).astype(np.float64)  # shape: (n_sub,)
-    
-                            weight_factor = np.exp(-(time_diff**2) / (2 * options['time_win']**2))
-                            weight_factor = weight_factor / np.sum(weight_factor)
-                            weight_factor = weight_factor.reshape(-1, 1) # shape: (n_sub, 1)
+                            weight_factor = weight_matrix[i1, :].reshape(-1, 1)  # (n_sub, 1)
+                            time_diff = time_diff_matrix[i1, :].astype(np.float64)  # (n_sub,)
 
-                            dph_mean = np.sum(dph_sub * np.repeat(weight_factor, ui['n_edge'], axis=1).T, axis=1) # shape: (n_edge,)
+                            # Vectorized weighted mean computation
+                            dph_mean = np.sum(dph_sub * weight_factor.T, axis=1)  # (n_edge,)
 
                             # Subtract weighted phase mean (wrapped)
                             dph_mean_angle = np.angle(dph_mean)
-                            dph_mean_adj = np.mod(dph_sub_angle - np.tile(dph_mean_angle, (n_sub, 1)).T + np.pi, 2 * np.pi) - np.pi  # shape: (n_edge, n_sub)
+                            dph_mean_adj = np.mod(dph_sub_angle - dph_mean_angle[:, np.newaxis] + np.pi, 2 * np.pi) - np.pi  # (n_edge, n_sub)
 
-                            GG = np.concatenate((np.ones((n_sub, 1)), time_diff.reshape(-1,1)), axis=1)  # shape: (n_sub, 1)
+                            GG = np.column_stack([np.ones(n_sub), time_diff])  # (n_sub, 2)
 
                             if GG.shape[0] > 1:
                                 L = np.linalg.cholesky(np.diag(weight_factor.ravel()))     # so V = L L^T
                                 GG_tilde = GG * weight_factor         # L^{-1} G
-                                dph_mean_adj_tilde = dph_mean_adj.T * weight_factor      # L^{-1} ph
+                                dph_mean_adj_tilde = dph_mean_adj.T * weight_factor     # L^{-1} ph
                                 m = np.linalg.lstsq(GG_tilde, dph_mean_adj_tilde, rcond=None)[0]
                             else:
-                                m = np.zeros((GG.shape[0], ui['n_edge']))
+                                m = np.zeros((GG.shape[1], ui['n_edge']))
 
                             # Reconstruct smoothed complex phase
                             dph_smooth[:, i1] = dph_mean * np.exp(1j * m[0, :])
@@ -4082,7 +4153,7 @@ class StaMPSStep:
                     dph_noise_sf = ph_noise[ui['edgs'][:,2],:] - ph_noise[ui['edgs'][:,1],:]
                     
                     m_minmax = np.array([-np.pi, np.pi])[np.newaxis,:] * np.array([0.5,0.25,1,0.25,1])[:,np.newaxis]
-                    anneal_opts = np.array([1,15,0,0,0,0,0])
+                    anneal_opts = np.array([2,30,0,0,0,0,0])
                     
                     covm = np.cov(dph_noise_sf.T) # Estimate covariance
                     try:
@@ -4162,28 +4233,51 @@ class StaMPSStep:
 
             if options['la_flag'].lower() == 'y':
                 dph_space_uw = dph_space_uw + K[:, np.newaxis] * bperp[np.newaxis, :]
-            if temp_flag:
-                dph_space_uw = dph_space_uw + Kt[:, np.newaxis] * options['temp'][np.newaxis, :]
             
             if options['scf_flag'].lower() == 'y':
                 print(f"         -> Calculating local phase gradients (elapsed time={round(time.time() - start_time)}s)")
 
                 ifreq_ij = np.full((n_ps, n_ifg), np.nan, dtype=np.float32)
                 jfreq_ij = np.full((n_ps, n_ifg), np.nan, dtype=np.float32)
-                ifgw = np.zeros((nrow, ncol))
                 uw = sio.loadmat(f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/step6/uw_grid.mat')
 
-                for i in range(n_ifg):
+                # Parallel processing function for gradient calculation
+                def _process_gradient(i):
+                    ifgw = np.zeros((nrow, ncol))
                     ifgw[nzix] = uw['ph'][:, i]
                     ifreq, jfreq, grad_ij, Hmag = self._gradient_filt(ifgw, options['prefilt_win'])
 
+                    ifreq_result = np.full(n_ps, np.nan, dtype=np.float32)
+                    jfreq_result = np.full(n_ps, np.nan, dtype=np.float32)
+
                     ix = ~np.isnan(ifreq) & (Hmag / (np.abs(ifreq) + 1) > 3)
                     if np.sum(ix) > 2:
-                        ifreq_ij[:, i] = griddata((grad_ij[ix, 1], grad_ij[ix, 0]), ifreq[ix], (ij[:, 1], ij[:, 0]), method='linear')
+                        ifreq_result = griddata((grad_ij[ix, 1], grad_ij[ix, 0]), ifreq[ix], (ij[:, 1], ij[:, 0]), method='linear')
 
                     ix = ~np.isnan(jfreq) & (Hmag / (np.abs(jfreq) + 1) > 3)
                     if np.sum(ix) > 2:
-                        jfreq_ij[:, i] = griddata((grad_ij[ix, 1], grad_ij[ix, 0]), jfreq[ix], (ij[:, 1], ij[:, 0]), method='linear')
+                        jfreq_result = griddata((grad_ij[ix, 1], grad_ij[ix, 0]), jfreq[ix], (ij[:, 1], ij[:, 0]), method='linear')
+
+                    return i, ifreq_result, jfreq_result
+
+                # Parallel execution
+                max_workers = self.clap_parallel_workers
+                if not max_workers or max_workers < 1:
+                    max_workers = os.cpu_count() or 1
+                max_workers = min(int(max_workers), n_ifg)
+
+                if max_workers > 1 and n_ifg > 1:
+                    with ThreadPoolExecutor(max_workers=max_workers) as executor:
+                        futures = {executor.submit(_process_gradient, i): i for i in range(n_ifg)}
+                        for future in tqdm(as_completed(futures), total=n_ifg, desc='         -> Computing gradients', unit='ifg'):
+                            i, ifreq_result, jfreq_result = future.result()
+                            ifreq_ij[:, i] = ifreq_result
+                            jfreq_ij[:, i] = jfreq_result
+                else:
+                    for i in range(n_ifg):
+                        _, ifreq_result, jfreq_result = _process_gradient(i)
+                        ifreq_ij[:, i] = ifreq_result
+                        jfreq_ij[:, i] = jfreq_result
 
                 del uw
 
@@ -4255,9 +4349,9 @@ class StaMPSStep:
         # Dynamic parameter configuration from config - use MATLAB defaults
         try:
             cost_params = self.config.get('unwrapping', {})
-            costscale = cost_params.get('costscale', 20)  # Standard MATLAB value
-            nshortcycle = cost_params.get('nshortcycle', 100)  # Standard MATLAB value  
-            maxshort = cost_params.get('maxshort', 1000)
+            costscale = cost_params.get('costscale', 100)  # Standard MATLAB value
+            nshortcycle = cost_params.get('nshortcycle', 200)  # Standard MATLAB value  
+            maxshort = cost_params.get('maxshort', 32000)
         except Exception as e:
             costscale = 80
             nshortcycle = 200  # Use standard MATLAB default
@@ -4405,18 +4499,8 @@ class StaMPSStep:
             f"OUTFILE {self.config['processing_parameters']['current_result']}/{self.patch_dir}/step6/snaphu.out\n"
             f"COSTINFILE {self.config['processing_parameters']['current_result']}/{self.patch_dir}/step6/snaphu.costinfile\n"
             "STATCOSTMODE  DEFO\n"
-            "NTILEROW 10\n"
-            "NTILECOL 10\n"
-            f"NEARRANGE {self.parms['near_range_slc']}\n"
-            "LAMBDA 0.031\n" 
-            "NLOOKSRANGE 4\n"
-            "NLOOKSAZ 4\n"
-            "ROWOVRLP 8\n"
-            "COLOVRLP 8\n"
-            "TILECOSTTHRESH 100\n"
             "INFILEFORMAT  COMPLEX_DATA\n"
             "OUTFILEFORMAT FLOAT_DATA\n"
-            f"NPROC {self.config['computing_resources']['cpu']}\n"
             f"LOGFILE {self.config['processing_parameters']['current_result']}/{self.patch_dir}/step6/snaphu.log\n"
         )
         
@@ -5194,14 +5278,15 @@ class StaMPSStep:
                                np.ones((ps['n_ps'][0][0], 1))))
             print("      **** z = ax^3 + by^3 + cx^2y + dy^2x + ex^2 + fy^2 + gxy + h")
 
-        ph_ramp = np.full(ph_all.shape, np.nan)
-        
+        ph_ramp = np.full_like(ph_all, np.nan)  # equivalent of NaN(size(ph_all))
+
         for k in range(ps['n_ifg'][0][0]):
-            ix = np.isnan(ph_all[:,k])
+            ix = np.isnan(ph_all[:, k])
             if ps['n_ps'][0][0] - np.sum(ix) > 5:
-                coeff = np.linalg.lstsq(A[~ix,:], ph_all[~ix,k], rcond=None)[0]
-                ph_ramp[:,k] = A @ coeff
-                ph_all[:,k] = ph_all[:,k] - ph_ramp[:,k]
+                # Select only rows where ph_all is not NaN
+                coeff = np.linalg.lstsq(A[~ix, :], ph_all[~ix, k], rcond=None)[0]
+                ph_ramp[:, k] = A @ coeff
+                ph_all[:, k] = ph_all[:, k] - ph_ramp[:, k]
             else:
                 print(f"Ifg {k} is not deramped")
                 
@@ -5394,7 +5479,7 @@ class StaMPSStep:
                     fid.write(f"{int(row[0])} {row[1]:.7f} {row[2]:.7f}\n")
 
             # Call triangle to generate edges
-            os.system(f"triangle -e {nodename} > {os.path.join(base_dir, self.patch_dir, 'step7', 'triangle_scla.log')}")
+            os.system(f"{self.triangle_path} -e {nodename} > {os.path.join(base_dir, self.patch_dir, 'step7', 'triangle_scla.log')}")
 
             # Read edges back
             with open(os.path.join(base_dir, self.patch_dir, 'step7', 'scla.2.edge'), 'r') as fid:
@@ -6017,7 +6102,7 @@ def run_normal():
     with open("in.json", "r") as f:
         in_json = json.load(f)
     project_name = in_json['PROJECT_NAME']
-    parms = Parms(project_name)
+    parms = Parms(project_name, project_path)
     parms.initialize()
     parms.load()
     parms.set('max_topo_err', in_json['max_topo_err'])
