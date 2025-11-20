@@ -592,6 +592,17 @@ class Download:
         if not master_result:
             self._log_status("No master product found")
             return False
+        
+        # Calculate total slaves (excluding master if it's new) - needed for progress tracking
+        total_slaves = 0
+        for month_products in monthly_products.values():
+            if master_result in self.search_result:
+                # Master is new, exclude it from slave count
+                month_slaves = [p for p in month_products if p != master_result]
+            else:
+                # Master is existing, all products are slaves
+                month_slaves = month_products
+            total_slaves += len(month_slaves)
             
         download_success = True
         master_success = False
@@ -639,17 +650,6 @@ class Download:
                 self._log_status("=== Downloading Slave Products by Month ===")
                 successful_slaves = 0
                 total_new_products = len(all_filtered_products)
-                
-                # Calculate total slaves (excluding master if it's new)
-                total_slaves = 0
-                for month_products in monthly_products.values():
-                    if master_result in self.search_result:
-                        # Master is new, exclude it from slave count
-                        month_slaves = [p for p in month_products if p != master_result]
-                    else:
-                        # Master is existing, all products are slaves
-                        month_slaves = month_products
-                    total_slaves += len(month_slaves)
                 
                 # Calculate total items to download (master + slaves)
                 total_items = 1 if master_result in self.search_result else 0
