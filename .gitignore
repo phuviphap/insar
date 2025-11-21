@@ -204,3 +204,5 @@ in.json
 model.json
 control.json
 pixel_regions.txt
+modules/snaphu/bin/
+modules/snaphu/bin/LI

@@ -21,6 +21,7 @@
     "MSIZE": 5,
     "OOBJ": null,
     "NROVERS": 2,
+    "goldfilt_flag": true,
     "max_topo_err": 10,
     "gamma_change_convergence": 0.005,
     "filter_grid_size": 50,

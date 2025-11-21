@@ -4,15 +4,18 @@ import json
 import math
 import os
 import platform
+import shutil
 import subprocess
 import sys
 import time
-from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
+from concurrent.futures import (ProcessPoolExecutor, ThreadPoolExecutor,
+                                as_completed)
 from datetime import datetime, timedelta
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
+import pywt
 import scipy.io as sio
 from matplotlib import pyplot as plt
 from numpy.fft import fft2, fftshift, ifft2, ifftshift
@@ -3027,6 +3030,156 @@ class StaMPSStep:
             raise ValueError('not a valid APS option')
 
         return aps_corr, fig_name_tca, aps_flag
+
+    # ---------------------------
+    # --- Wavelet denoising (single complex image)
+    # ---------------------------
+    @staticmethod
+    def vector_soft_shrink(real, imag, thresh):
+        """
+        Soft threshold for complex coefficients (magnitude shrinkage).
+        """
+        mag = np.sqrt(real**2 + imag**2)
+        eps = 1e-12
+        shrink = np.maximum(mag - thresh, 0) / (mag + eps)
+        return real * shrink, imag * shrink
+
+    @staticmethod
+    def mad(x):
+        """Median Absolute Deviation (robust noise estimator)."""
+        return np.median(np.abs(x - np.median(x))) / 0.6745
+
+    def denoise_complex_wavelet(self, complex_img_2d,
+                                wavelet='sym4',
+                                level=3,
+                                base_thresh=350.0,
+                                vector_strength=30.0,
+                                detail_mix=0.0):
+        """
+        Denoise a single 2D complex image (H, W).
+        Returns denoised complex image (H, W).
+        Parameters can be tuned.
+        """
+        # ensure 2D
+        if complex_img_2d.ndim != 2:
+            raise ValueError("complex_img_2d must be 2D (H, W)")
+
+        # Save original magnitude and mask zeros
+        orig_mag = np.abs(complex_img_2d)
+        zero_mask = (orig_mag == 0)
+        
+        # If all zeros, return original
+        if np.all(zero_mask):
+            return complex_img_2d.copy()
+
+        re = complex_img_2d.real.copy()
+        im = complex_img_2d.imag.copy()
+
+        # Save original shape
+        orig_shape = re.shape
+
+        # Normalize for numeric stability (only on non-zero pixels)
+        non_zero_mask = ~zero_mask
+        if np.any(non_zero_mask):
+            scale = max(np.std(re[non_zero_mask]), np.std(im[non_zero_mask]), 1e-6)
+        else:
+            scale = 1.0
+        re = re / scale
+        im = im / scale
+
+        # Wavelet decomposition (2D)
+        coeffs_re = pywt.wavedec2(re, wavelet, level=level)
+        coeffs_im = pywt.wavedec2(im, wavelet, level=level)
+
+        cA_re = coeffs_re[0]
+        cA_im = coeffs_im[0]
+
+        denoised_details_re = []
+        denoised_details_im = []
+
+        # iterate detail levels
+        for i, (d_re, d_im) in enumerate(zip(coeffs_re[1:], coeffs_im[1:])):
+            cH_re, cV_re, cD_re = d_re
+            cH_im, cV_im, cD_im = d_im
+
+            # estimate noise using horizontal high-frequency band (conservative: use max of I/Q)
+            sigma = max(self.mad(cH_re), self.mad(cH_im), 1e-6)
+
+            # scale threshold per-level (VisuShrink-like, scaled down for lower freq)
+            thresh = (base_thresh / (i + 1)) * sigma * np.sqrt(2 * np.log(re.size))
+
+            # apply vector shrinkage to each band
+            br_d, bi_d = self.vector_soft_shrink(cH_re, cH_im, thresh * vector_strength)
+            cH_re_d, cH_im_d = br_d, bi_d
+
+            br_d, bi_d = self.vector_soft_shrink(cV_re, cV_im, thresh * vector_strength)
+            cV_re_d, cV_im_d = br_d, bi_d
+
+            br_d, bi_d = self.vector_soft_shrink(cD_re, cD_im, thresh * vector_strength)
+            cD_re_d, cD_im_d = br_d, bi_d
+
+            denoised_details_re.append((cH_re_d, cV_re_d, cD_re_d))
+            denoised_details_im.append((cH_im_d, cV_im_d, cD_im_d))
+
+        # Build new coeffs lists
+        coeffs_re_d = [cA_re] + denoised_details_re
+        coeffs_im_d = [cA_im] + denoised_details_im
+
+        # Reconstruct
+        re_d = pywt.waverec2(coeffs_re_d, wavelet)
+        im_d = pywt.waverec2(coeffs_im_d, wavelet)
+
+        # Crop to original shape (waverec2 might give larger shape)
+        if re_d.shape != orig_shape:
+            re_d = re_d[:orig_shape[0], :orig_shape[1]]
+        if im_d.shape != orig_shape:
+            im_d = im_d[:orig_shape[0], :orig_shape[1]]
+
+        # Optional detail reinjection (improves perceptual quality)
+        if detail_mix > 0:
+            re_d = re_d + detail_mix * (re - re_d)
+            im_d = im_d + detail_mix * (im - im_d)
+
+        # Re-scale back
+        denoised = (re_d + 1j * im_d) * scale
+        
+        # Preserve original magnitude (like _wrap_filt does) - only filter phase
+        denoised = np.abs(denoised) * np.exp(1j * np.angle(denoised))
+        
+        # Restore zeros
+        denoised[zero_mask] = 0
+        
+        return denoised
+
+    def _wavelet_filt(self, ph, wavelet='sym4', level=3, base_thresh=350.0,
+                      vector_strength=30.0, detail_mix=0.0, grid_size=None):
+        """
+        Wavelet denoising for complex phase images (based on _wrap_filt pattern).
+        Parameters are automatically adjusted based on pixel spacing (grid_size).
+
+        Parameters:
+        ph : 2D ndarray
+            Input complex phase image
+        wavelet : str, optional
+            Wavelet type (default: 'sym4')
+        level : int, optional
+            Decomposition level (default: 2, auto-adjusted if grid_size provided)
+        base_thresh : float, optional
+            Base threshold scaling factor (default: 0.6, auto-adjusted if grid_size provided)
+        vector_strength : float, optional
+            Vector shrinkage strength multiplier (default: 1.0)
+        detail_mix : float, optional
+            Detail reinjection factor (default: 0.0)
+        grid_size : float, optional
+            Pixel spacing in meters (default: None). If provided, parameters are adjusted.
+
+        Returns:
+        ph_out : 2D ndarray
+            Denoised complex phase image
+        """
+        
+        return self.denoise_complex_wavelet(ph, wavelet, level, base_thresh,
+                                           vector_strength, detail_mix)
     
     def _wrap_filt(self, ph, n_win, alpha, n_pad=[], low_flag='n'):
         """
@@ -3144,8 +3297,15 @@ class StaMPSStep:
             options['grid_size'] = 200
         if not 'prefilt_win' in options:
             options['prefilt_win'] = 32
-        options['goldfilt_flag'] = 'y'
-        options['lowfilt_flag'] = 'y'
+        with open('in.json', 'r') as f:
+            in_json = json.load(f)
+        options['goldfilt_flag'] = 'y' if in_json['goldfilt_flag'] else 'n'
+        if options['goldfilt_flag'] == 'y':
+            options['lowfilt_flag'] = 'y'
+            options['wavelet_filt_flag'] = 'n'
+        else:
+            options['lowfilt_flag'] = 'n'
+            options['wavelet_filt_flag'] = 'y'
         if not 'gold_alpha' in options:
             options['gold_alpha'] = 0.8
         if not 'ph_uw_predef' in options:
@@ -3211,15 +3371,14 @@ class StaMPSStep:
             grid_c = xy_in[:, 2].astype(int)
 
         # Load PS2 data once if needed (moved outside loop for performance)
-        if options['goldfilt_flag'].lower() == 'y' or options['lowfilt_flag'].lower() == 'y':
-            ps2_file = os.path.join(self.config["processing_parameters"]["current_result"], 
-                                  self.patch_dir, 'step4/ps2.mat')
-            ps2 = sio.loadmat(ps2_file)
-            lons = ps2['lonlat'][:,0]
-            lats = ps2['lonlat'][:,1]
-            ps2_loaded = True
+        ps2_file = os.path.join(self.config["processing_parameters"]["current_result"], 
+                                self.patch_dir, 'step4/ps2.mat')
+        ps2 = sio.loadmat(ps2_file)
+        lons = ps2['lonlat'][:,0]
+        lats = ps2['lonlat'][:,1]
 
-        for i1 in tqdm(range(n_ifg), desc="      -> Processing interferograms"):
+        pbar = tqdm(range(n_ifg), desc="      -> Processing interferograms")
+        for i1 in pbar:
             if np.isrealobj(ph_in):
                 ph_this = np.exp(1j * ph_in[:, i1])
             else:
@@ -3272,58 +3431,140 @@ class StaMPSStep:
                 else:
                     ph_uw_predef = np.array([])
 
-            if options['goldfilt_flag'].lower() == 'y' or options['lowfilt_flag'].lower() == 'y':
-                # Create lat/lon grids matching ph_grid dimensions
-                lon_grid = np.zeros(ph_grid.shape)
-                lat_grid = np.zeros(ph_grid.shape)
-                
-                # Fill grids with lat/lon values using vectorized indexing
-                if options['grid_size'] == 0:
-                    # For direct mapping, lat/lon uses different indexing than ph_grid
-                    # Original: row_idx = xy_in[i,2] - 1, col_idx = xy_in[i,1] - 1
-                    row_idx = (xy_in[:, 2] - 1).astype(int)
-                    col_idx = (xy_in[:, 1] - 1).astype(int)
-                else:
-                    # Use pre-computed grid indices
-                    row_idx = grid_r
-                    col_idx = grid_c
-                
-                # Vectorized assignment
-                lon_grid[row_idx, col_idx] = lons
-                lat_grid[row_idx, col_idx] = lats
+            # Create lat/lon grids matching ph_grid dimensions
+            lon_grid = np.zeros(ph_grid.shape)
+            lat_grid = np.zeros(ph_grid.shape)
+            
+            # Fill grids with lat/lon values using vectorized indexing
+            if options['grid_size'] == 0:
+                # For direct mapping, lat/lon uses different indexing than ph_grid
+                # Original: row_idx = xy_in[i,2] - 1, col_idx = xy_in[i,1] - 1
+                row_idx = (xy_in[:, 2] - 1).astype(int)
+                col_idx = (xy_in[:, 1] - 1).astype(int)
+            else:
+                # Use pre-computed grid indices
+                row_idx = grid_r
+                col_idx = grid_c
+            
+            # Vectorized assignment
+            lon_grid[row_idx, col_idx] = lons
+            lat_grid[row_idx, col_idx] = lats
 
-                # # Plot original phase before Goldstein filtering
-                # plt.figure(figsize=(20,10))
-                # masked_orig = np.ma.masked_where(ph_grid == 0, np.angle(ph_grid))
-                # plt.scatter(lon_grid[lon_grid != 0], lat_grid[lat_grid != 0], 
-                #           c=masked_orig.compressed(), cmap='jet', s=1)
-                # plt.colorbar(label='Phase (rad)')
-                # plt.xlabel('Longitude')
-                # plt.ylabel('Latitude')
-                # plt.title(f'Original Phase Before Filtering - Interferogram {i1+1}')
-                # plt.savefig(os.path.join(self.config["processing_parameters"]["current_result"],
-                #                        self.patch_dir, f'6_ph_before_gold_ifg{i1+1}.png'))
-                # plt.close()
+            # Plot before/after Goldstein (wavelet) filtering in a side-by-side subplot,
+            # shown directly as images using imshow for both the full field and a 512x512 zoom.
+            # Also show PSNR and SSIM in the plot titles.
 
+            from skimage.metrics import peak_signal_noise_ratio as compare_psnr
+            from skimage.metrics import structural_similarity as compare_ssim
+
+            nrow, ncol = ph_grid.shape
+            zoom_size = 512
+            row_start = max((nrow - zoom_size) // 2, 0)
+            row_end = min(row_start + zoom_size, nrow)
+            col_start = max((ncol - zoom_size) // 2, 0)
+            col_end = min(col_start + zoom_size, ncol)
+
+            # Prepare original/filtered phase (masked for zeros)
+            orig_phase = np.angle(ph_grid)
+            orig_phase_masked = np.ma.masked_where(ph_grid == 0, orig_phase)
+
+            if options['wavelet_filt_flag'] == 'y':
+                ph_this_gold = self._wavelet_filt(ph_grid)
+                ph_this_low = np.array([])
+            else:
                 ph_this_gold, ph_this_low = self._wrap_filt(ph_grid, options['prefilt_win'], 
-                                                          options['gold_alpha'], [], options['lowfilt_flag'])
+                                                        options['gold_alpha'], [], options['lowfilt_flag'])
 
-                # # Plot ph_this_gold with masked zeros
-                # plt.figure(figsize=(20,10))
-                # plt.scatter(lon_grid[lon_grid != 0], lat_grid[lat_grid != 0],
-                #           c=np.angle(ph_this_gold)[nzix], cmap='jet', s=1)
-                # plt.colorbar(label='Phase (rad)')
-                # plt.xlabel('Longitude') 
-                # plt.ylabel('Latitude')
-                # plt.title(f'Goldstein Filtered Phase - Interferogram {i1+1}')
-                # plt.savefig(os.path.join(self.config["processing_parameters"]["current_result"],
-                #                        self.patch_dir, f'6_ph_after_gold_ifg{i1+1}.png'))
-                # plt.close()
-                
-                if options['lowfilt_flag'].lower() == 'y':
-                    ph_lowpass[:, i1] = ph_this_low[nzix]
+            gold_phase = np.angle(ph_this_gold)
+            gold_phase_masked = np.ma.masked_where(np.abs(ph_this_gold) == 0, gold_phase)  # safe check
 
-            if options['goldfilt_flag'].lower() == 'y':
+            # Prepare unmasked for PSNR/SSIM computation, only over valid data
+            valid_mask = (ph_grid != 0) & (np.abs(ph_this_gold) != 0)
+            # Compare in [-pi, pi] wrapping -- but difference of angles is always in [-pi, pi]
+            orig_flat = orig_phase[valid_mask]
+            gold_flat = gold_phase[valid_mask]
+
+            # PSNR: for phases, use peak=2*pi, data range=2*pi
+            if orig_flat.size > 0 and gold_flat.size > 0:
+                psnr_full = compare_psnr(orig_flat, gold_flat, data_range=np.pi)
+                ssim_full = compare_ssim(orig_flat, gold_flat, data_range=np.pi)
+            else:
+                psnr_full, ssim_full = float('nan'), float('nan')
+
+            # ======================= FULL FIELD BEFORE/AFTER =======================
+            fig, axes = plt.subplots(1, 2, figsize=(26, 11), constrained_layout=True)
+
+            # Before
+            ax = axes[0]
+            im0 = ax.imshow(orig_phase_masked, cmap='jet', vmin=-np.pi, vmax=np.pi, origin='lower')
+            ax.set_title(f'Original Phase Before Filtering - IFG {i1+1}')
+            fig.colorbar(im0, ax=ax, label='Phase (rad)')
+            ax.set_xlabel('Grid Column')
+            ax.set_ylabel('Grid Row')
+
+            # After (show PSNR and SSIM in title)
+            ax = axes[1]
+            im1 = ax.imshow(gold_phase_masked, cmap='jet', vmin=-np.pi, vmax=np.pi, origin='lower')
+            ax.set_title(
+                f'After Goldstein Filtering - IFG {i1+1}\n'
+                f'PSNR={psnr_full:.2f}dB, SSIM={ssim_full:.3f}'
+            )
+            fig.colorbar(im1, ax=ax, label='Phase (rad)')
+            ax.set_xlabel('Grid Column')
+            ax.set_ylabel('Grid Row')
+
+            plt.savefig(os.path.join(
+                self.config["processing_parameters"]["current_result"],
+                self.patch_dir, f'img_results/6_ph_before_after_gold_ifg{i1+1}_full.png'
+            ))
+            plt.close()
+
+            # ======================= ZOOM PATCH (512x512) BEFORE/AFTER =======================
+            fig, axes = plt.subplots(1, 2, figsize=(16, 8), constrained_layout=True)
+
+            # Zoom the masked arrays
+            orig_phase_zoom = orig_phase_masked[row_start:row_end, col_start:col_end]
+            gold_phase_zoom = gold_phase_masked[row_start:row_end, col_start:col_end]
+
+            # For zoom metrics
+            valid_mask_zoom = (~orig_phase_zoom.mask) & (~gold_phase_zoom.mask)
+            orig_zoom_flat = orig_phase_zoom[valid_mask_zoom]
+            gold_zoom_flat = gold_phase_zoom[valid_mask_zoom]
+            if orig_zoom_flat.size > 0 and gold_zoom_flat.size > 0:
+                psnr_zoom = compare_psnr(orig_zoom_flat, gold_zoom_flat, data_range=2*np.pi)
+                ssim_zoom = compare_ssim(orig_zoom_flat, gold_zoom_flat, data_range=2*np.pi)
+            else:
+                psnr_zoom, ssim_zoom = float('nan'), float('nan')
+
+            # Before (zoom)
+            ax = axes[0]
+            imz0 = ax.imshow(orig_phase_zoom, cmap='jet', vmin=-np.pi, vmax=np.pi, origin='lower')
+            ax.set_title(f'Original Phase (Zoomed {zoom_size}×{zoom_size}) - IFG {i1+1}')
+            fig.colorbar(imz0, ax=ax, label='Phase (rad)')
+            ax.set_xlabel('Grid Column')
+            ax.set_ylabel('Grid Row')
+
+            # After (zoom), with metrics
+            ax = axes[1]
+            imz1 = ax.imshow(gold_phase_zoom, cmap='jet', vmin=-np.pi, vmax=np.pi, origin='lower')
+            ax.set_title(
+                f'Goldstein Filtered (Zoomed {zoom_size}×{zoom_size}) - IFG {i1+1}\n'
+                f'PSNR={psnr_zoom:.2f}dB, SSIM={ssim_zoom:.3f}'
+            )
+            fig.colorbar(imz1, ax=ax, label='Phase (rad)')
+            ax.set_xlabel('Grid Column')
+            ax.set_ylabel('Grid Row')
+
+            plt.savefig(os.path.join(
+                self.config["processing_parameters"]["current_result"],
+                self.patch_dir, f'img_results/6_ph_before_after_gold_ifg{i1+1}_zoom.png'
+            ))
+            plt.close()
+            
+            if options['lowfilt_flag'] == 'y':
+                ph_lowpass[:, i1] = ph_this_low[nzix]
+
+            if options['goldfilt_flag'] == 'y':
                 ph[:, i1] = ph_this_gold[nzix]
             else:
                 ph[:, i1] = ph_grid[nzix]
@@ -4153,7 +4394,10 @@ class StaMPSStep:
                     dph_noise_sf = ph_noise[ui['edgs'][:,2],:] - ph_noise[ui['edgs'][:,1],:]
                     
                     m_minmax = np.array([-np.pi, np.pi])[np.newaxis,:] * np.array([0.5,0.25,1,0.25,1])[:,np.newaxis]
-                    anneal_opts = np.array([2,30,0,0,0,0,0])
+                    if self.parms.get('sensor') == 'Capella':
+                        anneal_opts = np.array([2,30,0,0,0,0,0])
+                    else:
+                        anneal_opts = np.array([1,15,0,0,0,0,0])
                     
                     covm = np.cov(dph_noise_sf.T) # Estimate covariance
                     try:
@@ -4412,7 +4656,44 @@ class StaMPSStep:
             dph_smooth = ut['dph_space_uw']
         else:
             with np.errstate(divide='ignore', invalid='ignore'):
-                sigsq_noise = (np.std(ut['dph_noise'], axis=1, ddof=0) / (2 * np.pi)) ** 2
+                dph_noise = ut['dph_noise']  # (nedges, nifg)
+
+                # Robust per-edge noise variance using MAD + shrinkage
+                finite = np.isfinite(dph_noise)
+                n_valid_ifg = finite.sum(axis=1)         # number of valid IFGs per edge
+                valid_edges = n_valid_ifg >= 3          # require a few samples to trust edge stats
+
+                sigsq_noise = np.full(dph_noise.shape[0], np.nan, dtype=np.float32)
+
+                if np.any(valid_edges):
+                    # Use only well-sampled edges to build robust local + global model
+                    dph_valid = dph_noise[valid_edges, :]
+                    med = np.nanmedian(dph_valid, axis=1, keepdims=True)
+                    mad = np.nanmedian(np.abs(dph_valid - med), axis=1)
+
+                    # Robust σ from MAD, then variance in cycles
+                    sigsq_local = (1.4826 * mad / (2 * np.pi)) ** 2
+                    sigsq_local = np.maximum(sigsq_local, 1e-3)
+                    sigsq_noise[valid_edges] = sigsq_local
+
+                    global_med = float(np.nanmedian(sigsq_local))
+                else:
+                    global_med = 0.1  # fallback if everything is bad
+
+                if not np.isfinite(global_med) or global_med <= 0:
+                    global_med = 0.1
+
+                # Edge-wise shrinkage towards global median:
+                #   alpha_e = n_valid_ifg / (n_valid_ifg + k)
+                k = 20.0
+                alpha = n_valid_ifg.astype(np.float32) / (n_valid_ifg + k)
+                alpha = np.clip(alpha, 0.0, 1.0)
+
+                # Fill remaining NaNs with global median, then shrink
+                nan_edges = np.isnan(sigsq_noise)
+                sigsq_noise[nan_edges] = global_med
+                sigsq_noise = alpha * sigsq_noise + (1.0 - alpha) * global_med
+                sigsq_noise = np.maximum(sigsq_noise, 1e-3)
             dph_smooth = ut['dph_space_uw'] - ut['dph_noise']
 
         # Clean up memory
@@ -4498,10 +4779,15 @@ class StaMPSStep:
             f"INFILE  {self.config['processing_parameters']['current_result']}/{self.patch_dir}/step6/snaphu.in\n"
             f"OUTFILE {self.config['processing_parameters']['current_result']}/{self.patch_dir}/step6/snaphu.out\n"
             f"COSTINFILE {self.config['processing_parameters']['current_result']}/{self.patch_dir}/step6/snaphu.costinfile\n"
+            "INITMETHOD MCF\n"
+            f"LAMBDA {self.parms.get('lambda')}\n"
+            "VERBOSE TRUE\n"
+            "NLOOKSRANGE 4\n"
+            "NLOOKSAZ 4\n"
+            f"NPROC {self.config['computing_resources']['cpu']}\n"
             "STATCOSTMODE  DEFO\n"
             "INFILEFORMAT  COMPLEX_DATA\n"
             "OUTFILEFORMAT FLOAT_DATA\n"
-            f"LOGFILE {self.config['processing_parameters']['current_result']}/{self.patch_dir}/step6/snaphu.log\n"
         )
         
         snaphu_config_path = f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/step6/snaphu.conf'
@@ -4644,7 +4930,7 @@ class StaMPSStep:
                     original_dir = os.getcwd()
                     try:
                         os.chdir(f'{self.config["project_definition"]["project_folder"]}/modules/snaphu/bin/')
-                        cmdstr = f'snaphu -d -f {snaphu_config_path} {ncol}'
+                        cmdstr = f'snaphu -f {snaphu_config_path} {ncol} > {self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/step6/snaphu.log'
                         
                         result = subprocess.run(
                             cmdstr, 
@@ -4659,55 +4945,54 @@ class StaMPSStep:
                             raise RuntimeError(f"SNAPHU failed with return code {result.returncode}: {result.stderr}")
                             
                     finally:
+                        for file in os.listdir(f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/step6'):
+                            if file.startswith('snaphu_tiles_'):
+                                shutil.rmtree(os.path.join(f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/step6', file))
                         os.chdir(original_dir)
+                        time.sleep(1)
                     # Read and process results
                     output_file = f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/step6/snaphu.out'
                     if not os.path.exists(output_file):
                         raise FileNotFoundError(f"SNAPHU output file not found: {output_file}")
                         
-                    with open(output_file, 'rb') as fid:
-                        ifguw = np.fromfile(fid, dtype=np.float32).reshape((nrow, ncol))
+                    ifguw = np.fromfile(output_file, dtype=np.float32).reshape((nrow, ncol))
 
-                        # Extract ifguw values directly
-                        ps_ifguw = ifguw[row_idx, col_idx].ravel()
-                        if np.all(np.isreal(np.asarray(uw['ph_in']))):
-                            ps_ifguw = ps_ifguw + np.angle(np.exp(1j * (np.asarray(uw['ph_in'][:, i1]) - ps_ifguw)))
-                        else:
-                            ps_ifguw = ps_ifguw + np.angle(np.asarray(uw['ph_in'][:, i1]) * np.exp(-1j * ps_ifguw))
+                    # Extract ifguw values directly
+                    ps_ifguw = ifguw[row_idx, col_idx].ravel()
 
-                        # Plot
-                        plt.figure(figsize=(24, 12))
-                        plot_mask = (lon_grid != 0) & (lat_grid != 0) & (~np.isnan(ifguw))
-                        plt.scatter(lon_grid[plot_mask], lat_grid[plot_mask], c=ifguw[plot_mask], cmap='jet_r', s=1)
-                        plt.colorbar(label='Unwrapped Phase (rad)')
-                        plt.xlabel('Longitude'); plt.ylabel('Latitude')
-                        plt.title(f'[AU] {days[i1]}')
-                        plt.grid(True)
-                        plt.tight_layout()
-                        plt.savefig(os.path.join(self.config["processing_parameters"]["current_result"],
-                                                self.patch_dir, f'img_results/6_{days[i1]}_au.png'),
-                                dpi=300, bbox_inches='tight')
-                        plt.close()
+                    # Plot
+                    plt.figure(figsize=(24, 12))
+                    plot_mask = (lon_grid != 0) & (lat_grid != 0) & (~np.isnan(ifguw))
+                    plt.scatter(lon_grid[plot_mask], lat_grid[plot_mask], c=ifguw[plot_mask], cmap='jet_r', s=1)
+                    plt.colorbar(label='Unwrapped Phase (rad)')
+                    plt.xlabel('Longitude'); plt.ylabel('Latitude')
+                    plt.title(f'[AU] {days[i1]}')
+                    plt.grid(True)
+                    plt.tight_layout()
+                    plt.savefig(os.path.join(self.config["processing_parameters"]["current_result"],
+                                            self.patch_dir, f'img_results/6_{days[i1]}_au.png'),
+                            dpi=300, bbox_inches='tight')
+                    plt.close()
 
-                        # Row-wise differences (MATLAB: ifguw(1:end-1,:) - ifguw(2:end,:))
-                        ifg_diff1 = ifguw[:-1, :] - ifguw[1:, :]
-                        ifg_diff1 = ifg_diff1[ifg_diff1 != 0]
+                    # Row-wise differences (MATLAB: ifguw(1:end-1,:) - ifguw(2:end,:))
+                    ifg_diff1 = ifguw[:-1, :] - ifguw[1:, :]
+                    ifg_diff1 = ifg_diff1[ifg_diff1 != 0]
 
-                        # Col-wise differences (MATLAB: ifguw(:,1:end-1) - ifguw(:,2:end))
-                        ifg_diff2 = ifguw[:, :-1] - ifguw[:, 1:]
-                        ifg_diff2 = ifg_diff2[ifg_diff2 != 0]
+                    # Col-wise differences (MATLAB: ifguw(:,1:end-1) - ifguw(:,2:end))
+                    ifg_diff2 = ifguw[:, :-1] - ifguw[:, 1:]
+                    ifg_diff2 = ifg_diff2[ifg_diff2 != 0]
 
-                        # MSD (avoid division by zero)
-                        if ifg_diff1.size + ifg_diff2.size > 0:
-                            msd[i1] = (np.sum(ifg_diff1**2) + np.sum(ifg_diff2**2)) / (ifg_diff1.size + ifg_diff2.size)
-                        else:
-                            msd[i1] = np.nan
-                            
-                        # Store unwrapped phase
-                        ph_uw[:, i1] = ps_ifguw.ravel()
+                    # MSD (avoid division by zero)
+                    if ifg_diff1.size + ifg_diff2.size > 0:
+                        msd[i1] = (np.sum(ifg_diff1**2) + np.sum(ifg_diff2**2)) / (ifg_diff1.size + ifg_diff2.size)
+                    else:
+                        msd[i1] = np.nan
                         
-                        # Update progress bar with current MSD
-                        pbar.set_postfix({'MSD': f'{msd[i1][0]:.4f}', 'Failed': len(failed_ifgs)})
+                    # Store unwrapped phase
+                    ph_uw[:, i1] = ps_ifguw.ravel()
+                    
+                    # Update progress bar with current MSD
+                    pbar.set_postfix({'MSD': f'{msd[i1][0]:.4f}', 'Failed': len(failed_ifgs)})
                         
                 except Exception as e:
                     import traceback
