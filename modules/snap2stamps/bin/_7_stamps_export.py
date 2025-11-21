@@ -45,8 +45,12 @@ class StaMPSExporter:
         self._setup_logging()
         
     def _setup_folders(self):
+        # If folder path is already determined, don't recalculate
+        if hasattr(self, 'main_result_folder') and self.main_result_folder:
+            return
+        
         _, tail = os.path.split(self.config["project_definition"]["master"])
-        project_outputs = os.listdir(os.path.join(self.config["project_definition"]["stamp_folder"], self.project_result))
+        stamp_folder = self.config["project_definition"]["stamp_folder"]
         comsar = bool(int(self.config["api_flags"]["comsar"]))
         if self.stamps_flag == "NORMAL":
             self.core = "NORMAL"
@@ -54,20 +58,71 @@ class StaMPSExporter:
             self.core = "PSDS"
         elif comsar and self.stamps_flag != "NORMAL":
             self.core = "ComSAR"
-        if project_outputs:
-            project_outputs = sorted(project_outputs, key=lambda x: int(x.split("_v")[-1]))
-            mark = int(project_outputs[-1].split("_v")[-1])+1
-            if self.renew_flag:
-                self.main_result_folder = f"{self.config['project_definition']['stamp_folder']}{self.project_result}INSAR_{tail[:8]}_{self.core}_v{mark}"
-            else:
-                self.main_result_folder = f"{self.config['project_definition']['stamp_folder']}{self.project_result}INSAR_{tail[:8]}_{self.core}_v{mark-1}"
+        
+        # Check both locations: stamp_folder directly and stamp_folder/project_result
+        search_paths = [stamp_folder]
+        if self.project_result:
+            search_paths.append(os.path.join(stamp_folder, self.project_result))
+        
+        # Get ALL folders from all search paths
+        all_folders = []
+        for search_path in search_paths:
+            if os.path.exists(search_path):
+                folders = [f for f in os.listdir(search_path) 
+                          if os.path.isdir(os.path.join(search_path, f))]
+                all_folders.extend(folders)
+        
+        # Remove duplicates
+        all_folders = list(set(all_folders))
+        
+        # Find all folders matching the pattern INSAR_*_*_v* (any date, any core type)
+        # Extract version numbers from all matching folders
+        version_numbers = []
+        for folder in all_folders:
+            # Check if folder matches pattern: INSAR_YYYYMMDD_*_v*
+            if folder.startswith("INSAR_") and "_v" in folder:
+                try:
+                    # Extract version number (everything after "_v")
+                    version_str = folder.split("_v")[-1]
+                    version_num = int(version_str)
+                    version_numbers.append(version_num)
+                except (ValueError, IndexError):
+                    # Skip folders that don't match the pattern
+                    pass
+        
+        # Get the largest version number across ALL folders
+        largest_version = max(version_numbers) if version_numbers else 0
+        
+        # Determine base path (use stamp_folder as default)
+        base_path = stamp_folder
+        
+        if self.renew_flag:
+            # Create a new version: largest version + 1
+            new_version = largest_version + 1
+            self.main_result_folder = os.path.join(base_path, f"INSAR_{tail[:8]}_{self.core}_v{new_version}")
         else:
-            self.main_result_folder = f"{self.config['project_definition']['stamp_folder']}{self.project_result}INSAR_{tail[:8]}_{self.core}_v1"
+            # Use the largest existing version with our expected prefix
+            if largest_version > 0:
+                # Check if a folder with our prefix and largest version exists
+                existing_folder = f"INSAR_{tail[:8]}_{self.core}_v{largest_version}"
+                existing_path = os.path.join(base_path, existing_folder)
+                if os.path.exists(existing_path):
+                    self.main_result_folder = existing_path
+                else:
+                    # Use the largest version but create with our prefix
+                    self.main_result_folder = os.path.join(base_path, f"INSAR_{tail[:8]}_{self.core}_v{largest_version}")
+            else:
+                # No existing folders found, create v1
+                self.main_result_folder = os.path.join(base_path, f"INSAR_{tail[:8]}_{self.core}_v1")
 
-        # For non-tiled exports, create the raw folder directly
+        # Don't create folders here - just determine the path
+        # Folders will be created when actually exporting
+        # For non-tiled exports, set the output folder path
         if not hasattr(self, 'is_tiled') or not self.is_tiled:
             self.outputexportfolder = os.path.join(self.main_result_folder, "raw")
-            os.makedirs(self.outputexportfolder, exist_ok=True)
+        else:
+            # For tiled exports, outputexportfolder will be set in _export_single_part
+            pass
 
     def _setup_logging(self):
         self.outlog = os.path.join(self.config['project_definition']['log_folder'], 'export_proc_stdout.log')
@@ -101,16 +156,28 @@ class StaMPSExporter:
         print(f"-> Keeping files with azimuth_lines = {target_value}")
         
         current_result = self.config["processing_parameters"]["current_result"]
-        if "PART" in current_result:
-            # For PART folders: .../INSAR_20250510_PSDS_v1/PART1/raw
-            # Go up two levels to get INSAR_20250510_PSDS_v1
-            main_folder = os.path.basename(os.path.dirname(os.path.dirname(current_result)))
-            master = main_folder.split("_")[1]
+        # Normalize current_result to get the main folder
+        normalized_result = self._normalize_to_main_folder(current_result)
+        if normalized_result:
+            main_folder = os.path.basename(normalized_result)
         else:
-            # For single folders: .../INSAR_20250510_PSDS_v1/raw
-            # Go up one level to get INSAR_20250510_PSDS_v1
-            main_folder = os.path.basename(os.path.dirname(current_result))
-            master = main_folder.split("_")[1]
+            # Fallback to original logic if normalization fails
+            if "PART" in current_result:
+                main_folder = os.path.basename(os.path.dirname(os.path.dirname(current_result)))
+            else:
+                main_folder = os.path.basename(os.path.dirname(current_result))
+        
+        # Extract master date from folder name (format: INSAR_YYYYMMDD_*_v*)
+        try:
+            parts = main_folder.split("_")
+            if len(parts) >= 2:
+                master = parts[1]  # YYYYMMDD
+            else:
+                print(f"Warning: Could not extract master date from folder: {main_folder}")
+                return  # Skip dimension checking if we can't extract master date
+        except (IndexError, AttributeError) as e:
+            print(f"Warning: Error parsing folder name '{main_folder}': {e}")
+            return  # Skip dimension checking if parsing fails
         for par_file, value in file_line_map.items():
             if value != target_value:
                 # par_file: .../results/.../rslc/20220315.rslc.par
@@ -196,7 +263,15 @@ class StaMPSExporter:
             # Handle tiled data - create main result folder first
             print(f"-> Detected {len(part_folders)} tiled parts: {part_folders}")
             self.is_tiled = True
-            self._setup_folders()  # Setup main result folder
+            self._setup_folders()  # Setup main result folder path
+            
+            # Create the main folder when we're actually ready to export
+            if not os.path.exists(self.main_result_folder):
+                os.makedirs(self.main_result_folder, exist_ok=True)
+                print(f"-> Created new result folder: {os.path.basename(self.main_result_folder)}")
+            else:
+                print(f"-> Using existing result folder: {os.path.basename(self.main_result_folder)}")
+            
             for part_folder in part_folders:
                 part_num = part_folder.replace('part', '')
                 print(f"\n-> Processing {part_folder}...")
@@ -330,8 +405,19 @@ class StaMPSExporter:
 
     def _export_original(self):
         """Original export logic for non-tiled data."""
-        # Use the standard folder setup for non-tiled data
-        self._setup_folders()
+        # Use the standard folder setup for non-tiled data (only if not already set)
+        if not hasattr(self, 'main_result_folder') or not self.main_result_folder:
+            self._setup_folders()
+        
+        # Now create the folders when we're actually ready to export
+        if not os.path.exists(self.main_result_folder):
+            os.makedirs(self.main_result_folder, exist_ok=True)
+            print(f"-> Created new result folder: {os.path.basename(self.main_result_folder)}")
+        else:
+            print(f"-> Using existing result folder: {os.path.basename(self.main_result_folder)}")
+        
+        # Create the raw subfolder
+        os.makedirs(self.outputexportfolder, exist_ok=True)
 
         sorted_dimfiles = sorted(glob.glob(self.config['project_definition']['coreg_folder'] + '/*' + self.config['processing_parameters']['iw1'] + '.dim'))
         
@@ -450,8 +536,47 @@ class StaMPSExporter:
         except:
             pass
         
+    def _normalize_to_main_folder(self, path):
+        """Normalize a path to the main result folder (removes subdirectories like /raw, /PART1/raw, etc.)."""
+        if not path:
+            return path
+        
+        # Convert to absolute path if needed
+        abs_path = os.path.abspath(path)
+        
+        # Check if path is already a main folder (basename starts with INSAR_)
+        basename = os.path.basename(abs_path)
+        if basename.startswith("INSAR_"):
+            return abs_path
+        
+        # Check if path contains PART subdirectory (e.g., .../INSAR_XXX/PART1/raw)
+        # Go up two levels to get the main folder
+        if "PART" in abs_path:
+            # Find the main folder by going up until we find one starting with INSAR_
+            current = abs_path
+            for _ in range(5):  # Limit depth to avoid infinite loops
+                parent = os.path.dirname(current)
+                if os.path.basename(parent).startswith("INSAR_"):
+                    return parent
+                if parent == current:  # Reached root
+                    break
+                current = parent
+        
+        # Check if path ends with common subdirectories (raw, process)
+        # Go up one level to get the main folder
+        if abs_path.endswith(("/raw", "/process")):
+            parent = os.path.dirname(abs_path)
+            if os.path.basename(parent).startswith("INSAR_"):
+                return parent
+        
+        # If we can't find the main folder, return the original path
+        # (fallback to avoid breaking existing functionality)
+        return abs_path
+    
     def _update_config(self):
-        self.config["processing_parameters"]["current_result"] = self.outputexportfolder
+        # Normalize to main folder before saving to config
+        normalized_result = self._normalize_to_main_folder(self.outputexportfolder)
+        self.config["processing_parameters"]["current_result"] = normalized_result
         self.config_parser.update_project_config(self.project_name, self.config)
 
     def process(self):

@@ -158,7 +158,10 @@ class Initialize:
                 'max_perp': self.max_perp or 150.0,  # Default from conf files
                 'da_threshold': 0.4,  # Default from conf files
                 'reest_flag': 1,  # Default from conf files
-                'current_result': folders['stamp_folder'] + list(sorted(os.listdir(folders['stamp_folder']), key=lambda x: int(x.split('_')[1])))[-1] if os.listdir(folders['stamp_folder']) else '',  # Will be set during processing
+                # current_result will be set during export step
+                # If folders exist, find the one with highest version number (same logic as export)
+                # Otherwise leave it empty for export to set
+                'current_result': self._get_highest_version_folder(folders['stamp_folder']),  # Will be updated during export step
                 'ministack': self.stack_size or 5,  # Default from conf files
                 'unified': self.unified_flag or 0,  # Default from conf files
                 'ptype': self.ptype
@@ -189,6 +192,30 @@ class Initialize:
         
         # Update JSON config
         self.config_parser.update_project_config(self.project_name, config_data)
+    
+    def _get_highest_version_folder(self, stamp_folder: str) -> str:
+        """Get the folder with the highest version number from stamp_folder."""
+        if not os.path.exists(stamp_folder) or not os.listdir(stamp_folder):
+            return ''
+        
+        all_folders = [f for f in os.listdir(stamp_folder) 
+                      if os.path.isdir(os.path.join(stamp_folder, f))]
+        # Find folders matching INSAR_*_*_v* pattern and get highest version
+        version_numbers = []
+        for folder in all_folders:
+            if folder.startswith("INSAR_") and "_v" in folder:
+                try:
+                    version_str = folder.split("_v")[-1]
+                    version_num = int(version_str)
+                    version_numbers.append((version_num, folder))
+                except (ValueError, IndexError):
+                    pass
+        
+        if version_numbers:
+            # Get folder with highest version
+            highest_version_folder = max(version_numbers, key=lambda x: x[0])[1]
+            return os.path.join(stamp_folder, highest_version_folder)
+        return ''
 
 if __name__ == "__main__":
     try:

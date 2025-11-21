@@ -54,7 +54,8 @@ class StaMPSEXE:
 
         # current_result is already an absolute path to the main result folder
         # The process folders are inside PART folders, not at the main level
-        self.current_result_base = self.config['processing_parameters']['current_result']
+        # Normalize to ensure it's always the main folder, not a subdirectory
+        self.current_result_base = self._normalize_to_main_folder(self.config['processing_parameters']['current_result'])
         
         # Set attributes from config
         for section, values in self.config.items():
@@ -73,6 +74,43 @@ class StaMPSEXE:
         else:
             # Fallback to original behavior if no PART folders found
             self._load_rslcpar()
+
+    def _normalize_to_main_folder(self, path):
+        """Normalize a path to the main result folder (removes subdirectories like /raw, /PART1/raw, etc.)."""
+        if not path:
+            return path
+        
+        # Convert to absolute path if needed
+        abs_path = os.path.abspath(path)
+        
+        # Check if path is already a main folder (basename starts with INSAR_)
+        basename = os.path.basename(abs_path)
+        if basename.startswith("INSAR_"):
+            return abs_path
+        
+        # Check if path contains PART subdirectory (e.g., .../INSAR_XXX/PART1/raw)
+        # Go up two levels to get the main folder
+        if "PART" in abs_path:
+            # Find the main folder by going up until we find one starting with INSAR_
+            current = abs_path
+            for _ in range(5):  # Limit depth to avoid infinite loops
+                parent = os.path.dirname(current)
+                if os.path.basename(parent).startswith("INSAR_"):
+                    return parent
+                if parent == current:  # Reached root
+                    break
+                current = parent
+        
+        # Check if path ends with common subdirectories (raw, process)
+        # Go up one level to get the main folder
+        if abs_path.endswith(("/raw", "/process")):
+            parent = os.path.dirname(abs_path)
+            if os.path.basename(parent).startswith("INSAR_"):
+                return parent
+        
+        # If we can't find the main folder, return the original path
+        # (fallback to avoid breaking existing functionality)
+        return abs_path
 
     def _detect_result_folders(self):
         """Detect PART folders from new tiled export structure, legacy structure, or single folder."""
@@ -1062,7 +1100,8 @@ class StaMPSEXE:
                 # Restore the original config after processing
                 original_config = self.config_parser.get_project_config(self.project_name)
                 # Keep the current_result as the base path, not the PART-specific path
-                original_config["processing_parameters"]["current_result"] = self.current_result_base
+                # Normalize to ensure it's always the main folder
+                original_config["processing_parameters"]["current_result"] = self._normalize_to_main_folder(self.current_result_base)
                 self.config_parser.update_project_config(self.project_name, original_config)
 
                 print(f"-> StaMPS flow completed for {os.path.dirname(result_folder)}")
