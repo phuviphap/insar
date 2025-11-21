@@ -3,14 +3,15 @@ function value = read_conf_value(filename)
     % Open the file for reading
     fid = fopen(filename, 'r');
     if fid == -1
-        error('Cannot open the file.');
+        error('Cannot open the file: %s', filename);
     end
     
     % Read the file line by line
     value = '';
     while ~feof(fid)
         line = fgetl(fid);
-        if startsWith(line, 'CURRENT_RESULT')
+        % Check if line is valid (not -1 which indicates end of file or error)
+        if ischar(line) && ~isempty(line) && startsWith(line, 'CURRENT_RESULT')
             parts = strsplit(line, '=');
             if numel(parts) > 1
                 value = strtrim(parts{2}); % Trim spaces from the value
@@ -24,7 +25,7 @@ function value = read_conf_value(filename)
     
     % Display the extracted value
     if isempty(value)
-        WARNING('CURRENT_RESULT not found in the file.');
+        warning('CURRENT_RESULT not found in the file: %s', filename);
     else
         fprintf('Extracted value: %s\n', value);
     end
@@ -102,7 +103,26 @@ end
 
 try
     clear();
-    current_result = read_conf_value('../../config/project.conf');
+    % Use absolute path if provided, otherwise use relative path
+    if exist('project_conf_path', 'var')
+        project_conf_file = project_conf_path;
+    else
+        project_conf_file = '../../../config/project.conf';
+    end
+    
+    % Check if file exists before trying to read it
+    if ~exist(project_conf_file, 'file')
+        error('project.conf file not found at: %s', project_conf_file);
+    end
+    
+    fprintf('Reading project.conf from: %s\n', project_conf_file);
+    current_result = read_conf_value(project_conf_file);
+    
+    if isempty(current_result)
+        error('CURRENT_RESULT not found in project.conf file: %s', project_conf_file);
+    end
+    
+    fprintf('Changing to directory: %s\n', current_result);
     chdir(current_result);
 
     % Change priority of StaMPS and TRAIN modules

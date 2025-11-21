@@ -108,7 +108,30 @@ class StaMPSEXE:
             master_date = self.current_result.split('/')[-1].split('_')[1]
         except:
             master_date = os.listdir(self.config['project_definition']['master_folder'])[0]
-        with open(os.path.join(self.current_result, f'rslc/{master_date}.rslc.par'), 'r') as file:
+        
+        # Determine the path to rslc folder
+        # If current_result is the main folder (starts with INSAR_), check for raw/rslc
+        # Otherwise, use rslc directly (for PART folders or raw subdirectories)
+        rslc_path = None
+        if os.path.basename(self.current_result).startswith("INSAR_"):
+            # Main folder - check for raw/rslc
+            raw_rslc_path = os.path.join(self.current_result, "raw", "rslc")
+            if os.path.exists(raw_rslc_path):
+                rslc_path = raw_rslc_path
+            else:
+                # Fallback: try rslc directly in main folder
+                direct_rslc_path = os.path.join(self.current_result, "rslc")
+                if os.path.exists(direct_rslc_path):
+                    rslc_path = direct_rslc_path
+        else:
+            # PART folder or raw subdirectory - use rslc directly
+            rslc_path = os.path.join(self.current_result, "rslc")
+        
+        if rslc_path is None or not os.path.exists(rslc_path):
+            raise FileNotFoundError(f"RSLC directory not found. Checked: {os.path.join(self.current_result, 'raw/rslc')} and {os.path.join(self.current_result, 'rslc')}")
+        
+        par_file_path = os.path.join(rslc_path, f'{master_date}.rslc.par')
+        with open(par_file_path, 'r') as file:
             for line in file.readlines():
                 line = line.strip().split('\t')
                 if line[0].startswith('range_pixel_spacing'):
@@ -913,19 +936,32 @@ class StaMPSEXE:
                 original_dir = os.getcwd()
                 os.chdir(part_path)
 
+                # Get absolute path to project.conf
+                project_root = os.path.split(os.path.abspath(__file__))[0]
+                project_conf_path = os.path.join(project_root, "config", "project.conf")
+                
                 # Run MATLAB StaMPS processing for this PART with proper path management
-                stamps_path = os.path.join(os.path.split(os.path.abspath(__file__))[0], "modules", "StaMPS", "matlab")
-                train_path = os.path.join(os.path.split(os.path.abspath(__file__))[0], "modules", "TRAIN", "matlab")
+                stamps_path = os.path.join(project_root, "modules", "matlab", "StaMPS", "matlab")
+                train_path = os.path.join(project_root, "modules", "matlab", "TRAIN", "matlab")
+                autorun_path = os.path.join(project_root, "modules", "matlab", "StaMPS", f"autorun_{self.oobj.lower()}.m")
 
+                # Normalize path separators for MATLAB (use forward slashes)
+                project_conf_path_matlab = project_conf_path.replace('\\', '/')
+                autorun_path_matlab = autorun_path.replace('\\', '/')
+                stamps_path_matlab = stamps_path.replace('\\', '/')
+                train_path_matlab = train_path.replace('\\', '/')
+                
                 matlab_cmd = (
                     f"matlab -nojvm -nosplash -nodisplay "
                     f"-r \""
-                    f"if contains(path, '{train_path}'), rmpath('{train_path}'); end; "
-                    f"if contains(path, '{stamps_path}'), rmpath('{stamps_path}'); end; "
-                    f"addpath('{stamps_path}', '-begin'); "
-                    f"addpath('{train_path}', '-end'); "
-                    f"run('{os.path.split(os.path.abspath(__file__))[0]}/modules/StaMPS/autorun_{self.oobj.lower()}.m'); "
-                    f"exit;\" > {part_path}/STAMPS.log"
+                    f"if contains(path, '{train_path_matlab}'), rmpath('{train_path_matlab}'); end; "
+                    f"if contains(path, '{stamps_path_matlab}'), rmpath('{stamps_path_matlab}'); end; "
+                    f"addpath('{stamps_path_matlab}', '-begin'); "
+                    f"addpath('{train_path_matlab}', '-end'); "
+                    f"project_conf_path='{project_conf_path_matlab}'; "
+                    f"fprintf('project_conf_path set to: %s\\n', project_conf_path); "
+                    f"run('{autorun_path_matlab}'); "
+                    f"exit;\" > {part_path}/STAMPS.log 2>&1"
                 )
                 os.system(matlab_cmd)
                 time.sleep(1)
@@ -957,21 +993,38 @@ class StaMPSEXE:
 
             # Change to current_result directory for MATLAB processing
             original_dir = os.getcwd()
-            os.chdir(current_result)
+            # Normalize current_result to main folder (remove raw if present)
+            main_result_folder = current_result
+            if main_result_folder.endswith("/raw") or main_result_folder.endswith("\\raw"):
+                main_result_folder = os.path.dirname(main_result_folder)
+            os.chdir(main_result_folder)
 
+            # Get absolute path to project.conf
+            project_root = os.path.split(os.path.abspath(__file__))[0]
+            project_conf_path = os.path.join(project_root, "config", "project.conf")
+            
             # Run MATLAB StaMPS processing with proper path management
-            stamps_path = os.path.join(os.path.split(os.path.abspath(__file__))[0], "modules", "StaMPS", "matlab")
-            train_path = os.path.join(os.path.split(os.path.abspath(__file__))[0], "modules", "TRAIN", "matlab")
+            stamps_path = os.path.join(project_root, "modules", "matlab", "StaMPS", "matlab")
+            train_path = os.path.join(project_root, "modules", "matlab", "TRAIN", "matlab")
+            autorun_path = os.path.join(project_root, "modules", "matlab", "StaMPS", f"autorun_{self.oobj.lower()}.m")
 
+            # Normalize path separators for MATLAB (use forward slashes)
+            project_conf_path_matlab = project_conf_path.replace('\\', '/')
+            autorun_path_matlab = autorun_path.replace('\\', '/')
+            stamps_path_matlab = stamps_path.replace('\\', '/')
+            train_path_matlab = train_path.replace('\\', '/')
+            
             matlab_cmd = (
                 f"matlab -nojvm -nosplash -nodisplay "
                 f"-r \""
-                f"if contains(path, '{train_path}'), rmpath('{train_path}'); end; "
-                f"if contains(path, '{stamps_path}'), rmpath('{stamps_path}'); end; "
-                f"addpath('{stamps_path}', '-begin'); "
-                f"addpath('{train_path}', '-end'); "
-                f"run('{os.path.split(os.path.abspath(__file__))[0]}/modules/StaMPS/autorun_{self.oobj.lower()}.m'); "
-                f"exit;\" > {current_result}/STAMPS.log"
+                f"if contains(path, '{train_path_matlab}'), rmpath('{train_path_matlab}'); end; "
+                f"if contains(path, '{stamps_path_matlab}'), rmpath('{stamps_path_matlab}'); end; "
+                f"addpath('{stamps_path_matlab}', '-begin'); "
+                f"addpath('{train_path_matlab}', '-end'); "
+                f"project_conf_path='{project_conf_path_matlab}'; "
+                f"fprintf('project_conf_path set to: %s\\n', project_conf_path); "
+                f"run('{autorun_path_matlab}'); "
+                f"exit;\" > {main_result_folder}/STAMPS.log 2>&1"
             )
             os.system(matlab_cmd)
             time.sleep(1)
