@@ -819,7 +819,7 @@ class StaMPSStep:
         # Calculate max K
         print(f"   -> {n_ps} PS candidates to process")
         max_K = self.max_topo_err / (self.lambda_ * self.rho * np.sin(inc_mean) / 4 / np.pi)
-        bperp_range = np.amax(bperp, axis=0) - np.amin(bperp, axis=0)
+        bperp_range = np.amax(bperp) - np.amin(bperp)
         n_trial_wraps = bperp_range * max_K / (2 * np.pi)
         print(f"   -> n_trial_wraps = {n_trial_wraps}")
 

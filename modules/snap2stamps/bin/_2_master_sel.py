@@ -5,9 +5,11 @@ import sys
 import shutil
 import platform
 import time
+import re
 from datetime import datetime, timedelta
 
 import numpy as np
+import xml.etree.ElementTree as ET
 
 project_path = os.path.abspath(os.path.join(__file__, '../../../..')).replace("/config", "")
 sys.path.append(project_path)
@@ -47,6 +49,379 @@ class MasterSelect:
         self.raw_files = duplicates
         
         self.no_initial_master = False
+
+    # ------------------------------------------------------------------
+    # Sentinel-1 baseline and optimal-master utilities
+    # ------------------------------------------------------------------
+    def _read_s1_metadata(self, dim_file):
+        """
+        Read Sentinel-1 SNAP .dim file and extract:
+        - satellite ECEF position from orbit state vectors (same logic as TSX)
+        - scene center geolocation (lat/lon) and average scene height
+        
+        Orbit state vectors are stored in Orbit_State_Vectors section with orbit_vector1, orbit_vector2, etc.
+        Each contains x_pos, y_pos, z_pos attributes.
+        """
+        tree = ET.parse(dim_file)
+        root = tree.getroot()
+
+        # Find orbit state vectors - SNAP stores them in Orbit_State_Vectors section
+        # Look for orbit state vector position (X, Y, Z) at scene center time
+        pos_x = None
+        pos_y = None
+        pos_z = None
+        
+        # Get scene center time to find closest orbit vector
+        scene_start_time = None
+        scene_stop_time = None
+        try:
+            scene_start_elem = root.find(".//PRODUCT_SCENE_RASTER_START_TIME")
+            scene_stop_elem = root.find(".//PRODUCT_SCENE_RASTER_STOP_TIME")
+            if scene_start_elem is not None:
+                scene_start_time = scene_start_elem.text
+            if scene_stop_elem is not None:
+                scene_stop_time = scene_stop_elem.text
+        except:
+            pass
+        
+        # Find Orbit_State_Vectors section
+        orbit_vectors_elem = root.find(".//MDElem[@name='Orbit_State_Vectors']")
+        if orbit_vectors_elem is not None:
+            # Get all orbit_vector elements
+            orbit_vectors = orbit_vectors_elem.findall(".//MDElem[starts-with(@name, 'orbit_vector')]")
+            
+            if orbit_vectors:
+                # If we have scene time, find closest vector; otherwise use middle one
+                if scene_start_time and scene_stop_time:
+                    # Parse times and find closest to scene center
+                    from datetime import datetime
+                    try:
+                        # Parse scene center time (midpoint)
+                        start_dt = datetime.strptime(scene_start_time, "%d-%b-%Y %H:%M:%S.%f")
+                        stop_dt = datetime.strptime(scene_stop_time, "%d-%b-%Y %H:%M:%S.%f")
+                        scene_center_dt = start_dt + (stop_dt - start_dt) / 2
+                        
+                        # Find closest orbit vector
+                        min_diff = float('inf')
+                        closest_vector = None
+                        for vec in orbit_vectors:
+                            time_elem = vec.find(".//MDATTR[@name='time']")
+                            if time_elem is not None:
+                                vec_time = datetime.strptime(time_elem.text, "%d-%b-%Y %H:%M:%S.%f")
+                                diff = abs((vec_time - scene_center_dt).total_seconds())
+                                if diff < min_diff:
+                                    min_diff = diff
+                                    closest_vector = vec
+                        
+                        if closest_vector is not None:
+                            orbit_vector = closest_vector
+                        else:
+                            # Fallback to middle vector
+                            orbit_vector = orbit_vectors[len(orbit_vectors) // 2]
+                    except:
+                        # Fallback to middle vector if time parsing fails
+                        orbit_vector = orbit_vectors[len(orbit_vectors) // 2]
+                else:
+                    # Use middle vector if no scene time available
+                    orbit_vector = orbit_vectors[len(orbit_vectors) // 2]
+                
+                # Extract position from selected orbit vector
+                x_pos_elem = orbit_vector.find(".//MDATTR[@name='x_pos']")
+                y_pos_elem = orbit_vector.find(".//MDATTR[@name='y_pos']")
+                z_pos_elem = orbit_vector.find(".//MDATTR[@name='z_pos']")
+                
+                if x_pos_elem is not None and y_pos_elem is not None and z_pos_elem is not None:
+                    pos_x = float(x_pos_elem.text)
+                    pos_y = float(y_pos_elem.text)
+                    pos_z = float(z_pos_elem.text)
+        
+        # Alternative: try orbitList section (another format SNAP uses)
+        if pos_x is None or pos_y is None or pos_z is None:
+            orbit_list = root.find(".//MDElem[@name='orbitList']")
+            if orbit_list is not None:
+                orbits = orbit_list.findall(".//MDElem[@name='orbit']")
+                if orbits:
+                    # Use middle orbit
+                    orbit = orbits[len(orbits) // 2]
+                    position_elem = orbit.find(".//MDElem[@name='position']")
+                    if position_elem is not None:
+                        x_elem = position_elem.find(".//MDATTR[@name='x']")
+                        y_elem = position_elem.find(".//MDATTR[@name='y']")
+                        z_elem = position_elem.find(".//MDATTR[@name='z']")
+                        if x_elem is not None and y_elem is not None and z_elem is not None:
+                            pos_x = float(x_elem.text)
+                            pos_y = float(y_elem.text)
+                            pos_z = float(z_elem.text)
+        
+        if pos_x is None or pos_y is None or pos_z is None:
+            raise RuntimeError(f"Could not find orbit state vector position in {dim_file}. Make sure Apply-Orbit-File has been run.")
+        
+        pos = np.array([pos_x, pos_y, pos_z], dtype=float)
+
+        # Scene center geolocation from bounding box
+        lat = None
+        lon = None
+        h = 0.0
+        
+        try:
+            first_near_lat = root.find(".//MDATTR[@name='first_near_lat']")
+            first_near_long = root.find(".//MDATTR[@name='first_near_long']")
+            last_far_lat = root.find(".//MDATTR[@name='last_far_lat']")
+            last_far_long = root.find(".//MDATTR[@name='last_far_long']")
+            
+            if all([first_near_lat, first_near_long, last_far_lat, last_far_long]):
+                # Use center of bounding box as scene center
+                lat = (float(first_near_lat.text) + float(last_far_lat.text)) / 2.0
+                lon = (float(first_near_long.text) + float(last_far_long.text)) / 2.0
+                
+                # Try to get average height if available
+                scene_avg_height = root.find(".//MDATTR[@name='scene_average_height']")
+                if scene_avg_height is not None:
+                    h = float(scene_avg_height.text)
+        except:
+            pass
+
+        if lat is None or lon is None:
+            raise RuntimeError(f"Could not find scene center coordinates in {dim_file}")
+
+        return pos, lat, lon, h
+
+    def _geodetic_to_ecef(self, lat, lon, h):
+        """Convert WGS84 geodetic coordinates (deg, deg, m) to ECEF (m)."""
+        a = 6378137.0
+        e2 = 6.69437999014e-3
+        lat_rad = np.deg2rad(lat)
+        lon_rad = np.deg2rad(lon)
+        N = a / np.sqrt(1 - e2 * np.sin(lat_rad) ** 2)
+        X = (N + h) * np.cos(lat_rad) * np.cos(lon_rad)
+        Y = (N + h) * np.cos(lat_rad) * np.sin(lon_rad)
+        Z = (N * (1 - e2) + h) * np.sin(lat_rad)
+        return np.array([X, Y, Z], dtype=float)
+
+    def _compute_bperp_s1(self, master_dim, slave_dim):
+        """
+        Compute perpendicular baseline between two Sentinel-1 images
+        using orbit state vectors in the SNAP .dim file.
+        """
+        # Read metadata
+        Pm, latm, lonm, hm = self._read_s1_metadata(master_dim)
+        Ps, lats, lons, hs = self._read_s1_metadata(slave_dim)
+
+        # Scene center (from master) in ECEF
+        target = self._geodetic_to_ecef(latm, lonm, hm)
+
+        # LOS unit vector from master to target
+        rm = target - Pm
+        r_hat = rm / np.linalg.norm(rm)
+
+        # Baseline vector (slave - master)
+        B = Ps - Pm
+
+        # Perpendicular component of baseline
+        B_perp = np.linalg.norm(B - np.dot(B, r_hat) * r_hat)
+        return float(B_perp)
+
+    def _find_s1_dim_in_folder(self, root_folder):
+        """Recursively find the first Sentinel-1 .dim file in a folder."""
+        if not os.path.exists(root_folder):
+            return None
+        for dirpath, _, filenames in os.walk(root_folder):
+            for fname in filenames:
+                if not fname.lower().endswith('.dim'):
+                    continue
+                dim_path = os.path.join(dirpath, fname)
+                try:
+                    tree = ET.parse(dim_path)
+                    root = tree.getroot()
+                    # Check for S1 sensor type
+                    sensor_elem = root.find(".//MDATTR[@name='sensor']")
+                    has_s1_sensor = sensor_elem is not None and ('S1' in sensor_elem.text or 'Sentinel-1' in sensor_elem.text)
+                    
+                    # Check for Orbit_State_Vectors section (main indicator)
+                    orbit_vectors = root.find(".//MDElem[@name='Orbit_State_Vectors']")
+                    has_orbit_vectors = orbit_vectors is not None
+                    
+                    # Check for orbitList section (alternative format)
+                    orbit_list = root.find(".//MDElem[@name='orbitList']")
+                    has_orbit_list = orbit_list is not None
+                    
+                    if has_s1_sensor or has_orbit_vectors or has_orbit_list:
+                        return dim_path
+                except:
+                    continue
+        return None
+
+    def _has_s1_data(self):
+        """Check if slaves folder contains Sentinel-1 .dim products."""
+        slaves_root = self.config["project_definition"]["slaves_folder"]
+        if not os.path.exists(slaves_root):
+            return False
+        for dirpath, _, filenames in os.walk(slaves_root):
+            for fname in filenames:
+                if fname.lower().endswith('.dim'):
+                    dim_path = os.path.join(dirpath, fname)
+                    try:
+                        tree = ET.parse(dim_path)
+                        root = tree.getroot()
+                        # Check for S1 sensor type
+                        sensor_elem = root.find(".//MDATTR[@name='sensor']")
+                        has_s1_sensor = sensor_elem is not None and ('S1' in sensor_elem.text or 'Sentinel-1' in sensor_elem.text)
+                        
+                        # Check for Orbit_State_Vectors section (main indicator)
+                        orbit_vectors = root.find(".//MDElem[@name='Orbit_State_Vectors']")
+                        has_orbit_vectors = orbit_vectors is not None
+                        
+                        # Check for orbitList section (alternative format)
+                        orbit_list = root.find(".//MDElem[@name='orbitList']")
+                        has_orbit_list = orbit_list is not None
+                        
+                        if has_s1_sensor or has_orbit_vectors or has_orbit_list:
+                            return True
+                    except:
+                        continue
+        return False
+
+    def _read_bperp_from_dim(self, dim_file, master_dim_file=None):
+        """
+        Read perpendicular baseline from SNAP .dim file.
+        If master_dim_file is provided, compute relative baseline (slave - master).
+        Otherwise, return absolute baseline if available.
+        """
+        try:
+            tree = ET.parse(dim_file)
+            root = tree.getroot()
+            
+            # Extract Perp Baseline from MDATTR
+            perp_baseline_elems = root.findall(".//MDATTR[@name='Perp Baseline']")
+            if perp_baseline_elems:
+                # Usually the second element is the perpendicular baseline
+                if len(perp_baseline_elems) > 1:
+                    slave_bperp = float(perp_baseline_elems[1].text)
+                else:
+                    slave_bperp = float(perp_baseline_elems[0].text)
+                
+                # If master is provided, compute relative baseline
+                if master_dim_file and os.path.exists(master_dim_file):
+                    try:
+                        master_tree = ET.parse(master_dim_file)
+                        master_root = master_tree.getroot()
+                        master_perp = master_root.findall(".//MDATTR[@name='Perp Baseline']")
+                        if master_perp:
+                            if len(master_perp) > 1:
+                                master_bperp = float(master_perp[1].text)
+                            else:
+                                master_bperp = float(master_perp[0].text)
+                            # Return relative baseline (slave - master)
+                            return slave_bperp - master_bperp
+                    except:
+                        pass
+                
+                # Return absolute baseline if no master or master parsing failed
+                return slave_bperp
+            
+            return 0.0
+        except Exception as e:
+            print(f"-> Warning: Failed to read baseline from {dim_file}: {e}")
+            return 0.0
+
+    def _select_optimal_reference(self, dates, bperp, wt=1.0, wb=1.0):
+        """
+        SNAP-style optimal reference selection based on temporal and
+        perpendicular baseline spreads.
+
+        dates : list of datetime.date
+        bperp : list/array of perpendicular baselines (meters)
+        """
+        import datetime as _dt
+
+        # Convert to datetime if needed
+        dates = [
+            _dt.datetime.strptime(d, "%Y-%m-%d") if isinstance(d, str) else d
+            for d in dates
+        ]
+
+        dates = np.array(dates)
+        bperp = np.array(bperp, dtype=float)
+
+        N = len(dates)
+        if N == 0:
+            raise ValueError("No dates provided to _select_optimal_reference")
+
+        # Temporal baselines in days
+        t = np.array([(d - dates[0]).days for d in dates], dtype=float)
+        temp_baseline_matrix = np.abs(t[:, None] - t[None, :])
+
+        # Perpendicular baseline matrix
+        perp_baseline_matrix = np.abs(bperp[:, None] - bperp[None, :])
+
+        # Score for each candidate reference
+        scores = np.zeros(N, dtype=float)
+        for i in range(N):
+            sigma_temp = np.std(temp_baseline_matrix[i, :])
+            sigma_perp = np.std(perp_baseline_matrix[i, :])
+            scores[i] = wt * sigma_temp + wb * sigma_perp
+
+        ref_index = int(np.argmin(scores))
+        return ref_index, float(scores[ref_index]), scores
+
+    def _select_optimal_master_s1(self, wt=1.0, wb=1.0):
+        """
+        Select optimal master date for Sentinel-1 stack using
+        temporal + perpendicular baseline spread.
+
+        Returns selected master folder name (YYYYMMDD).
+        """
+        slaves_root = self.config["project_definition"]["slaves_folder"]
+        if not os.path.exists(slaves_root):
+            raise RuntimeError("Slaves folder does not exist for S1 master selection")
+
+        # Date folders (YYYYMMDD)
+        date_folders = sorted(
+            f for f in os.listdir(slaves_root)
+            if os.path.isdir(os.path.join(slaves_root, f)) and re.match(r'^\d{8}$', f)
+        )
+        if not date_folders:
+            raise RuntimeError("No date folders found in slaves folder for S1 master selection")
+
+        # Use first date as temporary reference for bperp computation
+        ref_date = date_folders[0]
+        ref_folder = os.path.join(slaves_root, ref_date)
+        ref_dim = self._find_s1_dim_in_folder(ref_folder)
+        if not ref_dim:
+            raise RuntimeError(f"No S1 .dim file found in reference folder {ref_folder}")
+
+        dates = []
+        bperp_list = []
+
+        for date_str in date_folders:
+            folder = os.path.join(slaves_root, date_str)
+            dim_path = self._find_s1_dim_in_folder(folder)
+            if not dim_path:
+                print(f"-> Warning: No S1 .dim file found in {folder}, skipping from optimal master search")
+                continue
+
+            # Date as datetime.date
+            date_obj = datetime.strptime(date_str, "%Y%m%d").date()
+
+            if date_str == ref_date:
+                bperp = 0.0
+            else:
+                try:
+                    bperp = self._compute_bperp_s1(ref_dim, dim_path)
+                except Exception as e:
+                    print(f"-> Warning: Failed to compute bperp for {date_str}: {e}")
+                    continue
+
+            dates.append(date_obj)
+            bperp_list.append(bperp)
+
+        if not dates:
+            raise RuntimeError("No valid S1 dates with computed baselines for master selection")
+
+        ref_index, ref_score, scores = self._select_optimal_reference(dates, bperp_list, wt=wt, wb=wb)
+        selected_date = date_folders[ref_index]
+        print(f"-> S1 optimal reference index: {ref_index}, date: {selected_date}, score: {ref_score:.3f}")
+        return selected_date
 
     def check_master_data_completeness(self, date_str):
         """
@@ -359,14 +734,27 @@ class MasterSelect:
                     self.all_files = sorted(set(self.raw_files + self.master_files + self.slave_files))
             
             if self.reset_master:
-                master_in = "r" if selected_master in self.raw_files else "s" if selected_master in self.slave_files else "m"
+                # Handle both filename and date string
+                if len(selected_master) == 8 and selected_master.isdigit():
+                    master_in = "s"  # Date string means it's from slaves folder
+                else:
+                    master_in = "r" if selected_master in self.raw_files else "s" if selected_master in self.slave_files else "m"
             else:
                 master_in = "m"
             old_master = self.master_files[0] if self.master_files else self.config["project_definition"]["master"].split("/")[-1] if "/" in self.config["project_definition"]["master"] else self.config["project_definition"]["master"].split("\\")[-1]
                 
-            master_folder = os.path.join(self.config["project_definition"]["master_folder"], selected_master[17:25] if master_in=="r" else selected_master)
-            output_name = f"{master_folder}/{selected_master}_M.dim" if not '.zip' in selected_master else \
-                        master_folder + f"/{selected_master[17:25] if master_in=='r' else selected_master}_M.dim"
+            # Determine master folder - use date if it's a date string, otherwise extract from filename
+            if len(selected_master) == 8 and selected_master.isdigit():
+                master_folder = os.path.join(self.config["project_definition"]["master_folder"], selected_master)
+            else:
+                master_folder = os.path.join(self.config["project_definition"]["master_folder"], selected_master[17:25] if master_in=="r" else selected_master)
+            # Determine output name based on whether selected_master is a date string or filename
+            if len(selected_master) == 8 and selected_master.isdigit():
+                # It's a date string, look for existing .dim file or construct path
+                output_name = os.path.join(master_folder, f"{selected_master}_M.dim")
+            else:
+                output_name = f"{master_folder}/{selected_master}_M.dim" if not '.zip' in selected_master else \
+                            master_folder + f"/{selected_master[17:25] if master_in=='r' else selected_master}_M.dim"
 
             # Move master file
             if master_folder == os.path.split(self.config["project_definition"]["master"])[0].split("/")[-1]:
@@ -374,7 +762,10 @@ class MasterSelect:
                 sys.exit(0)
             if master_in == "s":
                 print("-> New MASTER found in /slaves/")
-                self.move_master(os.path.join(self.config["project_definition"]["slaves_folder"], selected_master))
+                if len(selected_master) == 8 and selected_master.isdigit():
+                    self.move_master(os.path.join(self.config["project_definition"]["slaves_folder"], selected_master))
+                else:
+                    self.move_master(os.path.join(self.config["project_definition"]["slaves_folder"], selected_master))
             elif master_in == "r":
                 print("-> New MASTER found in /raw/")
                 self.move_master(os.path.join(self.config["project_definition"]["raw_data_folder"], selected_master))
@@ -401,10 +792,32 @@ class MasterSelect:
                 time.sleep(1)
             print("\n")
         else:
-            selected_master = self.all_files[int(len(self.all_files) // 2)] if len(self.all_files) > 2 else self.all_files[0]
+            # If S1 data are present, use optimal-reference selection
+            selected_master_date = None
+            if self._has_s1_data():
+                try:
+                    selected_master_date = self._select_optimal_master_s1()
+                    print("-> Using Sentinel-1 optimal-reference master selection (temporal + perpendicular baseline).")
+                except Exception as e:
+                    print(f"-> Warning: S1 optimal master selection failed ({e}), falling back to default selection.")
+            
+            if selected_master_date:
+                # Find the file matching this date
+                matching_files = [f for f in self.all_files if selected_master_date in f]
+                if matching_files:
+                    selected_master = matching_files[0]
+                else:
+                    # If no matching file found, use the date string directly
+                    selected_master = selected_master_date
+            else:
+                selected_master = self.all_files[int(len(self.all_files) // 2)] if len(self.all_files) > 2 else self.all_files[0]
             if self.reset_master:
                 print(f"Selected MASTER = {selected_master}\n")
-                master_in = "r" if selected_master in self.raw_files else "s" if selected_master in self.slave_files else "m"
+                # Handle both filename and date string
+                if len(selected_master) == 8 and selected_master.isdigit():
+                    master_in = "s"  # Date string means it's from slaves folder
+                else:
+                    master_in = "r" if selected_master in self.raw_files else "s" if selected_master in self.slave_files else "m"
             else:
                 master_in = "m"
             old_master = self.master_files[0] if self.master_files else self.config["project_definition"]["master"].split("/")[-1] if "/" in self.config["project_definition"]["master"] else self.config["project_definition"]["master"].split("\\")[-1]
@@ -438,9 +851,18 @@ class MasterSelect:
             if self.reset_master:
                 print("Reselecting MASTER...") 
                 
-                master_folder = os.path.join(self.config["project_definition"]["master_folder"], selected_master[17:25] if master_in=="r" else selected_master)
-                output_name = f"{master_folder}/{selected_master}_M.dim" if not ".zip" in selected_master else \
-                            master_folder + f"/{selected_master[17:25]}_M.dim"
+                # Determine master folder - use date if it's a date string, otherwise extract from filename
+                if len(selected_master) == 8 and selected_master.isdigit():
+                    master_folder = os.path.join(self.config["project_definition"]["master_folder"], selected_master)
+                else:
+                    master_folder = os.path.join(self.config["project_definition"]["master_folder"], selected_master[17:25] if master_in=="r" else selected_master)
+                
+                # Determine output name based on whether selected_master is a date string or filename
+                if len(selected_master) == 8 and selected_master.isdigit():
+                    output_name = os.path.join(master_folder, f"{selected_master}_M.dim")
+                else:
+                    output_name = f"{master_folder}/{selected_master}_M.dim" if not ".zip" in selected_master else \
+                                master_folder + f"/{selected_master[17:25]}_M.dim"
 
                 # Move master file
                 if master_folder == os.path.split(self.config["project_definition"]["master"])[0].split("/")[-1]:
@@ -448,7 +870,10 @@ class MasterSelect:
                     sys.exit(0)
                 if master_in == "s":
                     print("-> New MASTER found in /slaves/")
-                    self.move_master(os.path.join(self.config["project_definition"]["slaves_folder"], selected_master))
+                    if len(selected_master) == 8 and selected_master.isdigit():
+                        self.move_master(os.path.join(self.config["project_definition"]["slaves_folder"], selected_master))
+                    else:
+                        self.move_master(os.path.join(self.config["project_definition"]["slaves_folder"], selected_master))
                 elif master_in == "r":
                     print("-> New MASTER found in /raw/")
                     self.move_master(os.path.join(self.config["project_definition"]["raw_data_folder"], selected_master))

@@ -7,6 +7,8 @@ import glob
 import subprocess
 import time
 import json
+import xml.etree.ElementTree as ET
+import numpy as np
 
 project_path = os.path.abspath(os.path.join(__file__, '../../../..')).replace("/config", "")
 sys.path.append(project_path)
@@ -573,6 +575,93 @@ class StaMPSExporter:
         # (fallback to avoid breaking existing functionality)
         return abs_path
     
+    def _compute_average_hoa(self):
+        """
+        Compute the least (minimum) average height of ambiguity (HoA) across all .dim files.
+        Each .dim file typically contains multiple finite HoA values, and we compute the average
+        per file, then return the minimum average.
+        
+        Returns:
+            float: Least average HoA value across all .dim files, or None if no finite values found
+        """
+        coreg_folder = self.config["project_definition"]["coreg_folder"]
+        
+        if not os.path.exists(coreg_folder):
+            print(f"-> Warning: Coreg folder not found: {coreg_folder}")
+            return None
+        
+        # Find all .dim files in coreg folder (including subdirectories like part folders)
+        dim_files = []
+        
+        # Check for tiled structure (part folders)
+        part_folders = self._detect_parts()
+        if part_folders:
+            # Search in each part folder
+            for part_folder in part_folders:
+                part_path = os.path.join(coreg_folder, part_folder)
+                if os.path.exists(part_path):
+                    dim_files.extend(glob.glob(os.path.join(part_path, "*.dim")))
+        else:
+            # Search directly in coreg folder
+            dim_files = glob.glob(os.path.join(coreg_folder, "*.dim"))
+        
+        if not dim_files:
+            print(f"-> Warning: No .dim files found in coreg folder: {coreg_folder}")
+            return None
+        
+        file_averages = []
+        
+        for dim_file in dim_files:
+            try:
+                # Parse XML file
+                tree = ET.parse(dim_file)
+                root = tree.getroot()
+                
+                # Collect all finite HoA values for this file
+                file_hoa_values = []
+                
+                # Find all "Height of Ambiguity" attributes
+                # They are under: Baselines -> Master: ... -> Slave: ... -> MDATTR name="Height of Ambiguity"
+                for mdattr in root.iter('MDATTR'):
+                    if mdattr.get('name') == 'Height of Ambiguity':
+                        hoa_text = mdattr.text.strip()
+                        
+                        # Skip "Infinity" and non-numeric values
+                        if hoa_text.lower() == 'infinity':
+                            continue
+                        
+                        try:
+                            hoa_value = float(hoa_text)
+                            # Check if finite (not NaN, not inf)
+                            if np.isfinite(hoa_value):
+                                # Use absolute value since sign only indicates baseline direction
+                                file_hoa_values.append(abs(hoa_value))
+                        except (ValueError, TypeError):
+                            continue
+                
+                # Compute average for this file if we have finite values
+                if file_hoa_values:
+                    file_avg = np.mean(file_hoa_values)
+                    file_averages.append(file_avg)
+                    print(f"-> {os.path.basename(dim_file)}: {len(file_hoa_values)} finite HoA value(s), average = {file_avg:.2f} m")
+                            
+            except ET.ParseError as e:
+                print(f"-> Warning: Failed to parse XML file {os.path.basename(dim_file)}: {e}")
+                continue
+            except Exception as e:
+                print(f"-> Warning: Error reading {os.path.basename(dim_file)}: {e}")
+                continue
+        
+        if not file_averages:
+            print(f"-> Warning: No finite HoA values found in {len(dim_files)} .dim file(s)")
+            return None
+        
+        # Find the least (minimum) average across all files
+        least_avg_hoa = np.min(file_averages)
+        print(f"-> Least average HoA across {len(file_averages)} .dim file(s): {least_avg_hoa:.2f} m")
+        
+        return least_avg_hoa
+    
     def _update_config(self):
         # Normalize to main folder before saving to config
         normalized_result = self._normalize_to_main_folder(self.outputexportfolder)
@@ -580,6 +669,30 @@ class StaMPSExporter:
         self.config_parser.update_project_config(self.project_name, self.config)
 
     def process(self):
+        # Compute HoA and update max_topo_err in in.json before export
+        hoa = self._compute_average_hoa()
+        if hoa is not None and hoa > 0:
+            max_topo_err = hoa / 4.0
+            in_json_path = os.path.join(project_path, "in.json")
+            if os.path.exists(in_json_path):
+                try:
+                    with open(in_json_path, "r") as f:
+                        in_json = json.load(f)
+                    in_json["max_topo_err"] = max_topo_err
+                    with open(in_json_path, "w") as f:
+                        json.dump(in_json, f, indent=4)
+                    print(f"-> Updated max_topo_err in in.json: {max_topo_err:.4f} (calculated from HoA = {hoa:.2f} m)")
+                    self.out_file.write(f"-> Updated max_topo_err in in.json: {max_topo_err:.4f} (calculated from HoA = {hoa:.2f} m)\n")
+                except Exception as e:
+                    print(f"-> Warning: Failed to update in.json: {e}")
+                    self.out_file.write(f"-> Warning: Failed to update in.json: {e}\n")
+            else:
+                print(f"-> Warning: in.json not found at {in_json_path}")
+                self.out_file.write(f"-> Warning: in.json not found at {in_json_path}\n")
+        else:
+            print(f"-> Warning: Could not compute HoA, skipping max_topo_err update")
+            self.out_file.write(f"-> Warning: Could not compute HoA, skipping max_topo_err update\n")
+        
         self._update_config()
         self.export()
         # For non-tiled exports, run checks at the end
