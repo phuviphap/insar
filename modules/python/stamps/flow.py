@@ -6091,13 +6091,13 @@ class StaMPSStep:
             ifg_std = sio.loadmat(os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'step5/ifg_std{self.psver}.mat'))['ifg_std']
             if 'ifg_std' in ifg_std:
                 ifg_std = (ifg_std['ifg_std'] * np.pi/180)**2
-                sm_cov = np.diag(ifg_std(unwrap_ifg_index))
+                ifg_std = ifg_std * self.parms['lambda'] / (4 * np.pi) * 1000
+                sm_cov = np.diag(ifg_std[unwrap_ifg_index])
             else:
                 sm_cov = np.eye(len(unwrap_ifg_index))
 
         G = np.column_stack((ps['day'][0][unwrap_ifg_index]-ps['day'][0][ps['master_ix'][0][0]], np.ones((len(ps['day'][0][unwrap_ifg_index]),1))))
-        lambda_ = self.parms['lambda']
-        disp = -ph_uw.astype('float64')*lambda_/(4*np.pi)*1000
+        disp = -ph_uw.astype('float64')*self.parms['lambda']/(4*np.pi)*1000
         L = np.linalg.cholesky(sm_cov)     # so V = L L^T
         G_tilde = np.linalg.solve(L, G)         # L^{-1} G
         ph_tilde = np.linalg.solve(L, disp.T)       # L^{-1} ph
