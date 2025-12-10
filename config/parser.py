@@ -24,9 +24,14 @@ class ConfigParser:
     
     def get_project_config(self, project_name: str) -> Dict[str, Any]:
         """Get configuration for a specific project"""
-        if project_name not in self.config['projects']:
-            raise KeyError(f"Project '{project_name}' not found in configuration")
-        return self.config['projects'][project_name]
+        projects = self.config.setdefault('projects', {})
+
+        # Auto-create a project entry when it does not exist
+        if project_name not in projects:
+            projects[project_name] = self._create_project_config(project_name)
+            self._save_config()
+
+        return projects[project_name]
     
     def update_project_config(self, project_name: str, config_data: Dict[str, Any]) -> None:
         """Update configuration for a specific project"""
@@ -39,6 +44,121 @@ class ConfigParser:
         """Save configuration to JSON file"""
         with open(self.config_path, 'w') as f:
             json.dump(self.config, f, indent=2)
+
+    def _create_project_config(self, project_name: str) -> Dict[str, Any]:
+        """
+        Create a new project configuration using the default project as a template.
+        Falls back to sensible paths relative to the repository root if defaults
+        are missing.
+        """
+        base_projects = self.config.get('projects', {})
+        template = base_projects.get('default', {})
+
+        # Deep copy template without mutating the default
+        new_project: Dict[str, Any] = json.loads(json.dumps(template))
+
+        # Resolve a project root (one level above the config directory)
+        base_dir = os.path.abspath(os.path.join(os.path.dirname(self.config_path), os.pardir)).replace('\\', '/')
+
+        def ensure_section(section: str, default_value: Dict[str, Any]) -> Dict[str, Any]:
+            new_project.setdefault(section, {})
+            if not isinstance(new_project[section], dict):
+                new_project[section] = {}
+            for key, value in default_value.items():
+                new_project[section].setdefault(key, value)
+            return new_project[section]
+
+        def normalize(path: str) -> str:
+            return path.replace('//', '/')
+
+        # Project definition & paths
+        ensure_section('project_definition', {
+            'project_folder': base_dir,
+            'graphs_folder': normalize(f"{base_dir}/modules/snap2stamps/graphs/"),
+            'log_folder': normalize(f"{base_dir}/logs/"),
+            'data_folder': normalize(f"{base_dir}/data/"),
+            'master_folder': normalize(f"{base_dir}/data/master/"),
+            'slaves_folder': normalize(f"{base_dir}/data/slaves/"),
+            'raw_data_folder': normalize(f"{base_dir}/data/raw/"),
+            'coreg_folder': normalize(f"{base_dir}/process/coreg/"),
+            'ifg_folder': normalize(f"{base_dir}/process/ifg/"),
+            'stamp_folder': normalize(f"{base_dir}/results/"),
+            'config_path': normalize(f"{base_dir}/modules/snap2stamps/bin/project.conf")
+        })
+
+        # Cache files
+        ensure_section('cache_files', {
+            'download_cache': normalize(f"{base_dir}/data/download_cache.txt"),
+            'broken_cache': normalize(f"{base_dir}/data/broken_cache.txt"),
+            'baseline_cache': normalize(f"{base_dir}/data/baseline_cache.txt")
+        })
+
+        # Search parameters
+        ensure_section('search_parameters', {
+            'datalake': normalize(f"{base_dir}/data/lake.json"),
+            'direction': 'DESCENDING',
+            'frame': None
+        })
+
+        # Processing parameters
+        ensure_section('processing_parameters', {
+            'iw1': 'IW1',
+            'first_burst': 5,
+            'last_burst': 5,
+            'old_master': None,
+            'max_perp': 150.0,
+            'da_threshold': 0.4,
+            'reest_flag': 1,
+            'current_result': None,
+            'ministack': 5,
+            'unified': 0,
+            'ptype': None,
+            'psds_optimization': {
+                'max_mle_iterations': 10,
+                'early_stopping_tolerance': 0.0001,
+                'block_processing_size': 1,
+                'adaptive_coherence_threshold': 0.6
+            },
+            'coherence_optimization': {
+                'vectorized_processing': True,
+                'parallel_chunks': True,
+                'n_coherence_workers': max(1, round((os.cpu_count() or 2) * 0.8)),
+                'use_stride_tricks': True,
+                'chunk_size_lines': 50
+            }
+        })
+
+        # Bounding box and other metadata
+        ensure_section('aoi_bbox', {
+            'lon_min': None,
+            'lat_min': None,
+            'lon_max': None,
+            'lat_max': None
+        })
+
+        ensure_section('snap_gpt', {
+            'gptbin_path': "C:/Program Files/snap/bin/gpt.exe" if platform.system() == "Windows" else "/usr/local/snap/bin/gpt"
+        })
+
+        ensure_section('api_flags', {'comsar': 0})
+
+        ensure_section('gnss', {
+            'remote_gnssfile': '',
+            'server_name': '',
+            'server_ip': '',
+            'nrovers': 2
+        })
+
+        # Use available resources by default
+        ensure_section('computing_resources', {
+            'cpu': max(1, round((os.cpu_count() or 2) * 0.8)),
+            'cache': f"{max(1, round(psutil.virtual_memory().total / (1024 ** 3) * 0.5))}G"
+        })
+
+        # Assign project name for traceability
+        new_project.setdefault('project_name', project_name)
+
+        return new_project
 
 class Initialize:
     def __init__(self, bbox: List[float], direction: str, frame: int, sub_swath: Optional[str] = None, 
