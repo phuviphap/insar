@@ -133,15 +133,20 @@ class Search_Download:
     
     def search(self, start=None, end=None):
         # Search around the incomplete file's date
-        results = asf.search(
-            platform=["Sentinel-1A", "Sentinel-1C"],
-            processingLevel="SLC",
-            intersectsWith=self.AOI,
-            flightDirection=self.config['search_parameters']['direction'],
-            frame=int(self.config['search_parameters']['frame']),
-            start=start,
-            end=end
-        )
+        # Build search parameters
+        search_params = {
+            "platform": ["Sentinel-1A", "Sentinel-1C"],
+            "processingLevel": "SLC",
+            "intersectsWith": self.AOI,
+            "frame": int(self.config['search_parameters']['frame']),
+            "start": start,
+            "end": end
+        }
+        # Only add flightDirection if direction is specified
+        direction = self.config['search_parameters'].get('direction')
+        if direction and direction.strip():
+            search_params["flightDirection"] = direction
+        results = asf.search(**search_params)
         return results
     def download(self, results, savepath):
         if results:

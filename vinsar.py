@@ -24,7 +24,8 @@ if __name__ == "__main__":
     # Now assign variables from the validated config
     project_name = str(config["PROJECT_NAME"])
     bbox = list(config["BBOX"])
-    direction = str(config["DIRECTION"])
+    # DIRECTION is optional - if not specified or empty, search both directions
+    direction = str(config.get("DIRECTION", "")) if config.get("DIRECTION") else None
     frame_no = int(config["FRAME"])
     sub_swath = str(config["IW1"])
     max_date = int(config["MAX_DATE"])

@@ -96,7 +96,7 @@ class ConfigParser:
         # Search parameters
         ensure_section('search_parameters', {
             'datalake': normalize(f"{base_dir}/data/lake.json"),
-            'direction': 'DESCENDING',
+            'direction': None,  # None means search both ASCENDING and DESCENDING
             'frame': None
         })
 
@@ -267,7 +267,7 @@ class Initialize:
             },
             'search_parameters': {
                 'datalake': cache_files['datalake'],
-                'direction': self.direction,
+                'direction': self.direction if self.direction and self.direction.strip() else None,
                 'frame': self.frame
             },
             'processing_parameters': {

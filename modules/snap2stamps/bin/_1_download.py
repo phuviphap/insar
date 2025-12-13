@@ -4,6 +4,7 @@ import json
 import logging
 import os
 import sys
+import subprocess
 import threading
 import time
 import shutil
@@ -566,6 +567,18 @@ class Download:
         # Final status report
         if download_success:
             self._log_status("All downloads completed successfully!")
+            
+            # Post-process: Convert .zip files to .dim format
+            try:
+                self._log_status("=== Post-processing: Converting .zip to .dim format ===")
+                converter = ZipToDimConverter(self.project_name)
+                converter.convert_downloaded_files()
+                self._log_status("Post-processing completed successfully!")
+            except Exception as e:
+                self._log_status(f"Post-processing (zip to dim conversion) failed: {str(e)}")
+                # Don't fail the entire download if post-processing fails
+                self.logger.warning(f"Zip to dim conversion error: {str(e)}")
+            
             return True
         else:
             self._log_status("Some downloads failed")
@@ -576,6 +589,214 @@ class Download:
         return float(os.path.getsize(file_path)) / 1024**3 <= 3.8
 
 # Removed processing completion method - no longer needed
+
+class ZipToDimConverter:
+    """
+    Post-processing class to convert downloaded .zip files to .dim format using SNAP GPT.
+    This allows the workflow to work with .dim files immediately after download.
+    """
+    def __init__(self, project_name="default"):
+        super().__init__()
+        self.project_name = project_name
+        self.config_parser = ConfigParser(os.path.join(project_path, "config", "config.json"))
+        self.config = self.config_parser.get_project_config(self.project_name)
+        self.logger = logging.getLogger()
+        
+        # Get SNAP GPT path
+        self.gpt_path = self.config.get("snap_gpt", {}).get("gptbin_path")
+        if not self.gpt_path or not os.path.exists(self.gpt_path):
+            self.logger.warning("SNAP GPT path not found or invalid. Zip to DIM conversion will be skipped.")
+            self.gpt_path = None
+        
+        # Create temporary graph file for conversion
+        self.graph_template = self._create_graph_template()
+        self.graph_file = os.path.join(self.config["project_definition"]["graphs_folder"], "zip_to_dim2run.xml")
+        
+    def _create_graph_template(self):
+        """Create a simple SNAP graph template for Read->Write conversion."""
+        return """<graph id="Graph">
+  <version>1.0</version>
+  <node id="Read">
+    <operator>Read</operator>
+    <sources/>
+    <parameters class="com.bc.ceres.binding.dom.XppDomElement">
+      <file>SOURCE</file>
+    </parameters>
+  </node>
+  <node id="Write">
+    <operator>Write</operator>
+    <sources>
+      <sourceProduct refid="Read"/>
+    </sources>
+    <parameters class="com.bc.ceres.binding.dom.XppDomElement">
+      <file>OUTPUT</file>
+      <formatName>BEAM-DIMAP</formatName>
+    </parameters>
+  </node>
+  <applicationData id="Presentation">
+    <Description/>
+    <node id="Read">
+            <displayPosition x="37.0" y="134.0"/>
+    </node>
+    <node id="Write">
+            <displayPosition x="455.0" y="135.0"/>
+    </node>
+  </applicationData>
+</graph>"""
+    
+    def convert_zip_to_dim(self, zip_file_path):
+        """
+        Convert a single .zip file to .dim format.
+        
+        Args:
+            zip_file_path (str): Path to the .zip file
+            
+        Returns:
+            str: Path to the created .dim file, or None if conversion failed
+        """
+        if not self.gpt_path:
+            self.logger.warning(f"Skipping conversion of {zip_file_path}: SNAP GPT not available")
+            return None
+            
+        if not os.path.exists(zip_file_path):
+            self.logger.error(f"Zip file not found: {zip_file_path}")
+            return None
+        
+        # Determine output path (same folder, replace .zip with .dim)
+        zip_dir = os.path.dirname(zip_file_path)
+        zip_basename = os.path.basename(zip_file_path)
+        dim_basename = zip_basename.replace(".zip", ".dim")
+        dim_file_path = os.path.join(zip_dir, dim_basename)
+        
+        # Check if .dim file already exists
+        if os.path.exists(dim_file_path) and os.path.exists(dim_file_path.replace(".dim", ".data")):
+            self.logger.info(f".dim file already exists: {dim_file_path}")
+            return dim_file_path
+        
+        # Create graph file with actual paths (use absolute paths and forward slashes for SNAP)
+        zip_file_abs = os.path.abspath(zip_file_path).replace("\\", "/")
+        dim_file_abs = os.path.abspath(dim_file_path).replace("\\", "/")
+        graph_content = self.graph_template.replace("SOURCE", zip_file_abs)
+        graph_content = graph_content.replace("OUTPUT", dim_file_abs)
+        
+        # Ensure graphs folder exists
+        os.makedirs(os.path.dirname(self.graph_file), exist_ok=True)
+        
+        try:
+            with open(self.graph_file, 'w') as f:
+                f.write(graph_content)
+            
+            # Run SNAP GPT
+            self.logger.info(f"Converting {zip_basename} to .dim format...")
+            args = [
+                self.gpt_path,
+                self.graph_file,
+                '-c', str(self.config.get("computing_resources", {}).get("cache", "4G")),
+                '-q', str(self.config.get("computing_resources", {}).get("cpu", 2))
+            ]
+            
+            process = subprocess.Popen(
+                args,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True
+            )
+            stdout, stderr = process.communicate()
+            
+            if process.returncode == 0:
+                # Verify .dim file was created
+                if os.path.exists(dim_file_path) and os.path.exists(dim_file_path.replace(".dim", ".data")):
+                    self.logger.info(f"Successfully converted to: {dim_file_path}")
+                    return dim_file_path
+                else:
+                    self.logger.error(f"Conversion completed but .dim file not found: {dim_file_path}")
+                    return None
+            else:
+                self.logger.error(f"SNAP GPT conversion failed for {zip_basename}")
+                self.logger.error(f"STDOUT: {stdout}")
+                self.logger.error(f"STDERR: {stderr}")
+                return None
+                
+        except Exception as e:
+            self.logger.error(f"Error converting {zip_basename} to .dim: {str(e)}")
+            return None
+        finally:
+            # Clean up temporary graph file
+            try:
+                if os.path.exists(self.graph_file):
+                    os.remove(self.graph_file)
+            except:
+                pass
+    
+    def convert_folder(self, folder_path):
+        """
+        Convert all .zip files in a folder to .dim format.
+        
+        Args:
+            folder_path (str): Path to folder containing .zip files
+            
+        Returns:
+            list: List of successfully converted .dim file paths
+        """
+        if not os.path.exists(folder_path):
+            self.logger.warning(f"Folder not found: {folder_path}")
+            return []
+        
+        zip_files = [f for f in os.listdir(folder_path) if f.endswith('.zip')]
+        if not zip_files:
+            self.logger.info(f"No .zip files found in {folder_path}")
+            return []
+        
+        converted_files = []
+        for zip_file in zip_files:
+            zip_path = os.path.join(folder_path, zip_file)
+            dim_path = self.convert_zip_to_dim(zip_path)
+            if dim_path:
+                converted_files.append(dim_path)
+        
+        return converted_files
+    
+    def convert_downloaded_files(self, slaves_folder=None, master_folder=None):
+        """
+        Convert all downloaded .zip files in slaves and/or master folders to .dim format.
+        
+        Args:
+            slaves_folder (str, optional): Path to slaves folder. If None, uses config default.
+            master_folder (str, optional): Path to master folder. If None, uses config default.
+            
+        Returns:
+            dict: Dictionary with 'slaves' and 'master' keys containing lists of converted files
+        """
+        results = {'slaves': [], 'master': []}
+        
+        # Process slaves folder
+        if slaves_folder is None:
+            slaves_folder = self.config["project_definition"]["slaves_folder"]
+        
+        if os.path.exists(slaves_folder):
+            self.logger.info(f"Converting .zip files in slaves folder: {slaves_folder}")
+            for date_folder in os.listdir(slaves_folder):
+                date_path = os.path.join(slaves_folder, date_folder)
+                if os.path.isdir(date_path):
+                    converted = self.convert_folder(date_path)
+                    results['slaves'].extend(converted)
+        
+        # Process master folder
+        if master_folder is None:
+            master_folder = self.config["project_definition"]["master_folder"]
+        
+        if os.path.exists(master_folder):
+            self.logger.info(f"Converting .zip files in master folder: {master_folder}")
+            for date_folder in os.listdir(master_folder):
+                date_path = os.path.join(master_folder, date_folder)
+                if os.path.isdir(date_path):
+                    converted = self.convert_folder(date_path)
+                    results['master'].extend(converted)
+        
+        total_converted = len(results['slaves']) + len(results['master'])
+        self.logger.info(f"Total converted files: {total_converted} ({len(results['slaves'])} slaves, {len(results['master'])} master)")
+        
+        return results
 
 class SLC_Search:
     def __init__(self, max_date=None, download_on: list = [None, None], project_name="default"):
@@ -1161,15 +1382,20 @@ class SLC_Search:
         """Search for a specific product by date."""
         try:
             search_date = datetime.strptime(date, "%Y%m%d")
-            results = self._safe_search(
-                platform=["Sentinel-1A", "Sentinel-1C"],
-                processingLevel="SLC",
-                intersectsWith=self.AOI,
-                flightDirection=self.config["search_parameters"]["direction"],
-                frame=int(self.config["search_parameters"]["frame"]),
-                start=search_date - timedelta(days=1),
-                end=search_date + timedelta(days=1)
-            )
+            # Build search parameters
+            search_params = {
+                "platform": ["Sentinel-1A", "Sentinel-1C"],
+                "processingLevel": "SLC",
+                "intersectsWith": self.AOI,
+                "frame": int(self.config["search_parameters"]["frame"]),
+                "start": search_date - timedelta(days=1),
+                "end": search_date + timedelta(days=1)
+            }
+            # Only add flightDirection if direction is specified
+            direction = self.config["search_parameters"].get("direction")
+            if direction and direction.strip():
+                search_params["flightDirection"] = direction
+            results = self._safe_search(**search_params)
             return self._determine_best_overlap(results)
         except Exception as e:
             self.logger.error(f"Error searching for date {date}: {str(e)}")
@@ -1241,15 +1467,23 @@ class SLC_Search:
         
         try:
             self.logger.info(f"Performing single search for entire date range: {self.start_date.strftime('%d/%m/%Y')} to {self.end_date.strftime('%d/%m/%Y')}")
-            results = self._safe_search(
-                platform=["Sentinel-1A", "Sentinel-1C"],
-                processingLevel="SLC",
-                intersectsWith=self.AOI,
-                flightDirection=self.config["search_parameters"]["direction"],
-                frame=int(self.config["search_parameters"]["frame"]),
-                start=self.start_date,
-                end=self.end_date
-            )
+            # Build search parameters
+            search_params = {
+                "platform": ["Sentinel-1A", "Sentinel-1C"],
+                "processingLevel": "SLC",
+                "intersectsWith": self.AOI,
+                "frame": int(self.config["search_parameters"]["frame"]),
+                "start": self.start_date,
+                "end": self.end_date
+            }
+            # Only add flightDirection if direction is specified
+            direction = self.config["search_parameters"].get("direction")
+            if direction and direction.strip():
+                search_params["flightDirection"] = direction
+                self.logger.info(f"Searching for {direction} direction only")
+            else:
+                self.logger.info("Searching for both ASCENDING and DESCENDING directions")
+            results = self._safe_search(**search_params)
             all_results = self._determine_best_overlap(results)
             self.logger.info(f"Found total {len(all_results)} products in date range")
         except Exception as e:
