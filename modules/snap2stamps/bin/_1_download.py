@@ -15,6 +15,7 @@ from asf_search.exceptions import ASFSearch5xxError
 from tenacity import retry, stop_after_attempt, wait_exponential
 import platform
 from tqdm import tqdm
+import geopandas as gpd
 
 # Removed imports for batch processing - now handled by main workflow
 from modules.utils.single_search_download import Search_Download, Downloader
@@ -181,33 +182,6 @@ class Download:
         except Exception as e:
             return False, f"Verification error: {str(e)}"
 
-    def _get_all_available_products(self):
-        """Get all available products (existing processed + new search results) for master selection."""
-        all_products = []
-        
-        # Add existing processed products
-        for month_key, data in self.monthly_data.items():
-            for date in data['processed']:
-                # Create a mock result object for existing processed data
-                # We'll use the date to create a fileID-like identifier
-                mock_result = type('MockResult', (), {
-                    'properties': {
-                        'fileID': f'S1A_IW_SLC__1SDV_{date}T225117_{date}T225145_051263_062F32_B194'
-                    }
-                })()
-                all_products.append(mock_result)
-        
-        # Add new search results
-        all_products.extend(self.search_result)
-        
-        # Sort all products by date
-        all_products = sorted(all_products, key=lambda x: x.properties['fileID'][17:25])
-        
-        self.logger.info(f"Total available products for master selection: {len(all_products)} (existing: {len([p for p in all_products if p in self.search_result])}, new: {len(self.search_result)})")
-        
-        return all_products
-
-
     def _organize_by_months(self, search_results):
         """Organize search results by months and apply monthly limits."""
         monthly_products = {}
@@ -257,26 +231,6 @@ class Download:
         self.logger.info(f"Monthly filtering: {total_before} → {total_after} products ({len(filtered_monthly_products)} months)")
         
         return filtered_monthly_products
-
-    def _select_median_master(self, search_results):
-        """Select the median product from search results as master."""
-        if not search_results:
-            return None, []
-        
-        # Sort results by date (fileID contains date in positions 17:25)
-        sorted_results = sorted(search_results, key=lambda x: x.properties['fileID'][17:25])
-        
-        # Select median product
-        median_index = len(sorted_results) // 2
-        master_result = sorted_results[median_index]
-        
-        # Create slave list (all others)
-        slave_results = [r for i, r in enumerate(sorted_results) if i != median_index]
-        
-        self.logger.info(f"Selected median master: {master_result.properties['fileID'][17:25]} from {len(sorted_results)} products")
-        self.logger.info(f"Will download {len(slave_results)} slave products")
-        
-        return master_result, slave_results
 
     def _get_expected_size(self, file_id):
         """Retrieve expected file size from lake.json."""
@@ -330,44 +284,19 @@ class Download:
         else:
             self.logger.info(message)
 
-    def _download_master(self, master_result):
-        """Download master product directly to master folder."""
-        if not master_result:
-            return None
-            
-        file_id = str(master_result.properties['fileID'])
-        file_name = file_id.split("-")[0] + ".zip"
-        date_str = file_id[17:25]
-        
-        # Create master folder for this date
-        master_folder = os.path.join(self.config["project_definition"]["master_folder"], date_str)
-        os.makedirs(master_folder, exist_ok=True)
-        
-        file_path = os.path.join(master_folder, file_name)
-        temp_file_path = file_path + ".tmp"
-        
-        # Check if already exists and complete
-        expected_size = self._get_expected_size(file_id)
-        if os.path.exists(file_path) and expected_size and os.path.getsize(file_path) == expected_size:
-            self._log_status(f"Master {file_name} already exists and is complete")
-            return file_name
-            
-        self._log_status(f"Downloading master: {file_name}")
-        return self._resume_download(master_result, master_folder)
-
-    def _download_slaves(self, slave_results):
-        """Download slave products to slave folders."""
-        if not slave_results:
+    def _download_products(self, product_results):
+        """Download products to slaves folder (master selection handled later by _2_master_sel.py)."""
+        if not product_results:
             return []
             
-        successful_slaves = []
+        successful_downloads = []
         
-        for result in slave_results:
+        for result in product_results:
             file_id = str(result.properties['fileID'])
             file_name = file_id.split("-")[0] + ".zip"
             date_str = file_id[17:25]
             
-            # Create slave folder for this date
+            # Create slave folder for this date (master will be moved later by _2_master_sel.py)
             slave_folder = os.path.join(self.config["project_definition"]["slaves_folder"], date_str)
             os.makedirs(slave_folder, exist_ok=True)
             
@@ -376,16 +305,16 @@ class Download:
             # Check if already exists and complete
             expected_size = self._get_expected_size(file_id)
             if os.path.exists(file_path) and expected_size and os.path.getsize(file_path) == expected_size:
-                self._log_status(f"Slave {file_name} already exists and is complete")
-                successful_slaves.append(file_name)
+                self._log_status(f"Product {file_name} already exists and is complete")
+                successful_downloads.append(file_name)
                 continue
                 
-            self._log_status(f"Downloading slave: {file_name}")
+            self._log_status(f"Downloading product: {file_name}")
             downloaded_file = self._resume_download(result, slave_folder)
             if downloaded_file:
-                successful_slaves.append(downloaded_file)
+                successful_downloads.append(downloaded_file)
                 
-        return successful_slaves
+        return successful_downloads
 
     def _resume_download(self, result, savepath):
         """Resume an interrupted download using HTTP Range requests, showing progress with tqdm."""
@@ -557,22 +486,12 @@ class Download:
 
 
     def download(self, savepath):
-        """Download files using monthly scheduling strategy."""
+        """Download files using monthly scheduling strategy. All products downloaded to slaves folder; master selection handled by _2_master_sel.py."""
         os.makedirs(savepath, exist_ok=True)
         
         if not self.search_result:
             self._log_status("No products found to download")
             return False
-        
-        # Get ALL available products (existing + new) for master selection
-        all_available_products = self._get_all_available_products()
-        
-        if not all_available_products:
-            self._log_status("No products available for master selection")
-            return False
-        
-        # Select median master from ALL available products
-        master_result, slave_results = self._select_median_master(all_available_products)
         
         # Note: Incomplete downloads are now handled in the search phase
         # The search results already include products that need to be resumed
@@ -587,111 +506,56 @@ class Download:
         
         if not all_filtered_products:
             self._log_status("No new products available after applying monthly limits")
-            # Still continue if we have a master selected
-        
-        if not master_result:
-            self._log_status("No master product found")
             return False
         
-        # Calculate total slaves (excluding master if it's new) - needed for progress tracking
-        total_slaves = 0
-        for month_products in monthly_products.values():
-            if master_result in self.search_result:
-                # Master is new, exclude it from slave count
-                month_slaves = [p for p in month_products if p != master_result]
-            else:
-                # Master is existing, all products are slaves
-                month_slaves = month_products
-            total_slaves += len(month_slaves)
-            
+        # Calculate total items to download
+        total_items = len(all_filtered_products)
+        
         download_success = True
-        master_success = False
-        slave_success = False
+        successful_downloads = 0
         
         try:
             # Calculate total download size for progress tracking
-            all_results = [master_result] + slave_results
-            self.total_bytes = sum(self._get_expected_size(str(r.properties['fileID'])) or 0 for r in all_results)
+            self.total_bytes = sum(self._get_expected_size(str(r.properties['fileID'])) or 0 for r in all_filtered_products)
             
             # Initialize progress bar
             with tqdm(total=self.total_bytes, unit='B', unit_scale=True, ncols=80,
                      bar_format='{desc}: {percentage:3.1f}%|{bar:20}| {n_fmt}/{total_fmt}',
                      desc="Downloading products by months...", position=0, leave=True) as self.progress_bar:
                 
-                # Note: Incomplete downloads are now handled in the search phase
-                # The search results already include products that need to be resumed
-                
-                # Download master first (if it's a new product)
-                self._log_status("=== Processing Master Product ===")
-                if master_result in self.search_result:
-                    # Master is a new product, download it
-                    self._log_status("Master is a new product, downloading...")
-                    master_file = self._download_master(master_result)
-                    if master_file:
-                        master_success = True
-                        self._log_status(f"Master download successful: {master_file}")
-                        # Update download progress (master completed)
-                        total_items = 1 + total_slaves if total_slaves > 0 else 1
-                        percent = (1 / total_items * 100) if total_items > 0 else 100
-                        print(f"PROGRESS:download:1/{total_items}:{percent:.1f}")
-                    else:
-                        self._log_status("Master download failed!")
-                        download_success = False
-                else:
-                    # Master is an existing product
-                    self._log_status("Master is an existing product, no download needed")
-                    master_success = True
-                    # Update download progress (master skipped but counted)
-                    total_items = 1 + total_slaves if total_slaves > 0 else 1
-                    percent = (1 / total_items * 100) if total_items > 0 else 100
-                    print(f"PROGRESS:download:1/{total_items}:{percent:.1f}")
-                
-                # Download slaves by months (only new products)
-                self._log_status("=== Downloading Slave Products by Month ===")
-                successful_slaves = 0
-                total_new_products = len(all_filtered_products)
-                
-                # Calculate total items to download (master + slaves)
-                total_items = 1 if master_result in self.search_result else 0
-                total_items += total_slaves
-                
                 # Initialize download progress
                 if total_items > 0:
                     print(f"PROGRESS:download:0/{total_items}:0")
                 
+                # Download all products by months (all go to slaves folder initially)
+                self._log_status("=== Downloading Products by Month ===")
+                
                 # Process each month
                 for month_key in sorted(monthly_products.keys()):
                     month_products = monthly_products[month_key]
-                    # Filter out master from this month's products (only if master is new)
-                    if master_result in self.search_result:
-                        month_slaves = [p for p in month_products if p != master_result]
-                    else:
-                        month_slaves = month_products  # Master is existing, all products are slaves
                     
-                    if month_slaves:
-                        self._log_status(f"Processing month {month_key}: {len(month_slaves)} slave products")
-                        month_successful = self._download_slaves(month_slaves)
-                        successful_slaves += len(month_successful)
+                    if month_products:
+                        self._log_status(f"Processing month {month_key}: {len(month_products)} products")
+                        month_successful = self._download_products(month_products)
+                        successful_downloads += len(month_successful)
                         
                         # Update download progress
-                        current_downloaded = (1 if master_success else 0) + successful_slaves
-                        percent = (current_downloaded / total_items * 100) if total_items > 0 else 0
-                        print(f"PROGRESS:download:{current_downloaded}/{total_items}:{percent:.1f}")
+                        percent = (successful_downloads / total_items * 100) if total_items > 0 else 0
+                        print(f"PROGRESS:download:{successful_downloads}/{total_items}:{percent:.1f}")
                         
                         if month_successful:
                             self._log_status(f"Month {month_key}: {len(month_successful)} products downloaded successfully")
                         else:
                             self._log_status(f"Month {month_key}: No products downloaded successfully")
                     else:
-                        self._log_status(f"Month {month_key}: No slave products (master is in this month)")
+                        self._log_status(f"Month {month_key}: No products to download")
                 
-                if successful_slaves > 0:
-                    slave_success = True
-                    self._log_status(f"Downloaded {successful_slaves}/{total_slaves} slave products successfully")
+                if successful_downloads > 0:
+                    self._log_status(f"Downloaded {successful_downloads}/{total_items} products successfully")
+                    download_success = True
                 else:
-                    self._log_status("No slave products downloaded successfully")
-                    if not master_success:
-                        download_success = False
+                    self._log_status("No products downloaded successfully")
+                    download_success = False
             
             print("\n")  # Add a newline after progress bar completes
             
@@ -700,17 +564,11 @@ class Download:
             pass
             
         # Final status report
-        if download_success and master_success:
-            if slave_success:
-                self._log_status("All downloads completed successfully!")
-            else:
-                self._log_status("Master downloaded successfully, but some slaves failed")
-            return True
-        elif master_success:
-            self._log_status("Master downloaded successfully, continuing with available data...")
+        if download_success:
+            self._log_status("All downloads completed successfully!")
             return True
         else:
-            self._log_status("Master download failed - this may cause issues downstream")
+            self._log_status("Some downloads failed")
             return False
 
     def _is_file_incomplete(self, file_path):
@@ -751,6 +609,12 @@ class SLC_Search:
             self.max_date = 1
         else:
             self.max_date = max_date
+        
+        # Read MAX_PERP from in.json
+        if in_config["MAX_PERP"] is None:
+            self.max_perp = 150.0  # Default value
+        else:
+            self.max_perp = float(in_config["MAX_PERP"])
         
         # Track existing data by month
         self.monthly_data = {}
@@ -854,6 +718,76 @@ class SLC_Search:
         except Exception as e:
             self.logger.error(f"Unexpected error during ASF search: {str(e)}")
             raise
+
+    def _filter_by_perpendicular_baseline(self, results):
+        """
+        Filter products by perpendicular baseline using stack_from_id.
+        Forms SBAS network by checking each product as reference.
+        Returns list of result objects that pass the filter.
+        """
+        if not results:
+            return set()
+        
+        self.logger.info(f"Filtering {len(results)} products by perpendicular baseline (MAX_PERP={self.max_perp})")
+        
+        # Collect all products that pass the filter
+        valid_products = set()
+        failed_products = []
+        
+        for idx, result in enumerate(results):
+            try:
+                file_id = result.properties['fileID']
+                
+                # Get stack for this product
+                try:
+                    stack_data = asf.stack_from_id(file_id).geojson()
+                except Exception as e:
+                    self.logger.warning(f"Failed to get stack for {file_id}: {str(e)}")
+                    failed_products.append(file_id)
+                    continue
+                
+                # Convert to GeoDataFrame
+                try:
+                    gdf = gpd.GeoDataFrame.from_features(stack_data["features"], crs="EPSG:4326")
+                except Exception as e:
+                    self.logger.warning(f"Failed to convert stack to GeoDataFrame for {file_id}: {str(e)}")
+                    failed_products.append(file_id)
+                    continue
+                
+                # Filter by perpendicular baseline
+                if 'perpendicularBaseline' in gdf.columns:
+                    filtered_gdf = gdf.loc[abs(gdf['perpendicularBaseline']) <= self.max_perp]
+                    
+                    # Collect all fileIDs from filtered stack
+                    for _, row in filtered_gdf.iterrows():
+                        if 'fileID' in row and row['fileID']:
+                            valid_products.add(row['fileID'])
+                else:
+                    # If no perpendicularBaseline column, include the reference product itself
+                    self.logger.warning(f"No perpendicularBaseline column found for {file_id}, including reference product")
+                    valid_products.add(file_id)
+                
+                # Log progress periodically
+                if (idx + 1) % 10 == 0:
+                    self.logger.info(f"Processed {idx + 1}/{len(results)} products for baseline filtering")
+                    
+            except Exception as e:
+                self.logger.error(f"Error processing {result.properties.get('fileID', 'unknown')} for baseline filtering: {str(e)}")
+                failed_products.append(result.properties.get('fileID', 'unknown'))
+                continue
+        
+        # Filter results to only include valid products
+        filtered_results = []
+        for result in results:
+            file_id = result.properties['fileID']
+            if file_id in valid_products:
+                filtered_results.append(result)
+        
+        self.logger.info(f"Baseline filtering complete: {len(results)} -> {len(filtered_results)} products (failed: {len(failed_products)})")
+        if failed_products:
+            self.logger.warning(f"Products that failed baseline filtering: {failed_products[:10]}")  # Log first 10
+        
+        return filtered_results
 
     def _get_monthly_count(self, month_key):
         """Get total count of images for a month (processed + incomplete)."""
@@ -1321,6 +1255,12 @@ class SLC_Search:
         except Exception as e:
             self.logger.error(f"Error during search: {str(e)}")
             all_results = []
+        
+        # Step 4.5: Filter by perpendicular baseline (before monthly filtering)
+        if all_results:
+            print(f"-> Filtering products by perpendicular baseline (MAX_PERP={self.max_perp})")
+            all_results = self._filter_by_perpendicular_baseline(all_results)
+            self.logger.info(f"After baseline filtering: {len(all_results)} products remain")
         
         # Step 5: Analyze what's actually missing
         missing_dates = self._analyze_missing_products(all_results, processed_dates)
