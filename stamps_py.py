@@ -1,4 +1,5 @@
 # type: ignore
+import json
 import os
 import sys
 import warnings
@@ -796,6 +797,35 @@ class StaMPSEXE:
         plt.tight_layout()
         plt.show()
 
+    def ps_lonlat_err(self, identity):
+        with open(os.path.join(self.config["processing_parameters"]["current_result"], "process", 'parms.json'), 'r') as f:
+            parms = json.load(f)
+        la=sio.loadmat(os.path.join(self.config["processing_parameters"]["current_result"], "process", identity, 'step4/la2.mat'))['la']
+        heading=parms.get('heading')
+        re=parms.get('earth_radius_below_sensor')
+        theta=(180-heading)*np.pi/180
+        Dx=self.dem_err*1/np.tan(la.T)*np.cos(theta)
+        Dy=self.dem_err*1/np.tan(la.T)*np.sin(theta)
+        Dlon=np.arccos(1-(Dx**2)/(2*re**2))*180/np.pi
+        Dlat=np.arccos(1-(Dy**2)/(2*re**2))*180/np.pi
+        self.lonlat_err=np.array([Dlon, Dlat])[:, :, 0].T
+
+    def ps_dem_err(self, identity):
+        with open(os.path.join(self.config["processing_parameters"]["current_result"], "process", 'parms.json'), 'r') as f:
+            parms = json.load(f)
+        slant_range=parms.get('range_pixel_spacing')
+        near_range=parms.get('near_range_slc')
+        re=parms.get('earth_radius_below_sensor')
+        rs=parms.get('sar_to_earth_center')
+        lambda_=parms.get('lambda')
+        ps2_data = sio.loadmat(os.path.join(self.config["processing_parameters"]["current_result"], "process", identity, 'step4/ps2.mat'))
+        scla2_data = sio.loadmat(os.path.join(self.config["processing_parameters"]["current_result"], "process", identity, 'step7/scla2.mat'))
+        range_pixel=ps2_data['ij'][:,2]
+        K=scla2_data['K_ps_uw']
+        rg=near_range+range_pixel*slant_range
+        alpha=np.pi-np.arccos((rg**2+re**2-rs**2)/2./rg/re)
+        self.dem_err=(-K*lambda_*rg*np.sin(alpha)/4/np.pi).reshape(-1, 1)
+
     def ps_export_gis(self, csv_filename, shapefile_name, lon_rg=None, lat_rg=None, ortho=None, identity=None):
         # Extract output directory from csv_filename path
         output_dir = os.path.dirname(csv_filename)
@@ -803,15 +833,15 @@ class StaMPSEXE:
         if not os.path.exists(temp_geom_dir):
             os.makedirs(temp_geom_dir)
         # Load necessary data
-        ph_disp = sio.loadmat(os.path.join(self.config["processing_parameters"]["current_result"], identity, 'step7/ps_plot_v-dao.mat'))['ph_disp'].flatten()
-        ts_data = sio.loadmat(os.path.join(self.config["processing_parameters"]["current_result"], identity, 'step7/ps_plot_ts_v-dao.mat'))
+        ph_disp = sio.loadmat(os.path.join(self.config["processing_parameters"]["current_result"], "process", identity, 'step7/ps_plot_v-dao.mat'))['ph_disp'].flatten()
+        ts_data = sio.loadmat(os.path.join(self.config["processing_parameters"]["current_result"], "process", identity, 'step7/ps_plot_ts_v-dao.mat'))
         ph_mm = ts_data['ph_mm']
-        ps2_data = sio.loadmat(os.path.join(self.config["processing_parameters"]["current_result"], identity, 'step4/ps2.mat'))
+        ps2_data = sio.loadmat(os.path.join(self.config["processing_parameters"]["current_result"], "process", identity, 'step4/ps2.mat'))
         lonlat = ps2_data['lonlat']
         ll0 = ps2_data['ll0']
         xy = ps2_data['xy']
-        coh_ps = sio.loadmat(os.path.join(self.config["processing_parameters"]["current_result"], identity, 'step4/pm2.mat'))['coh_ps'].flatten()
-        hgt = sio.loadmat(os.path.join(self.config["processing_parameters"]["current_result"], identity, 'step4/hgt2.mat'))['hgt'].flatten()
+        coh_ps = sio.loadmat(os.path.join(self.config["processing_parameters"]["current_result"], "process", identity, 'step4/pm2.mat'))['coh_ps'].flatten()
+        hgt = sio.loadmat(os.path.join(self.config["processing_parameters"]["current_result"], "process", identity, 'step4/hgt2.mat'))['hgt'].flatten()
         ph_mm = np.hstack((ph_mm[:, :ps2_data["master_ix"][0][0]], np.zeros((ph_mm.shape[0], 1)), ph_mm[:, ps2_data["master_ix"][0][0]:]))
         
         # Filter data based on region of interest
@@ -820,128 +850,28 @@ class StaMPSEXE:
                 (lonlat[:, 1] >= min(lat_rg)) & (lonlat[:, 1] <= max(lat_rg))
         else:
             mask = np.ones(lonlat.shape[0], dtype=bool)
-
-        # Load raw lonlat
-        raw_lonlat_file = os.path.join(self.config["processing_parameters"]["current_result"], identity, 'pscands.1.ll')
-        raw_lonlat_actual = np.loadtxt(raw_lonlat_file).reshape((-1, 2))  # (N_raw, 2)
-
-        # Load interp lonlat
-        interp_lonlat_file = os.path.join(self.config["processing_parameters"]["current_result"], identity, 'step6/phuw2.mat')
-        interp_lonlat_actual = sio.loadmat(interp_lonlat_file)['lonlat']  # (2, N_interp)
-        interp_points = interp_lonlat_actual  # (N_interp, 2)
-
-        # Build KD-tree for fast nearest-neighbor search
-        tree = cKDTree(raw_lonlat_actual)
-
-        # Query nearest raw point for each interp point
-        distances, nearest_indices = tree.query(interp_points, k=1)
-
-        # Map back to raw coordinates
-        interp_lonlat_corrected = raw_lonlat_actual[nearest_indices]  # (N_interp, 2)
-
-        # Calculate RMSE and residual errors
-        # Error between original interp and nearest raw points
-        original_interp_error = np.sqrt(np.mean((interp_points - raw_lonlat_actual[nearest_indices])**2))
-
-        # Error between corrected interp and nearest raw points (should be 0 since they're mapped to raw points)
-        corrected_interp_error = np.sqrt(np.mean((interp_lonlat_corrected - raw_lonlat_actual[nearest_indices])**2))
-
-        # Calculate residuals for each coordinate
-        lon_residuals = interp_points[:, 0] - raw_lonlat_actual[nearest_indices, 0]
-        lat_residuals = interp_points[:, 1] - raw_lonlat_actual[nearest_indices, 1]
-
-        # Calculate coordinate-wise RMSE
-        lon_rmse = np.sqrt(np.mean(lon_residuals**2))
-        lat_rmse = np.sqrt(np.mean(lat_residuals**2))
-
-        print(f"\n   === ERROR ANALYSIS ===")
-        print(f"   Original Interp vs Raw RMSE: {original_interp_error:.16f} degrees")
-        print(f"   Corrected Interp vs Raw RMSE: {corrected_interp_error:.16f} degrees")
-        print(f"   Longitude RMSE: {lon_rmse:.16f} degrees")
-        print(f"   Latitude RMSE: {lat_rmse:.16f} degrees")
-        print(f"   Mean nearest distance: {np.mean(distances):.16f} degrees")
-        print(f"   Max nearest distance: {np.max(distances):.16f} degrees")
-        print(f"   Standard deviation of distances: {np.std(distances):.16f} degrees")
-
-        # Convert to meters (approximate)
-        earth_radius_km = 6371.0
-        deg_to_km = np.pi * earth_radius_km / 180.0
-        print(f"\n   === ERROR IN METERS (approximate) ===")
-        print(f"   Original Interp vs Raw RMSE: {original_interp_error * deg_to_km * 1000:.16f} meters")
-        print(f"   Longitude RMSE: {lon_rmse * deg_to_km * 1000:.16f} meters")
-        print(f"   Latitude RMSE: {lat_rmse * deg_to_km * 1000:.16f} meters")
-        print(f"   Mean nearest distance: {np.mean(distances) * deg_to_km * 1000:.16f} meters\n")
-
-        # Plot the interp corrected points
-        plt.figure(figsize=(24, 12))
-
-        # Plot raw points
-        plt.scatter(raw_lonlat_actual[:, 0], raw_lonlat_actual[:, 1], 
-                c='blue', s=10, alpha=0.5, label='Raw Points')
-
-        # Plot original interp points
-        plt.scatter(interp_points[:, 0], interp_points[:, 1], 
-                c='red', s=5, alpha=0.5, label='Original Interp Points')
-
-        # Plot corrected interp points
-        plt.scatter(interp_lonlat_corrected[:, 0], interp_lonlat_corrected[:, 1], 
-                c='green', s=5, alpha=0.5, label='Corrected Interp Points')
-
-        plt.xlabel('Longitude (degrees)')
-        plt.ylabel('Latitude (degrees)')
-        plt.title(f'Comparison: Raw, Original Interp, and Corrected Interp Points\nRMSE: {original_interp_error:.16f}° ({original_interp_error * deg_to_km * 1000:.1f}m)')
-        plt.legend()
-        plt.grid(True, alpha=0.3)
-        plt.axis('equal')
-        plt.tight_layout()
-        plt.savefig(os.path.join(self.config["processing_parameters"]["current_result"], identity, 'img_results/lonlat_correction.png'))
-        plt.clf()
-        plt.close()
-
-        # Plot residual distribution
-        plt.figure(figsize=(24, 12))
-
-        plt.subplot(1, 3, 1)
-        plt.hist(lon_residuals, bins=50, alpha=0.7, color='red')
-        plt.xlabel('Longitude Residual (degrees)')
-        plt.ylabel('Frequency')
-        plt.title(f'Longitude Residuals\nRMSE: {lon_rmse:.16f}°')
-        plt.grid(True, alpha=0.3)
-
-        plt.subplot(1, 3, 2)
-        plt.hist(lat_residuals, bins=50, alpha=0.7, color='blue')
-        plt.xlabel('Latitude Residual (degrees)')
-        plt.ylabel('Frequency')
-        plt.title(f'Latitude Residuals\nRMSE: {lat_rmse:.16f}°')
-        plt.grid(True, alpha=0.3)
-
-        plt.subplot(1, 3, 3)
-        plt.hist(distances, bins=50, alpha=0.7, color='green')
-        plt.xlabel('Distance to Nearest Raw Point (degrees)')
-        plt.ylabel('Frequency')
-        plt.title(f'Distance Distribution\nMean: {np.mean(distances):.16f}°')
-        plt.grid(True, alpha=0.3)
-
-        plt.tight_layout()
-        plt.savefig(os.path.join(self.config["processing_parameters"]["current_result"], identity, 'img_results/lonlat_residuals.png'))
-        plt.clf()
-        plt.close()
         
         xy = xy[mask]
-        lonlat = interp_lonlat_corrected[mask]
+        lonlat = lonlat[mask]
+        lonlat_err = self.lonlat_err[mask]
         hgt = hgt[mask]
+        dem_err = self.dem_err[mask]
         coh_ps = coh_ps[mask]
         ph_disp = ph_disp[mask]
         ph_mm = ph_mm[mask]
+
+        if ortho is not None and ortho == 'ortho':
+            lonlat = lonlat - lonlat_err
+            hgt = hgt + dem_err.T
         
         # Format data
         ids = [f'PS_{int(x)}' for x in xy[:, 0]]
         lon = [round(float(x), 8) for x in lonlat[:, 0]]
         lat = [round(float(x), 8) for x in lonlat[:, 1]]
-        hgt = [round(float(x), 8) for x in hgt]
+        hgt = [round(float(x), 8) for x in hgt.flatten()]
         coh = [round(float(x), 8) for x in coh_ps]
         vlos = [round(float(x), 8) for x in ph_disp]
-        rslc_folder = os.path.join(self.config["processing_parameters"]["current_result"].replace('process', 'raw'), 'rslc')
+        rslc_folder = os.path.join(self.config["processing_parameters"]["current_result"], "raw", 'rslc')
         rslc_files = [f for f in os.listdir(rslc_folder) if f.endswith('.rslc')]
         days = [f'D{f.split(".")[0]}' for f in sorted(rslc_files)]
         
@@ -1112,33 +1042,34 @@ class StaMPSEXE:
 
             # Export CSV data and Shapefiles for this result folder
             print(f'-> Exporting CSV data and Shapefiles for {os.path.dirname(result_folder)}...')
-            try:
-                patch_paths = [os.path.join(self.config["processing_parameters"]["current_result"], f)
-                              for f in os.listdir(self.config["processing_parameters"]["current_result"])
-                              if f.startswith('PATCH_')]
-                patch_identifier = [f for f in os.listdir(self.config["processing_parameters"]["current_result"])
-                                   if f.startswith('PATCH_')]
+            # try:
+            patch_paths = [os.path.join(os.path.dirname(result_folder), "process", f)
+                            for f in os.listdir(os.path.join(os.path.dirname(result_folder), "process"))
+                            if f.startswith('PATCH_')]
+            patch_identifier = [f for f in os.listdir(os.path.join(os.path.dirname(result_folder), "process"))
+                                if f.startswith('PATCH_')]
 
-                for path, identity in zip(patch_paths, patch_identifier):
-                    # Extract the main folder path for consistent naming
-                    main_folder_path = os.path.dirname(os.path.dirname(result_folder))
-                    main_folder_name = os.path.basename(main_folder_path)
+            for path, identity in zip(patch_paths, patch_identifier):
+                # Extract the main folder path for consistent naming
+                main_folder_path = os.path.dirname(result_folder)
+                main_folder_name = os.path.basename(main_folder_path)
 
-                    # Create output folder inside main result folder
-                    output_folder = os.path.join(main_folder_path, "output")
-                    os.makedirs(output_folder, exist_ok=True)
+                # Create output folder inside main result folder
+                output_folder = os.path.join(main_folder_path, "output")
+                os.makedirs(output_folder, exist_ok=True)
 
-                    csv_filename = os.path.join(output_folder, f"{main_folder_name}_{identity}_cr.csv")
-                    self.csv_files.append(csv_filename)
+                csv_filename = os.path.join(output_folder, f"{main_folder_name}_{identity}_cr.csv")
+                self.csv_files.append(csv_filename)
 
-                    shp_filename = os.path.join(output_folder, f"{main_folder_name}_{identity}.shp")
+                shp_filename = os.path.join(output_folder, f"{main_folder_name}_{identity}.shp")
+                self.ps_dem_err(identity)
+                self.ps_lonlat_err(identity)
+                self.ps_export_gis(csv_filename, shp_filename, [], [], 'ortho', identity)
 
-                    self.ps_export_gis(csv_filename, shp_filename, [], [], 'ortho', identity)
+            print(f"-> CSV and Shapefile export completed for {os.path.dirname(result_folder)}")
 
-                print(f"-> CSV and Shapefile export completed for {os.path.dirname(result_folder)}")
-
-            except Exception as e:
-                print(f"-> Error exporting CSV/Shapefiles for {os.path.dirname(result_folder)}: {e}")
+            # except Exception as e:
+                # print(f"-> Error exporting CSV/Shapefiles for {os.path.dirname(result_folder)}: {e}")
 
         return self.csv_files
 
