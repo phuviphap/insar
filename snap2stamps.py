@@ -133,20 +133,22 @@ class Manager:
             else:
                 print("-> No new products. Skip downloading and processing!")
             
-        # Select master
-        if control["master_select_run"]:
-            print(f"############## Running: Step 3: Select MASTER and Splitting products ##############")
-            selected_master = MasterSelect(self.reest_flag, self.identity_master, False, self.project_name).select_master()
-            print("\n")
-            time.sleep(2)
+        # Split master and slaves first (needed for master selection which requires .dim files)
         if control["master_split_run"]:
-            print(f"-> Splitting master: {selected_master}")
+            print(f"############## Running: Step 3a: Splitting master products ##############")
             MasterSplitter(self.project_name).process()
             print("\n")
             time.sleep(2)
         if control["slave_split_run"]:
-            print(f"-> Splitting slaves:")
+            print(f"############## Running: Step 3b: Splitting slave products ##############")
             SlavesSplitter(self.project_name).process()
+            print("\n")
+            time.sleep(2)
+        
+        # Select master (after splitting, so .dim files are available for baseline computation)
+        if control["master_select_run"]:
+            print(f"############## Running: Step 3c: Select MASTER ##############")
+            selected_master = MasterSelect(self.reest_flag, self.identity_master, False, self.project_name).select_master()
             print("\n")
             time.sleep(2)
 

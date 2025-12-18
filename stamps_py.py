@@ -25,8 +25,8 @@ project_folder = os.path.split(os.path.abspath(__file__))[0].replace("\\", "/")
 sys.path.append(project_folder)
 
 from config.parser import ConfigParser
-from modules.stamps.flow import run_normal
-from modules.tomo.ps_parms import Parms
+from modules.python.stamps.flow import run_normal
+from modules.python.tomo.ps_parms import Parms
 
 # Try optional modules
 try:

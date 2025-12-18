@@ -87,8 +87,11 @@ class MasterSelect:
         # Find Orbit_State_Vectors section
         orbit_vectors_elem = root.find(".//MDElem[@name='Orbit_State_Vectors']")
         if orbit_vectors_elem is not None:
-            # Get all orbit_vector elements
-            orbit_vectors = orbit_vectors_elem.findall(".//MDElem[starts-with(@name, 'orbit_vector')]")
+            # Get all orbit_vector elements (ElementTree doesn't support starts-with, so iterate manually)
+            orbit_vectors = []
+            for elem in orbit_vectors_elem.iter():
+                if elem.tag == 'MDElem' and elem.get('name', '').startswith('orbit_vector'):
+                    orbit_vectors.append(elem)
             
             if orbit_vectors:
                 # If we have scene time, find closest vector; otherwise use middle one
@@ -158,33 +161,149 @@ class MasterSelect:
         
         pos = np.array([pos_x, pos_y, pos_z], dtype=float)
 
-        # Scene center geolocation from bounding box
+        # Scene center geolocation
         lat = None
         lon = None
         h = 0.0
-        
+        incident_angle = None
+        # Method 1: Try centre_lat and centre_lon (most direct method)
         try:
-            first_near_lat = root.find(".//MDATTR[@name='first_near_lat']")
-            first_near_long = root.find(".//MDATTR[@name='first_near_long']")
-            last_far_lat = root.find(".//MDATTR[@name='last_far_lat']")
-            last_far_long = root.find(".//MDATTR[@name='last_far_long']")
+            centre_lat = root.find(".//MDATTR[@name='centre_lat']")
+            centre_lon = root.find(".//MDATTR[@name='centre_lon']")
             
-            if all([first_near_lat, first_near_long, last_far_lat, last_far_long]):
-                # Use center of bounding box as scene center
-                lat = (float(first_near_lat.text) + float(last_far_lat.text)) / 2.0
-                lon = (float(first_near_long.text) + float(last_far_long.text)) / 2.0
+            incident_near = root.find(".//MDATTR[@name='incidence_near']")
+            incident_far = root.find(".//MDATTR[@name='incidence_far']")
+            incident_angle = (float(incident_near.text) + float(incident_far.text)) / 2
+            if centre_lat is not None and centre_lon is not None:
+                lat = float(centre_lat.text)
+                lon = float(centre_lon.text)
+        except:
+            pass
+        
+        # Method 2: Try first_near/last_far bounding box if Method 1 failed
+        if lat is None or lon is None:
+            try:
+                first_near_lat = root.find(".//MDATTR[@name='first_near_lat']")
+                first_near_long = root.find(".//MDATTR[@name='first_near_long']")
+                last_far_lat = root.find(".//MDATTR[@name='last_far_lat']")
+                last_far_long = root.find(".//MDATTR[@name='last_far_long']")
+                incident_near = root.find(".//MDATTR[@name='incident_near']")
+                incident_far = root.find(".//MDATTR[@name='incident_far']")
+                incident_angle = (float(incident_near.text) + float(incident_far.text)) / 2
                 
-                # Try to get average height if available
+                if all([first_near_lat, first_near_long, last_far_lat, last_far_long]):
+                    # Use center of bounding box as scene center
+                    lat = (float(first_near_lat.text) + float(last_far_lat.text)) / 2.0
+                    lon = (float(first_near_long.text) + float(last_far_long.text)) / 2.0
+            except:
+                pass
+        
+        # Method 3: Try first_far/last_near if Method 2 failed
+        if lat is None or lon is None:
+            try:
+                first_far_lat = root.find(".//MDATTR[@name='first_far_lat']")
+                first_far_long = root.find(".//MDATTR[@name='first_far_long']")
+                last_near_lat = root.find(".//MDATTR[@name='last_near_lat']")
+                last_near_long = root.find(".//MDATTR[@name='last_near_long']")
+                incident_near = root.find(".//MDATTR[@name='incident_near']")
+                incident_far = root.find(".//MDATTR[@name='incident_far']")
+                incident_angle = (float(incident_near.text) + float(incident_far.text)) / 2
+                
+                if all([first_far_lat, first_far_long, last_near_lat, last_near_long]):
+                    # Use center of bounding box as scene center
+                    lat = (float(first_far_lat.text) + float(last_near_lat.text)) / 2.0
+                    lon = (float(first_far_long.text) + float(last_near_long.text)) / 2.0
+            except:
+                pass
+        
+        # Method 4: Try to get center from any available corner coordinates
+        if lat is None or lon is None:
+            try:
+                # Collect all available lat/lon values
+                lat_attrs = ['first_near_lat', 'first_far_lat', 'last_near_lat', 'last_far_lat']
+                lon_attrs = ['first_near_long', 'first_far_long', 'last_near_long', 'last_far_long']
+                
+                lats = []
+                lons = []
+                for attr in lat_attrs:
+                    elem = root.find(f".//MDATTR[@name='{attr}']")
+                    if elem is not None:
+                        lats.append(float(elem.text))
+                
+                for attr in lon_attrs:
+                    elem = root.find(f".//MDATTR[@name='{attr}']")
+                    if elem is not None:
+                        lons.append(float(elem.text))
+                
+                if lats and lons:
+                    lat = sum(lats) / len(lats)
+                    lon = sum(lons) / len(lons)
+                    
+                incident_angle = (float(incident_near.text) + float(incident_far.text)) / 2
+            except:
+                pass
+        
+        # Try to get average height if available
+        if lat is not None and lon is not None:
+            try:
                 scene_avg_height = root.find(".//MDATTR[@name='scene_average_height']")
                 if scene_avg_height is not None:
                     h = float(scene_avg_height.text)
-        except:
-            pass
+            except:
+                pass
 
         if lat is None or lon is None:
-            raise RuntimeError(f"Could not find scene center coordinates in {dim_file}")
+            raise RuntimeError(f"Could not find scene center coordinates in {dim_file}. Check if the .dim file has proper geolocation metadata.")
 
-        return pos, lat, lon, h
+        return pos, lat, lon, h, incident_angle
+
+    def _read_doppler_centroid(self, dim_file):
+        """
+        Read Doppler centroid frequency from SNAP .dim file.
+        Returns Doppler centroid frequency in Hz, or None if not found.
+        """
+        try:
+            tree = ET.parse(dim_file)
+            root = tree.getroot()
+            
+            # Find Doppler_Centroid_Coefficients section
+            dop_coef_elem = root.find(".//MDElem[@name='Doppler_Centroid_Coefficients']")
+            if dop_coef_elem is not None:
+                # Get the first coefficient list (typically at scene center)
+                # ElementTree doesn't support starts-with, so iterate manually
+                dop_coef_list = None
+                for elem in dop_coef_elem.iter():
+                    if elem.tag == 'MDElem' and elem.get('name', '').startswith('dop_coef_list'):
+                        dop_coef_list = elem
+                        break
+                
+                if dop_coef_list is not None:
+                    # Get the first coefficient (constant term, fDC at reference)
+                    coeff1 = dop_coef_list.find(".//MDElem[@name='coefficient.1']")
+                    if coeff1 is not None:
+                        dop_coef_attr = coeff1.find(".//MDATTR[@name='dop_coef']")
+                        if dop_coef_attr is not None:
+                            # This is typically in PRF units, need to convert to Hz
+                            # Get PRF to convert
+                            prf_elem = root.find(".//MDATTR[@name='pulse_repetition_frequency']")
+                            if prf_elem is not None:
+                                prf = float(prf_elem.text)
+                                dop_coef = float(dop_coef_attr.text)
+                                # Convert to Hz: dop_coef is typically normalized by PRF
+                                fdc = dop_coef * prf
+                                return fdc
+                            else:
+                                # If PRF not found, return the coefficient as-is (may already be in Hz)
+                                return float(dop_coef_attr.text)
+            
+            # Alternative: try to find Doppler centroid directly
+            fdc_elem = root.find(".//MDATTR[@name='doppler_centroid_frequency']")
+            if fdc_elem is not None:
+                return float(fdc_elem.text)
+            
+            return None
+        except Exception as e:
+            return None
 
     def _geodetic_to_ecef(self, lat, lon, h):
         """Convert WGS84 geodetic coordinates (deg, deg, m) to ECEF (m)."""
@@ -197,6 +316,60 @@ class MasterSelect:
         Y = (N + h) * np.cos(lat_rad) * np.sin(lon_rad)
         Z = (N * (1 - e2) + h) * np.sin(lat_rad)
         return np.array([X, Y, Z], dtype=float)
+    
+    def parse_doppler_from_dim(dim_path):
+        """
+        Parse Doppler Centroid estimates (dcEstimateList) from a BEAM-DIMAP .dim file.
+        Returns a list of dicts with polynomial coefficients and fine DCE samples.
+        """
+        dim_path = Path(dim_path)
+        tree = ET.parse(dim_path)
+        root = tree.getroot()
+
+        results = []
+
+        for dc_est in root.findall(".//MDElem[@name='dcEstimate']"):
+            az_time = dc_est.find("./MDATTR[@name='azimuthTime']")
+            geom_poly = dc_est.find(".//MDElem[@name='geometryDcPolynomial']/MDATTR[@name='geometryDcPolynomial']")
+            data_poly = dc_est.find(".//MDElem[@name='dataDcPolynomial']/MDATTR[@name='dataDcPolynomial']")
+            t0 = dc_est.find("./MDATTR[@name='t0']")
+
+            azimuth_time = az_time.text if az_time is not None else None
+            t0_val = float(t0.text) if t0 is not None else None
+            geom_coeffs = [float(x) for x in geom_poly.text.split()] if geom_poly is not None else []
+            data_coeffs = [float(x) for x in data_poly.text.split()] if data_poly is not None else []
+
+            # Fine DCE samples
+            fine_dce = []
+            for fine in dc_est.findall(".//MDElem[@name='fineDce']"):
+                slant_time_attr = fine.find("./MDATTR[@name='slantRangeTime']")
+                freq_attr = fine.find("./MDATTR[@name='frequency']")
+                if slant_time_attr is not None and freq_attr is not None:
+                    fine_dce.append((
+                        float(slant_time_attr.text),
+                        float(freq_attr.text)
+                    ))
+
+            results.append({
+                "azimuthTime": azimuth_time,
+                "t0": t0_val,
+                "geometryDcPolynomial": geom_coeffs,
+                "dataDcPolynomial": data_coeffs,
+                "fineDce": fine_dce
+            })
+
+        return results
+
+
+    def compute_fDC(coeffs, slant_range_time):
+        """
+        Compute Doppler centroid frequency from polynomial coefficients.
+        
+        fDC(t) = c0 + c1*t + c2*t^2  (for 3rd order poly)
+        """
+        if len(coeffs) == 0:
+            return None
+        return sum(c * (slant_range_time ** i) for i, c in enumerate(coeffs))
 
     def _compute_bperp_s1(self, master_dim, slave_dim):
         """
@@ -204,8 +377,8 @@ class MasterSelect:
         using orbit state vectors in the SNAP .dim file.
         """
         # Read metadata
-        Pm, latm, lonm, hm = self._read_s1_metadata(master_dim)
-        Ps, lats, lons, hs = self._read_s1_metadata(slave_dim)
+        Pm, latm, lonm, hm, incident_angle_m = self._read_s1_metadata(master_dim)
+        Ps, lats, lons, hs, incident_angle_s = self._read_s1_metadata(slave_dim)
 
         # Scene center (from master) in ECEF
         target = self._geodetic_to_ecef(latm, lonm, hm)
@@ -218,14 +391,22 @@ class MasterSelect:
         B = Ps - Pm
 
         # Perpendicular component of baseline
-        B_perp = np.linalg.norm(B - np.dot(B, r_hat) * r_hat)
-        return float(B_perp)
+        B_perp = np.sqrt(np.linalg.norm(B**2 - (np.dot(B, r_hat) **2)))
+        return float(B_perp), incident_angle_s, incident_angle_m
 
     def _find_s1_dim_in_folder(self, root_folder):
         """Recursively find the first Sentinel-1 .dim file in a folder."""
         if not os.path.exists(root_folder):
             return None
+        
+        # Normalize the root folder path to ensure we don't traverse outside it
+        root_folder = os.path.abspath(root_folder)
+        
         for dirpath, _, filenames in os.walk(root_folder):
+            # Ensure we're still within the root folder (safety check)
+            if not os.path.abspath(dirpath).startswith(root_folder):
+                continue
+                
             for fname in filenames:
                 if not fname.lower().endswith('.dim'):
                     continue
@@ -324,13 +505,20 @@ class MasterSelect:
             print(f"-> Warning: Failed to read baseline from {dim_file}: {e}")
             return 0.0
 
-    def _select_optimal_reference(self, dates, bperp, wt=1.0, wb=1.0):
+    def _select_optimal_reference(self, dates, bperp, fdc=None, wt=1.0, wb=1.0, wf=0.1, wh=0.1, date_strings=None, incident_angle=None):
         """
-        SNAP-style optimal reference selection based on temporal and
-        perpendicular baseline spreads.
+        SNAP-style optimal reference selection based on temporal,
+        perpendicular baseline spreads, Doppler centroid differences, and
+        height of ambiguity stability.
 
         dates : list of datetime.date
         bperp : list/array of perpendicular baselines (meters)
+        fdc : list/array of Doppler centroid frequencies (Hz), optional
+        wt : weight for temporal baseline term (default 1.0)
+        wb : weight for perpendicular baseline term (default 1.0)
+        wf : weight for Doppler centroid term (default 0.1, lower priority)
+        wh : weight for height of ambiguity penalty (default 0.1)
+        date_strings : optional list of date strings for printing
         """
         import datetime as _dt
 
@@ -342,86 +530,377 @@ class MasterSelect:
 
         dates = np.array(dates)
         bperp = np.array(bperp, dtype=float)
-
         N = len(dates)
         if N == 0:
             raise ValueError("No dates provided to _select_optimal_reference")
 
-        # Temporal baselines in days
-        t = np.array([(d - dates[0]).days for d in dates], dtype=float)
-        temp_baseline_matrix = np.abs(t[:, None] - t[None, :])
+        # Temporal baselines in days (reference-invariant)
+        t = np.array([d.toordinal() for d in dates], dtype=float)
 
-        # Perpendicular baseline matrix
-        perp_baseline_matrix = np.abs(bperp[:, None] - bperp[None, :])
+        # Normalization factors to keep terms scale-free
+        max_dt = np.max(np.abs(t[:, None] - t[None, :])) if N > 1 else 1.0
+        max_db = np.max(np.abs(bperp)) if np.max(np.abs(bperp)) > 0 else 1.0
 
-        # Score for each candidate reference
+        # Height of ambiguity constants (user provided)
+        lambda_const = 0.055465  # meters
+        R_const = 830000.0       # meters
+        eps = 1e-6
+
+        # SNAP-like scoring:
+        #   1) Temporal centrality: mean absolute temporal baseline to all others
+        #   2) Perp closeness: mean absolute Bperp to all others
+        #   3) Perp symmetry: penalize non-zero mean offset of Bperp
+        #   4) Doppler centroid neutrality: mean absolute delta fDC to all others
+        #   5) Height of ambiguity stability: penalize very small HoA (large sensitivity)
         scores = np.zeros(N, dtype=float)
+        score_breakdown = []  # Store breakdown for each candidate
+        
         for i in range(N):
-            sigma_temp = np.std(temp_baseline_matrix[i, :])
-            sigma_perp = np.std(perp_baseline_matrix[i, :])
-            scores[i] = wt * sigma_temp + wb * sigma_perp
+            mean_abs_dt = np.mean(np.abs(t - t[i])) / max_dt
+            mean_abs_b = np.mean(np.abs(bperp - bperp[i])) / max_db
+            sym_b = np.abs(np.mean(bperp - bperp[i])) / max_db  # skew penalty
+            
+            score = wt * mean_abs_dt + wb * (mean_abs_b + sym_b)
+            temp_term = wt * mean_abs_dt
+            bperp_term = wb * (mean_abs_b + sym_b)
+            dfdc_term = 0.0
+            hoa_term = 0.0
+            
+            # Add Doppler centroid term if available
+            if fdc is not None and len(fdc) == N:
+                fdc_arr = np.array(fdc, dtype=float)
+                max_df = np.max(np.abs(fdc_arr)) if np.max(np.abs(fdc_arr)) > 0 else 1.0
+                mean_abs_dfdc = np.mean(np.abs(fdc_arr - fdc_arr[i])) / max_df
+                dfdc_term = wf * mean_abs_dfdc
+                score += dfdc_term
+
+            # Height of ambiguity penalty (use pairwise baselines relative to candidate)
+            # HoA = lambda * R / |B_perp| ; penalize small HoA (large sensitivity)
+            hoa = (lambda_const * R_const * np.deg2rad(incident_angle)) / (2 * np.abs(bperp[i]))
+            # Exclude self (zero baseline) to avoid inf; already handled by eps
+            # Penalize small HoA via mean inverse HoA (scaled)
+            inv_hoa = 1.0 / np.maximum(hoa, eps)
+            max_inv_hoa = np.max(inv_hoa) if np.max(inv_hoa) > 0 else 1.0
+            mean_inv_hoa = np.mean(inv_hoa) / max_inv_hoa
+            hoa_term = wh * mean_inv_hoa
+            score += hoa_term
+            
+            scores[i] = score
+            score_breakdown.append({
+                'temp': temp_term,
+                'bperp': bperp_term,
+                'dfdc': dfdc_term,
+                'hoa': hoa_term,
+                'total': score
+            })
+        
+        # Print scoring breakdown
+        if date_strings and len(date_strings) == N:
+            print(f"{'Date':<12} {'Temp':<10} {'Bperp':<10} {'ΔfDC':<10} {'HoA':<10} {'Total Score':<12}")
+            print("-"*80)
+            for i in range(N):
+                breakdown = score_breakdown[i]
+                marker = " <-- SELECTED" if i == np.argmin(scores) else ""
+                print(f"{date_strings[i]:<12} {breakdown['temp']:>9.4f} {breakdown['bperp']:>9.4f} "
+                      f"{breakdown['dfdc']:>9.4f} {breakdown['hoa']:>9.4f} {breakdown['total']:>11.4f}{marker}")
+        else:
+            # Fallback if date_strings not provided
+            print(f"{'Index':<8} {'Temp':<10} {'Bperp':<10} {'ΔfDC':<10} {'HoA':<10} {'Total Score':<12}")
+            print("-"*80)
+            for i in range(N):
+                breakdown = score_breakdown[i]
+                marker = " <-- SELECTED" if i == np.argmin(scores) else ""
+                print(f"{i:<8} {breakdown['temp']:>9.4f} {breakdown['bperp']:>9.4f} "
+                      f"{breakdown['dfdc']:>9.4f} {breakdown['hoa']:>9.4f} {breakdown['total']:>11.4f}{marker}")
 
         ref_index = int(np.argmin(scores))
         return ref_index, float(scores[ref_index]), scores
-
-    def _select_optimal_master_s1(self, wt=1.0, wb=1.0):
+    
+    def _print_s1_reference_relative_table(self, ref_date_str):
         """
-        Select optimal master date for Sentinel-1 stack using
-        temporal + perpendicular baseline spread.
-
-        Returns selected master folder name (YYYYMMDD).
+        Print a SNAP-style Sentinel-1 stack table with all parameters
+        computed relative to the selected reference image, including:
+        - Temporal baseline (days)
+        - Perpendicular baseline (m)
+        - Height of ambiguity (m)
+        - Doppler centroid difference ΔfDC (Hz)
         """
+
+        import os, re
+        import numpy as np
+        from datetime import datetime
+
         slaves_root = self.config["project_definition"]["slaves_folder"]
-        if not os.path.exists(slaves_root):
-            raise RuntimeError("Slaves folder does not exist for S1 master selection")
+        master_root = self.config["project_definition"]["master_folder"]
 
-        # Date folders (YYYYMMDD)
-        date_folders = sorted(
-            f for f in os.listdir(slaves_root)
-            if os.path.isdir(os.path.join(slaves_root, f)) and re.match(r'^\d{8}$', f)
+        date_info = []  # (date_str, date_obj, dim_path)
+        for root in (slaves_root, master_root):
+            if not os.path.exists(root):
+                continue
+            for d in os.listdir(root):
+                if re.match(r"^\d{8}$", d):
+                    dim = self._find_s1_dim_in_folder(os.path.join(root, d))
+                    if dim:
+                        date_info.append((d, datetime.strptime(d, "%Y%m%d").date(), dim))
+
+        date_info = sorted(set(date_info), key=lambda x: x[1])
+        if not any(x[0] == ref_date_str for x in date_info):
+            raise RuntimeError(f"Reference {ref_date_str} not found among acquisitions.")
+
+        ref_entry = next(x for x in date_info if x[0] == ref_date_str)
+        ref_str, ref_date, ref_dim = ref_entry
+
+        lambda_c = 0.055465
+        R = 830000.0
+
+        print("\n" + "=" * 140)
+        print(f"Sentinel-1 stack parameters relative to reference: {ref_str}")
+        print("=" * 140)
+
+        header = (
+            f"{'Date':<10} {'Role':<10} "
+            f"{'Bperp [m]':>12} {'Btemp [days]':>14} "
+            f"{'Modelled Coherence':>18} "
+            f"{'Height Amb [m]':>18} {'ΔfDC [Hz]':>14}"
         )
-        if not date_folders:
-            raise RuntimeError("No date folders found in slaves folder for S1 master selection")
+        print(header)
+        print("-" * 140)
 
-        # Use first date as temporary reference for bperp computation
-        ref_date = date_folders[0]
-        ref_folder = os.path.join(slaves_root, ref_date)
-        ref_dim = self._find_s1_dim_in_folder(ref_folder)
-        if not ref_dim:
-            raise RuntimeError(f"No S1 .dim file found in reference folder {ref_folder}")
+        # Reference fDC
+        try:
+            fdc_ref = self._compute_center_fDC_from_dim(ref_dim)
+        except Exception:
+            fdc_ref = None
+            
+        # Coherence constants
+        C_temp = 5.0 * 365.25
+        C_perp = 1200.0
+        def g(x, c): return max(0.0, 1.0 - abs(x) / c)
 
-        dates = []
-        bperp_list = []
+        for date_str, date_obj, dim_path in date_info:
 
-        for date_str in date_folders:
-            folder = os.path.join(slaves_root, date_str)
-            dim_path = self._find_s1_dim_in_folder(folder)
-            if not dim_path:
-                print(f"-> Warning: No S1 .dim file found in {folder}, skipping from optimal master search")
+            if date_str == ref_str:
+                print(
+                    f"{date_str:<10} {'Reference':<10} "
+                    f"{0.0:>12.2f} {0:>14} {1.0:>18.2f} {'-':>18} {'-':>14}"
+                )
                 continue
 
-            # Date as datetime.date
-            date_obj = datetime.strptime(date_str, "%Y%m%d").date()
+            # Temporal baseline
+            btemp_days = abs((date_obj - ref_date).days) # Absolute value for coherence
+            btemp_signed = (date_obj - ref_date).days    # Signed for table
 
-            if date_str == ref_date:
-                bperp = 0.0
+            # Perpendicular baseline and incidence
+            try:
+                bperp, inc_s, _ = self._compute_bperp_s1(ref_dim, dim_path)
+            except:
+                bperp = C_perp + 1.0
+                inc_s = 0.0
+
+            # Modelled coherence (Pairwise)
+            coh_b = g(bperp, C_perp)
+            coh_t = g(btemp_days, C_temp)
+            coh = coh_b * coh_t
+            coh_str = f"{coh:>18.2f}"
+
+            # Height of ambiguity
+            if abs(bperp) > 1e-6:
+                inc_angle = np.deg2rad(inc_s)
+                hoa = (lambda_c * R * np.sin(inc_angle)) / (2.0 * bperp)
+                hoa_str = f"{hoa:>18.2f}"
             else:
+                hoa_str = f"{'inf':>18}"
+
+            # ΔfDC (Hz)
+            try:
+                fdc_slv = self._compute_center_fDC_from_dim(dim_path)
+                if fdc_ref is not None and fdc_slv is not None:
+                    delta_fdc = fdc_slv - fdc_ref
+                    fdc_str = f"{delta_fdc:>14.2f}"
+                else:
+                    fdc_str = f"{'n/a':>14}"
+            except Exception as e:
+                fdc_str = f"{'error':>14}"
+
+            print(
+                f"{date_str:<10} {'Secondary':<10} "
+                f"{bperp:>12.2f} {btemp_signed:>14} {coh_str} {hoa_str} {fdc_str}"
+            )
+
+        print("=" * 140)
+        
+    def _compute_center_fDC_from_dim(self, dim_path):
+        """
+        Compute Doppler centroid frequency (Hz) at scene center
+        from a Sentinel-1 BEAM-DIMAP .dim file (using dataDcPolynomial).
+        """
+        import xml.etree.ElementTree as ET
+        import numpy as np
+
+        try:
+            tree = ET.parse(dim_path)
+            root = tree.getroot()
+
+            # Navigate into dopplerCentroid → dcEstimateList → dcEstimate
+            estimates = root.findall(".//MDElem[@name='dopplerCentroid']/MDElem[@name='dcEstimateList']/MDElem[@name='dcEstimate']")
+            if not estimates:
+                print(f"[WARN] No dcEstimate entries found in {dim_path}")
+                return None
+
+            # Take the middle estimate (scene center)
+            mid_idx = len(estimates) // 2
+            dce = estimates[mid_idx]
+
+            # Get t0 value
+            t0_elem = dce.find("MDATTR[@name='t0']")
+            t0 = float(t0_elem.text) if t0_elem is not None else 0.0
+
+            # Get dataDcPolynomial coefficients
+            poly_elem = dce.find("MDElem[@name='dataDcPolynomial']/MDATTR[@name='dataDcPolynomial']")
+            if poly_elem is None or not poly_elem.text.strip():
+                print(f"[WARN] No dataDcPolynomial found in {dim_path}")
+                return None
+
+            coeffs = [float(x) for x in poly_elem.text.split()]
+
+            # Evaluate fDC at t0
+            fdc = sum(c * (t0 ** i) for i, c in enumerate(coeffs))
+            return fdc
+
+        except Exception as e:
+            print(f"[WARN] Doppler centroid extraction failed for {dim_path}: {e}")
+            return None
+
+    def _calculate_modelled_coherence(self, ref_date, date_info):
+        """
+        Calculate the modelled stack coherence for a given reference date.
+        
+        Formula:
+        gamma_m = (1/K) * sum( g(B_perp, 1200) * g(T_temp, 5*365) )
+        
+        where g(x, c) = 1 - |x|/c if |x| < c else 0
+        """
+        
+        def g(x, c):
+            val = 1.0 - abs(x) / c
+            return max(0.0, val)
+
+        # Critical baseline values
+        # T: 5 years (converted to days)
+        # B_perp: 1200 m
+        C_temp = 5.0 * 365.25
+        C_perp = 1200.0
+        
+        # Get reference info
+        try:
+            ref_entry = next(x for x in date_info if x[0] == ref_date)
+            _, ref_date_obj, ref_dim = ref_entry
+        except StopIteration:
+            return 0.0
+
+        coherences = []
+        
+        for slv_str, slv_date_obj, slv_dim in date_info:
+            # Temporal baseline (days)
+            btemp = abs((slv_date_obj - ref_date_obj).days)
+            
+            # Perpendicular baseline
+            try:
+                bperp, _, _ = self._compute_bperp_s1(ref_dim, slv_dim)
+                bperp = abs(bperp)
+            except:
+                bperp = C_perp + 1.0 # Force 0 coherence
+            
+            # Calculate pair coherence
+            gamma_b = g(bperp, C_perp)
+            gamma_t = g(btemp, C_temp)
+            
+            w_coherence = gamma_b * gamma_t
+            coherences.append(w_coherence)
+            
+        if not coherences:
+            return 0.0
+            
+        return sum(coherences) / len(coherences)
+
+    def _select_optimal_master_s1(self, wt=1.0, wb=1.0, wh=0.2, wf=0.5):
+        """
+        Select optimal master maximizing the modelled stack coherence (Bperp * Temp).
+        Params (wt, wb, etc) are kept for signature compatibility but ignored.
+        """
+        import os, re
+        import numpy as np
+        from datetime import datetime
+
+        slaves_root = self.config["project_definition"]["slaves_folder"]
+        master_root = self.config["project_definition"]["master_folder"]
+
+        date_info = []  # (date_str, date_obj, dim_path)
+        for root in (slaves_root, master_root):
+            if not os.path.exists(root):
+                continue
+            for d in os.listdir(root):
+                if re.match(r"^\d{8}$", d):
+                    dim = self._find_s1_dim_in_folder(os.path.join(root, d))
+                    if dim:
+                        date_info.append((d, datetime.strptime(d, "%Y%m%d").date(), dim))
+
+        date_info = sorted(set(date_info), key=lambda x: x[1])
+        if len(date_info) < 1:
+            raise RuntimeError("Not enough valid S1 acquisitions for master selection")
+
+        print("\n" + "=" * 130)
+        print("Evaluating Sentinel-1 master candidates (Modelled Coherence: Bperp * Temp)")
+        print("=" * 130)
+        print(f"{'Date':<10} {'Avg_Bperp[m]':<14} {'Avg_Temp[d]':<14} {'Bperp_Coh':<12} {'Temp_Coh':<12} {'Total_Coh':<12}")
+        print("-" * 80)
+        
+        # Helper to get breakdown
+        def get_coherence_breakdown(ref_date, date_info):
+            def g(x, c): return max(0.0, 1.0 - abs(x) / c)
+            C_temp = 5.0 * 365.25; C_perp = 1200.0
+            
+            try:
+                ref_entry = next(x for x in date_info if x[0] == ref_date)
+                _, ref_date_obj, ref_dim = ref_entry
+            except: return 0,0,0,0,0
+
+            sum_b_val, sum_t_val = 0.0, 0.0
+            sum_b_coh, sum_t_coh, sum_total_coh = 0.0, 0.0, 0.0
+            count = len(date_info)
+            
+            for slv_str, slv_date_obj, slv_dim in date_info:
+                btemp = abs((slv_date_obj - ref_date_obj).days)
                 try:
-                    bperp = self._compute_bperp_s1(ref_dim, dim_path)
-                except Exception as e:
-                    print(f"-> Warning: Failed to compute bperp for {date_str}: {e}")
-                    continue
+                    bperp, _, _ = self._compute_bperp_s1(ref_dim, slv_dim)
+                    bperp = abs(bperp)
+                except: bperp = C_perp + 1.0
+                
+                gb = g(bperp, C_perp)
+                gt = g(btemp, C_temp)
+                
+                sum_b_val += bperp
+                sum_t_val += btemp
+                
+                sum_b_coh += gb
+                sum_t_coh += gt
+                sum_total_coh += (gb * gt)
+            
+            return (sum_b_val/count), (sum_t_val/count), (sum_b_coh/count), (sum_t_coh/count), (sum_total_coh/count)
 
-            dates.append(date_obj)
-            bperp_list.append(bperp)
+        scores = []
+        for ref_str, _, _ in date_info:
+            avg_b_val, avg_t_val, avg_b_coh, avg_t_coh, total = get_coherence_breakdown(ref_str, date_info)
+            scores.append((ref_str, total))
+            
+            print(f"{ref_str:<10} {avg_b_val:>12.2f} {avg_t_val:>12.2f}   {avg_b_coh:>10.4f}   {avg_t_coh:>10.4f}   {total:>10.4f}")
 
-        if not dates:
-            raise RuntimeError("No valid S1 dates with computed baselines for master selection")
+        print("=" * 130)
 
-        ref_index, ref_score, scores = self._select_optimal_reference(dates, bperp_list, wt=wt, wb=wb)
-        selected_date = date_folders[ref_index]
-        print(f"-> S1 optimal reference index: {ref_index}, date: {selected_date}, score: {ref_score:.3f}")
-        return selected_date
+        best = max(scores, key=lambda x: x[1])
+        print(f"\n-> Selected optimal master: {best[0]}  (Coherence={best[1]:.4f})")
+
+        return best[0]
 
     def check_master_data_completeness(self, date_str):
         """
@@ -598,8 +1077,17 @@ class MasterSelect:
             dest = os.path.join(self.config["project_definition"]["master_folder"], date)
             if not date in os.listdir(self.config["project_definition"]["master_folder"]):
                 os.makedirs(dest, exist_ok=True)
+            # Check if destination already exists
+            if os.path.exists(dest):
+                print(f"-> Warning: Destination {dest} already exists. Skipping move.")
+                return
             shutil.move(src_dir, dest)
         else:
+            # For directory moves, check if destination already exists
+            dest = os.path.join(self.config["project_definition"]["master_folder"], os.path.basename(src_dir))
+            if os.path.exists(dest):
+                print(f"-> Warning: Destination {dest} already exists. Skipping move.")
+                return
             shutil.move(src_dir, self.config["project_definition"]["master_folder"])
         
     def master_to_slave(self, om, cm):
@@ -760,10 +1248,18 @@ class MasterSelect:
             if master_folder == os.path.split(self.config["project_definition"]["master"])[0].split("/")[-1]:
                 print("-> No MASTER date changes. Skipping reselecting...\n")
                 sys.exit(0)
-            if master_in == "s":
+            # Check if master is already in master folder
+            if master_in == "m":
+                print("-> Selected MASTER is already in /master/ folder. No move needed.")
+            elif master_in == "s":
                 print("-> New MASTER found in /slaves/")
                 if len(selected_master) == 8 and selected_master.isdigit():
-                    self.move_master(os.path.join(self.config["project_definition"]["slaves_folder"], selected_master))
+                    # Check if already exists in master folder before moving
+                    master_dest = os.path.join(self.config["project_definition"]["master_folder"], selected_master)
+                    if not os.path.exists(master_dest):
+                        self.move_master(os.path.join(self.config["project_definition"]["slaves_folder"], selected_master))
+                    else:
+                        print(f"-> Master folder {selected_master} already exists. Skipping move.")
                 else:
                     self.move_master(os.path.join(self.config["project_definition"]["slaves_folder"], selected_master))
             elif master_in == "r":
@@ -797,6 +1293,7 @@ class MasterSelect:
             if self._has_s1_data():
                 try:
                     selected_master_date = self._select_optimal_master_s1()
+                    self._print_s1_reference_relative_table(selected_master_date)
                     print("-> Using Sentinel-1 optimal-reference master selection (temporal + perpendicular baseline).")
                 except Exception as e:
                     print(f"-> Warning: S1 optimal master selection failed ({e}), falling back to default selection.")
@@ -868,10 +1365,19 @@ class MasterSelect:
                 if master_folder == os.path.split(self.config["project_definition"]["master"])[0].split("/")[-1]:
                     print("-> No MASTER date changes. Skipping reselecting...\n")
                     sys.exit(0)
-                if master_in == "s":
+                
+                # Check if master is already in master folder
+                if master_in == "m":
+                    print("-> Selected MASTER is already in /master/ folder. No move needed.")
+                elif master_in == "s":
                     print("-> New MASTER found in /slaves/")
                     if len(selected_master) == 8 and selected_master.isdigit():
-                        self.move_master(os.path.join(self.config["project_definition"]["slaves_folder"], selected_master))
+                        # Check if already exists in master folder before moving
+                        master_dest = os.path.join(self.config["project_definition"]["master_folder"], selected_master)
+                        if not os.path.exists(master_dest):
+                            self.move_master(os.path.join(self.config["project_definition"]["slaves_folder"], selected_master))
+                        else:
+                            print(f"-> Master folder {selected_master} already exists. Skipping move.")
                     else:
                         self.move_master(os.path.join(self.config["project_definition"]["slaves_folder"], selected_master))
                 elif master_in == "r":

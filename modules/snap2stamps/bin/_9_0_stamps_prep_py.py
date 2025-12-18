@@ -1,17 +1,13 @@
 # type: ignore
-import json
 import os
 import platform
 import sys
 import time
-import shutil
 
-sys.path.append(os.path.join(os.path.abspath(__file__), "../../../.."))
-
-from modules.tomo.comsar_prep import ComSAR_Prep
-from modules.tomo.psds_prep import PSDS_Prep
-from modules.tomo.stamps_prep import StampsPrep
-from modules.tomo.tomo import TomoSARControl
+from modules.python.tomo.comsar_prep import ComSAR_Prep
+from modules.python.tomo.psds_prep import PSDS_Prep
+from modules.python.tomo.stamps_prep import StampsPrep
+from modules.python.tomo.tomo import TomoSARControl
 
 project_path = os.path.abspath(os.path.join(__file__, '../../../..')).replace("/config", "")
 sys.path.append(project_path)
@@ -38,8 +34,37 @@ class StaMPSPrep:
 
     def _detect_result_folders(self):
         """Detect PART folders from new tiled export structure, legacy structure, or single folder."""
+        current_result = self.config["processing_parameters"].get("current_result")
         stamp_folder = self.config["project_definition"]["stamp_folder"]
+        
+        # PRIORITY 1: Check contents of the specifically configured current_result
+        if current_result and os.path.exists(current_result):
+            # Check for PART subfolders inside current_result
+            try:
+                subfolders = [f for f in os.listdir(current_result) if os.path.isdir(os.path.join(current_result, f)) and f.startswith('PART')]
+                if subfolders:
+                    subfolders.sort(key=lambda x: int(x.replace('PART', '')))
+                    result_paths = [os.path.join(current_result, f, 'raw') for f in subfolders]
+                    print(f"-> Found {len(subfolders)} PART folders inside current result {os.path.basename(current_result)}")
+                    return result_paths
+            except (OSError, PermissionError):
+                pass
 
+            # Check for 'raw' folder inside current_result
+            raw_path = os.path.join(current_result, 'raw')
+            if os.path.exists(raw_path) and os.path.isdir(raw_path):
+                print(f"-> Found 'raw' folder in current result: {os.path.basename(current_result)}")
+                return [raw_path]
+            
+            # Check if current_result IS the raw folder (or just a direct folder to use)
+            if current_result.endswith('raw') or not os.path.isdir(os.path.join(current_result, 'raw')):
+                # Only use if not finding PARTs or raw subdir
+                print(f"-> Using current result folder directly: {os.path.basename(current_result)}")
+                return [current_result]
+
+        # PRIORITY 2: Scanning (Fallback - only if current_result specific checks failed or no current_result)
+        print("-> Scanning for result folders (Fallback)...")
+        
         # Look for main result folders with PART subfolders
         if os.path.exists(stamp_folder):
             all_folders = [f for f in os.listdir(stamp_folder) if os.path.isdir(os.path.join(stamp_folder, f))]
@@ -83,9 +108,11 @@ class StaMPSPrep:
                 print(f"-> Found {len(part_folders)} PART folders (legacy structure) for processing")
                 return result_paths
 
-        # No PART folders found, use the current_result
-        print("-> No tiled PART folders found, using current result folder")
-        return [self.config["processing_parameters"]["current_result"]]
+        # No PART folders found, use the current_result fallback
+        print("-> No tiled PART folders found, using current result folder default")
+        if current_result:
+            return [current_result]
+        return []
 
     def _extract_master_date(self):
         """Extract master date from the first result folder."""
@@ -122,14 +149,13 @@ class StaMPSPrep:
                     f.write(f"CURRENT_RESULT={result_folder}" + "\n")
                     f.write(f"MAX_PERP={self.config['processing_parameters']['max_perp']}")
                     f.close()
-                
-                # Run TomoSARControl for each PART folder in tiling
-                TomoSARControl(project_name=self.project_name, result_folder=result_folder).run()
 
                 # Run PSDS prep for each PART folder before merging
                 if self.stamps_flag == 'NORMAL':
                     StampsPrep(self.master_date, result_folder, self.threshold, self.patch_info[0], self.patch_info[1], self.patch_info[2], self.patch_info[-1], None, self.project_name).run()
                 else:
+                    # Run TomoSARControl for each PART folder in tiling
+                    TomoSARControl(project_name=self.project_name, result_folder=result_folder).run()
                     flag = 'comsar' if self.config["api_flags"]["comsar"] == "1" else 'psds'
                     print(f"-> Preparing {flag} patches for PART folder...")
                     os.chdir(result_folder)

@@ -161,13 +161,16 @@ class StaMPSExporter:
         # Normalize current_result to get the main folder
         normalized_result = self._normalize_to_main_folder(current_result)
         if normalized_result:
-            main_folder = os.path.basename(normalized_result)
+            main_folder = os.path.dirname(normalized_result)
         else:
             # Fallback to original logic if normalization fails
             if "PART" in current_result:
-                main_folder = os.path.basename(os.path.dirname(os.path.dirname(current_result)))
+                main_folder = os.path.dirname(os.path.dirname(os.path.dirname(current_result)))
             else:
-                main_folder = os.path.basename(os.path.dirname(current_result))
+                if not "raw" in current_result:
+                    main_folder = os.path.basename(current_result)
+                else:
+                    main_folder = os.path.dirname(current_result)
         
         # Extract master date from folder name (format: INSAR_YYYYMMDD_*_v*)
         try:
