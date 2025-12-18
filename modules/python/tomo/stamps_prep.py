@@ -7,7 +7,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-project_path = os.path.abspath(os.path.join(os.path.dirname(__file__), '../..'))
+project_path = os.path.abspath(os.path.join(os.path.dirname(__file__), '../../..'))
 sys.path.append(project_path)
 
 from modules.python.tomo.extract_pixels import MTExtractCands
@@ -35,9 +35,9 @@ class StampsPrep:
         self.config_parser = ConfigParser(os.path.join(project_path, "config", "config.json"))
         self.config = self.config_parser.get_project_config(self.project_name)
         if platform.system() == "Linux":
-            self.calamp_path = Path(os.path.join(project_path, "modules/tomo/calamp"))
+            self.calamp_path = Path(os.path.join(project_path, "modules/python/tomo/calamp"))
         else:
-            self.calamp_path = Path(os.path.join(project_path, "modules/tomo/calamp.exe"))
+            self.calamp_path = Path(os.path.join(project_path, "modules/python/tomo/calamp.exe"))
 
         self.master_date = master_date
         self.data_dir = Path(data_dir.replace('\\', '/'))
@@ -46,7 +46,12 @@ class StampsPrep:
         self.rg_overlap = int(rg_overlap)
         self.az_overlap = int(az_overlap)
         self.maskfile = maskfile
-        self.work_dir = self.data_dir
+        
+        # Set work_dir: if data_dir is 'raw', work_dir should be parent
+        if self.data_dir.name == 'raw':
+             self.work_dir = self.data_dir.parent
+        else:
+             self.work_dir = self.data_dir
         
         # Set up log file
         log_dir = self.work_dir / "logs"
@@ -72,17 +77,26 @@ class StampsPrep:
 
     def find_rsc_file(self):
         """Find the RSC file based on processing type"""
+        # Determine base path for file searches
+        str_data_dir = str(self.data_dir).replace('\\', '/')
+        if str_data_dir.endswith('/raw') or "/raw/" in str_data_dir or "PART" in str_data_dir:
+            base_path = self.data_dir
+            raw_prefix = ""
+        else:
+            base_path = self.data_dir
+            raw_prefix = "raw/"
+
         if self.sb_flag:
-            rsc_files = list(self.data_dir.glob(f"raw/SMALL_BASELINES/*/{self.master_date}.*slc.par"))
+            rsc_files = list(base_path.glob(f"{raw_prefix}SMALL_BASELINES/*/{self.master_date}.*slc.par"))
             if rsc_files:
                 self.rsc_file = str(rsc_files[-1]).replace('\\', '/')
         else:
-            rsc_files = list(self.data_dir.glob(f"raw/*slc/{self.master_date}.*slc.par"))
+            rsc_files = list(base_path.glob(f"{raw_prefix}*slc/{self.master_date}.*slc.par"))
             if rsc_files:
                 self.rsc_file = str(rsc_files[0]).replace('\\', '/')
                 
         if not self.rsc_file:
-            raise FileNotFoundError("Could not find RSC file")
+            raise FileNotFoundError(f"Could not find RSC file in {base_path} with prefix '{raw_prefix}'")
             
     def get_dimensions(self):
         """Get width and length from RSC file"""
@@ -144,13 +158,22 @@ class StampsPrep:
                     
     def prepare_files(self):
         """Prepare PSDs files for processing"""
+        # Determine base path for file searches
+        str_data_dir = str(self.data_dir).replace('\\', '/')
+        if str_data_dir.endswith('/raw') or "/raw/" in str_data_dir or "PART" in str_data_dir:
+            base_path = self.data_dir
+            raw_prefix = ""
+        else:
+            base_path = self.data_dir
+            raw_prefix = "raw/"
+
         # Write width to pscphase.in
         with open(self.work_dir / "input/pscphase.in", 'w') as f:
             f.write(f"{self.width}\n")
             if self.sb_flag:
-                diff_files = list(self.data_dir.glob("raw/SMALL_BASELINES/*/*.diff"))
+                diff_files = list(base_path.glob(f"{raw_prefix}SMALL_BASELINES/*/*.diff"))
             else:
-                diff_files = list(self.data_dir.glob("raw/diff0/*.diff"))
+                diff_files = list(base_path.glob(f"{raw_prefix}diff0/*.diff"))
             diff_files = list(sorted(diff_files, key = lambda x: int(x.stem.split('_')[-1])))
             for diff_file in diff_files:
                 diff_file = str(diff_file).replace('\\', '/')
@@ -162,7 +185,7 @@ class StampsPrep:
         # Write width to pscdem.in
         with open(self.work_dir / "input/pscdem.in", 'w') as f:
             f.write(f"{self.width}\n")
-            dem_files = list(self.data_dir.glob("raw/geo/*dem.rdc"))
+            dem_files = list(base_path.glob(f"{raw_prefix}geo/*dem.rdc"))
             for dem_file in dem_files:
                 dem_file = str(dem_file).replace('\\', '/')
                 f.write(f"{dem_file}\n")
@@ -170,8 +193,8 @@ class StampsPrep:
         # Write width to psclonlat.in
         with open(self.work_dir / "input/psclonlat.in", 'w') as f:
             f.write(f"{self.width}\n")
-            lon_files = list(self.data_dir.glob("raw/geo/*.lon"))
-            lat_files = list(self.data_dir.glob("raw/geo/*.lat"))
+            lon_files = list(base_path.glob(f"{raw_prefix}geo/*.lon"))
+            lat_files = list(base_path.glob(f"{raw_prefix}geo/*.lat"))
             for lon_file in lon_files:
                 lon_file = str(lon_file).replace('\\', '/')
                 f.write(f"{lon_file}\n")
@@ -199,8 +222,18 @@ class StampsPrep:
         selfile = self.work_dir / "input/selsbc.in" if self.sb_flag else self.work_dir / "input/selpsc.in"
         if os.path.exists(selfile):
             os.remove(selfile)
+        
+        # Determine base path for file searches
+        str_data_dir = str(self.data_dir).replace('\\', '/')
+        if str_data_dir.endswith('/raw') or "/raw/" in str_data_dir or "PART" in str_data_dir:
+            base_path = self.data_dir
+            raw_prefix = ""
+        else:
+            base_path = self.data_dir
+            raw_prefix = "raw/"
+
         with open(self.work_dir / "input/calamp.in", 'w') as f:
-            for file in glob.glob(f"{self.data_dir}/raw/*slc/*.*slc"):
+            for file in glob.glob(f"{base_path}/{raw_prefix}*slc/*.*slc"):
                 file = file.replace('\\', '/')
                 f.write(f"{file}\n")
         command = f"{self.calamp_path} {self.work_dir}/input/calamp.in {self.width} {self.work_dir}/input/calamp.out f 1 {self.maskfile}"
@@ -264,7 +297,7 @@ class StampsPrep:
 
         # Run mt_extract_cands
         print("-> Extracting candidate PS pixels...")
-        mt_extract_cands = MTExtractCands(self.project_name)
+        mt_extract_cands = MTExtractCands(self.project_name, str(self.work_dir))
         mt_extract_cands.run()
 
         end_time = time.time()

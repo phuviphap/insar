@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import List, Optional
 import json
 
-project_path = os.path.abspath(os.path.join(__file__, '../../..')).replace("/config", "")
+project_path = os.path.abspath(os.path.join(__file__, '../../../..')).replace("/config", "")
 sys.path.append(project_path)
 
 from modules.python.tomo.psclonlat import PSLonLat
@@ -51,23 +51,24 @@ class MTExtractCands:
         self._setup_file_logger()
         
         # Set the executable path
+        # Set the executable path
         if platform.system() == "Linux":
-            self.selsbc_path = Path(os.path.join(project_path, "modules/tomo/selsbc_patch"))
-            self.selpsc_path = Path(os.path.join(project_path, "modules/tomo/selpsc_patch"))
-            self.psclonlat = Path(os.path.join(project_path, "modules/tomo/psclonlat"))
-            self.pscdem = Path(os.path.join(project_path, "modules/tomo/pscdem"))
-            self.pscphase = Path(os.path.join(project_path, "modules/tomo/pscphase"))
+            self.selsbc_path = Path(os.path.join(project_path, "modules/python/tomo/selsbc_patch"))
+            self.selpsc_path = Path(os.path.join(project_path, "modules/python/tomo/selpsc_patch"))
+            self.psclonlat = Path(os.path.join(project_path, "modules/python/tomo/psclonlat"))
+            self.pscdem = Path(os.path.join(project_path, "modules/python/tomo/pscdem"))
+            self.pscphase = Path(os.path.join(project_path, "modules/python/tomo/pscphase"))
             os.system(f"chmod +x {self.selsbc_path}")
             os.system(f"chmod +x {self.selpsc_path}")
             os.system(f"chmod +x {self.psclonlat}")
             os.system(f"chmod +x {self.pscdem}")
             os.system(f"chmod +x {self.pscphase}")
         else:
-            self.selsbc_path = Path(os.path.join(project_path, "modules/tomo/selsbc_patch.exe"))
-            self.selpsc_path = Path(os.path.join(project_path, "modules/tomo/selpsc_patch.exe"))
-            self.psclonlat = Path(os.path.join(project_path, "modules/tomo/psclonlat.exe"))
-            self.pscdem = Path(os.path.join(project_path, "modules/tomo/pscdem.exe"))
-            self.pscphase = Path(os.path.join(project_path, "modules/tomo/pscphase.exe"))
+            self.selsbc_path = Path(os.path.join(project_path, "modules/python/tomo/selsbc_patch.exe"))
+            self.selpsc_path = Path(os.path.join(project_path, "modules/python/tomo/selpsc_patch.exe"))
+            self.psclonlat = Path(os.path.join(project_path, "modules/python/tomo/psclonlat.exe"))
+            self.pscdem = Path(os.path.join(project_path, "modules/python/tomo/pscdem.exe"))
+            self.pscphase = Path(os.path.join(project_path, "modules/python/tomo/pscphase.exe"))
         
     def _setup_logger(self):
         """Setup logging configuration"""

@@ -7,7 +7,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-project_path = os.path.abspath(os.path.join(os.path.dirname(__file__), '../..'))
+project_path = os.path.abspath(os.path.join(os.path.dirname(__file__), '../../..'))
 sys.path.append(project_path)
 
 from modules.python.tomo.extract_pixels import MTExtractCands
@@ -35,10 +35,10 @@ class PSDS_Prep:
         self.config_parser = ConfigParser(os.path.join(project_path, "config", "config.json"))
         self.config = self.config_parser.get_project_config(self.project_name)
         if platform.system() == "Linux":
-            self.calamp_path = Path(os.path.join(project_path, "modules/tomo/calamp"))
+            self.calamp_path = Path(os.path.join(project_path, "modules/python/tomo/calamp"))
             os.system(f"chmod +x {self.calamp_path}")
         else:
-            self.calamp_path = Path(os.path.join(project_path, "modules/tomo/calamp.exe"))
+            self.calamp_path = Path(os.path.join(project_path, "modules/python/tomo/calamp.exe"))
 
         self.master_date = master_date
         self.data_dir = Path(data_dir.replace('\\', '/'))
@@ -50,8 +50,8 @@ class PSDS_Prep:
         self.work_dir = self.data_dir
         
         # Set up log file
-        if "PART" in str(self.work_dir):
-            self.work_dir = Path(os.path.dirname(self.work_dir))
+        if "PART" in str(self.work_dir) or self.work_dir.name == 'raw':
+            self.work_dir = self.work_dir.parent
         log_dir = self.work_dir / "logs"
         log_dir.mkdir(exist_ok=True)
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -76,8 +76,9 @@ class PSDS_Prep:
     def find_rsc_file(self):
         """Find the RSC file based on processing type"""
         # Determine base path for file searches
-        if "PART" in str(self.data_dir):
-            # PART folder case: data_dir is already the raw folder
+        str_data_dir = str(self.data_dir).replace('\\', '/')
+        if str_data_dir.endswith('/raw') or "/raw/" in str_data_dir or "PART" in str_data_dir:
+            # PART folder case or raw folder: data_dir is already the raw folder
             base_path = self.data_dir
             raw_prefix = ""
         else:
@@ -171,8 +172,9 @@ class PSDS_Prep:
     def prepare_psds_files(self):
         """Prepare PSDs files for processing"""
         # Determine base path for file searches
-        if "PART" in str(self.data_dir):
-            # PART folder case: data_dir is already the raw folder
+        str_data_dir = str(self.data_dir).replace('\\', '/')
+        if str_data_dir.endswith('/raw') or "/raw/" in str_data_dir or "PART" in str_data_dir:
+            # PART folder case or raw folder: data_dir is already the raw folder
             base_path = self.data_dir
             raw_prefix = ""
         else:
@@ -237,8 +239,9 @@ class PSDS_Prep:
             os.remove(selfile)
 
         # Determine base path for file searches
-        if "PART" in str(self.data_dir):
-            # PART folder case: data_dir is already the raw folder
+        str_data_dir = str(self.data_dir).replace('\\', '/')
+        if str_data_dir.endswith('/raw') or "/raw/" in str_data_dir or "PART" in str_data_dir:
+            # PART folder case or raw folder: data_dir is already the raw folder
             base_path = str(self.data_dir)
             raw_prefix = ""
         else:
