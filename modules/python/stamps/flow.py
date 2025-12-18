@@ -4695,6 +4695,7 @@ class StaMPSStep:
             uw = sio.loadmat(f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/step6/uw_grid.mat')
             ui = sio.loadmat(f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/step6/uw_interp.mat')
             ut = sio.loadmat(f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/step6/uw_space_time.mat', squeeze_me=True)
+            ifgstd = sio.loadmat(f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/step5/ifgstd2.mat')
         except Exception as e:
             raise RuntimeError(f"Failed to load required MAT files: {e}")
         ps2 = sio.loadmat(os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, 'step4/ps2.mat'))
@@ -5048,20 +5049,6 @@ class StaMPSStep:
                     # Extract ifguw values directly
                     ps_ifguw = ifguw[row_idx, col_idx].ravel()
 
-                    # Plot
-                    plt.figure(figsize=(24, 12))
-                    plot_mask = (lon_grid != 0) & (lat_grid != 0) & (~np.isnan(ifguw))
-                    plt.scatter(lon_grid[plot_mask], lat_grid[plot_mask], c=ifguw[plot_mask] * self.parms['lambda'] / 4 / np.pi * 1000, cmap='jet_r', s=1)
-                    plt.colorbar(label='Unwrapped Phase (mm)')
-                    plt.xlabel('Longitude'); plt.ylabel('Latitude')
-                    plt.title(f'[AU] {days[i1]}')
-                    plt.grid(True)
-                    plt.tight_layout()
-                    plt.savefig(os.path.join(self.config["processing_parameters"]["current_result"],
-                                            self.patch_dir, f'img_results/6_{days[i1]}_au.png'),
-                            dpi=300, bbox_inches='tight')
-                    plt.close()
-
                     # Row-wise differences (MATLAB: ifguw(1:end-1,:) - ifguw(2:end,:))
                     ifg_diff1 = ifguw[:-1, :] - ifguw[1:, :]
                     ifg_diff1 = ifg_diff1[ifg_diff1 != 0]
@@ -5075,6 +5062,22 @@ class StaMPSStep:
                         msd[i1] = (np.sum(ifg_diff1**2) + np.sum(ifg_diff2**2)) / (ifg_diff1.size + ifg_diff2.size)
                     else:
                         msd[i1] = np.nan
+                    
+                    ifg_std_val = ifgstd['ifg_std'][i1] * self.parms['lambda'] / 4 / 180.0 * 1000
+
+                    # Plot
+                    plt.figure(figsize=(24, 12))
+                    plot_mask = (lon_grid != 0) & (lat_grid != 0) & (~np.isnan(ifguw))
+                    plt.scatter(lon_grid[plot_mask], lat_grid[plot_mask], c=ifguw[plot_mask] * self.parms['lambda'] / 4 / np.pi * 1000, cmap='jet_r', s=1)
+                    plt.colorbar(label='Unwrapped Phase (mm)')
+                    plt.xlabel('Longitude'); plt.ylabel('Latitude')
+                    plt.title(f'[AU] {days[i1]} - Std: {ifg_std_val[0]:.2f} mm, MSD: {msd[i1][0] * self.parms["lambda"] / 4 / 180.0 * 1000:.2f} mm')
+                    plt.grid(True)
+                    plt.tight_layout()
+                    plt.savefig(os.path.join(self.config["processing_parameters"]["current_result"],
+                                            self.patch_dir, f'img_results/6_{days[i1]}_au.png'),
+                            dpi=300, bbox_inches='tight')
+                    plt.close()
                         
                     # Store unwrapped phase
                     ph_uw[:, i1] = ps_ifguw.ravel()
