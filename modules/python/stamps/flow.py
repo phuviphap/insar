@@ -27,6 +27,7 @@ from tqdm import tqdm
 
 project_path = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(__file__)))))
 sys.path.append(project_path)
+sys.path.append(os.path.join(project_path, 'modules/triangle'))
 
 from config.parser import ConfigParser
 from modules.python.tomo.ps_parms import Parms
@@ -37,7 +38,7 @@ class StaMPSStep:
         self.parms = parms
         self.config_parser = ConfigParser(os.path.join(project_path, 'config', 'config.json'))
         self.config = self.config_parser.get_project_config(self.parms.project_name)
-        self.config["processing_parameters"]["current_result"] = self.config["processing_parameters"]["current_result"] + "/process"
+        self.config["processing_parameters"]["current_result"] = os.path.join(self.config["processing_parameters"]["current_result"], "process")
         self.current_result = self.config["processing_parameters"]["current_result"]
         self._load_rslcpar()
 
@@ -164,7 +165,25 @@ class StaMPSStep:
                 patch_dirs = [line.strip() for line in f if line.strip()]
         else:
             # Find all PATCH_* directories except patch_noover.in
-            patch_dirs = [d for d in glob.glob(f'{self.current_result}/PATCH_*')]
+            pattern = os.path.join(self.current_result, "PATCH_*")
+            patch_dirs = [os.path.basename(d) for d in glob.glob(pattern) if os.path.isdir(d)]
+            
+            # If default location yielded no patches, check raw/process
+            if not patch_dirs:
+                # current_result expected to be .../process
+                parent = os.path.dirname(self.current_result)
+                alt_path = os.path.join(parent, "raw", "process")
+                alt_pattern = os.path.join(alt_path, "PATCH_*")
+                
+                alt_patches = [os.path.basename(d) for d in glob.glob(alt_pattern) if os.path.isdir(d)]
+                
+                if alt_patches:
+                    print(f"DEBUG: Found patches in {alt_path}. Updating current_result.")
+                    self.current_result = alt_path
+                    self.config["processing_parameters"]["current_result"] = alt_path
+                    # Need to update invalid patch_list_file path if it was auto-generated
+                    self.patch_list_file = self.current_result.replace("process", "input") + '/patch.list'
+                    patch_dirs = alt_patches
         
         if not patch_dirs:
             patches_flag = False
@@ -181,8 +200,23 @@ class StaMPSStep:
             sio.savemat(os.path.join(self.current_result, patch_dir, f'psver.mat'), {'psver': self.psver})
 
     def _load_rslcpar(self):
-        master_date = self.current_result.split("/")[-2].split("_")[1]
-        with open(os.path.join(self.current_result.replace("process", "raw"), f'rslc/{master_date}.rslc.par'), 'r') as file:
+        # Handle Windows paths correctly and find project root results folder
+        p = self.current_result
+        # Loop until we are out of 'process'/'raw' subdirs or hit root
+        while os.path.basename(p) in ['process', 'raw']:
+            p = os.path.dirname(p)
+        project_root_results = p
+        
+        folder_name = os.path.basename(project_root_results)
+        try:
+            master_date = folder_name.split("_")[1]
+        except IndexError:
+            # Fallback if splitting fails
+             master_date = folder_name
+
+        # Construct path to rslc par. It should be in root/raw/rslc
+        rslc_file = os.path.join(project_root_results, "raw", "rslc", f"{master_date}.rslc.par")
+        with open(rslc_file, 'r') as file:
             for line in file.readlines():
                 line = line.strip().split('\t')
                 if line[0].startswith('range_pixel_spacing'):
@@ -1757,9 +1791,11 @@ class StaMPSStep:
                         fid.write(f"{i} {xy_weed[i, 1]:.7f} {xy_weed[i, 2]:.7f}\n")
                 # Call triangle; save log in triangle_weed.log (match ps_weed.m logic)
                 triangle_log = os.path.join(base_dir, self.patch_dir, 'step4', 'triangle_weed.log')
+                os.chdir(os.path.join(project_path, "modules", "triangle"))
                 ret = os.system(f"{self.triangle_path} -e {nodename} > {triangle_log}")
                 if ret != 0:
                     raise RuntimeError("triangle command failed")
+                os.chdir(self.config["processing_parameters"]["current_result"])
                 # Read .edge file (step4/psweed.2.edge)
                 edge_fname = os.path.join(base_dir, self.patch_dir, 'step4', 'psweed.2.edge')
                 with open(edge_fname, 'r') as fid:
@@ -1823,27 +1859,68 @@ class StaMPSStep:
                 dph_smooth2 = np.zeros_like(dph_smooth)
 
                 for i1 in range(n_use):
-                    time_diff = (day[ifg_index[i1]] - day[ifg_index]).astype(float)
-                    weight_factor = np.exp(-0.5 * (time_diff / time_win) ** 2)
+                    # time differences
+                    time_diff = (day[ifg_index[i1]] - day[ifg_index]).astype(np.float64)  # (n_use,)
+
+                    # Gaussian weights
+                    weight_factor = np.exp(-(time_diff**2) / (2.0 * time_win**2))
                     weight_factor /= np.sum(weight_factor)
 
-                    dph_mean = np.sum(dph_space * np.tile(weight_factor, (n_edge, 1)), axis=1)
-                    dph_mean_adj = np.angle(dph_space * np.conj(dph_mean)[:, np.newaxis])
-                    G = np.column_stack([np.ones((n_use, 1)), time_diff])
-                    m = np.linalg.lstsq(G.astype(np.float64) * weight_factor[:, None], dph_mean_adj.astype(np.float64).T * weight_factor[:, None], rcond=None)[0]
-                    dph_mean_adj = np.angle(np.exp(1j * (dph_mean_adj - (G @ m).T)))
-                    m2 = np.linalg.lstsq(G.astype(np.float64) * weight_factor[:, None], dph_mean_adj.astype(np.float64).T * weight_factor[:, None], rcond=None)[0]
-                    dph_smooth[:, i1] = dph_mean * np.exp(1j * (m[0, :].T + m2[0, :].T))
-                    weight_factor[i1] = 0
-                    dph_smooth2[:, i1] = np.sum(dph_space * np.tile(weight_factor, (n_edge, 1)), axis=1)
+                    # weighted mean (complex)
+                    dph_mean = np.sum(
+                        dph_space * weight_factor[None, :],
+                        axis=1
+                    )  # (n_edge,)
 
+                    # subtract weighted mean (wrapped)
+                    dph_mean_adj = np.angle(
+                        dph_space * np.conj(dph_mean)[:, None]
+                    )  # (n_edge, n_use)
+
+                    # design matrix
+                    G = np.column_stack((
+                        np.ones(n_use, dtype=np.float64),
+                        time_diff
+                    ))  # (n_use, 2)
+
+                    # ---------- first weighted LS ----------
+                    W_sqrt = np.sqrt(weight_factor)
+
+                    G_w = G * W_sqrt[:, None]                    # (n_use, 2)
+                    b_w = dph_mean_adj.T * W_sqrt[:, None]       # (n_use, n_edge)
+
+                    m = np.linalg.solve(
+                        G_w.T @ G_w,
+                        G_w.T @ b_w
+                    )                                            # (2, n_edge)
+
+                    # subtract first estimate and rewrap
+                    fit1 = (G @ m).T                             # (n_edge, n_use)
+
+                    dph_mean_adj = np.angle(
+                        np.exp(1j * (dph_mean_adj - fit1))
+                    )
+
+                    # ---------- second weighted LS ----------
+                    b_w2 = dph_mean_adj.T * W_sqrt[:, None]
+
+                    m2 = np.linalg.solve(
+                        G_w.T @ G_w,
+                        G_w.T @ b_w2
+                    )                                            # (2, n_edge)
+
+                    # ---------- final smoothed phase ----------
+                    dph_smooth[:, i1] = dph_mean * np.exp(
+                        1j * (m[0, :] + m2[0, :])
+                    )
                 dph_noise = np.angle(dph_space * np.conj(dph_smooth))
                 dph_noise2 = np.angle(dph_space * np.conj(dph_smooth2))
                 ifg_var = np.var(dph_noise2, axis=0, ddof=0)
-                L = np.linalg.cholesky(np.diag(ifg_var))     # so V = L L^T
-                bperp_tilde = np.linalg.solve(L, bperp[ifg_index][:, np.newaxis])         # L^{-1} G
-                ph_tilde = np.linalg.solve(L, dph_noise.T)       # L^{-1} ph
-                K = np.linalg.lstsq(bperp_tilde, ph_tilde, rcond=None)[0]
+                W = np.diag(1.0 / ifg_var)  # (n_ifg, n_ifg)
+                G = bperp[ifg_index][:, None]   # (n_ifg, 1)
+                G_w = W @ G                     # (n_ifg, 1)
+                ph_w = W @ dph_noise.T            # (n_ifg, n_ps)
+                K = np.linalg.solve(G_w.T @ G_w, G_w.T @ ph_w)
                 dph_noise = dph_noise - K.reshape(-1, 1) * bperp[ifg_index].T
                 del dph_space, dph_smooth, dph_smooth2, dph_noise2
                 edge_std = np.std(dph_noise, axis=1, ddof=0)
@@ -2076,7 +2153,7 @@ class StaMPSStep:
             for i in range(n_ifg):
                 plt.subplot(n_rows, n_cols, i+1)
                 plt.scatter(lonlat[:,0], lonlat[:,1], 
-                        c=np.angle(ph[:, i]),
+                        c=np.angle(ph_rc[:, i]),
                         cmap='hsv', vmin=-np.pi, vmax=np.pi, s=1)
                 plt.colorbar(label='Phase (rad)')
                 plt.xlabel('Longitude')
@@ -2093,7 +2170,7 @@ class StaMPSStep:
             for i in range(n_ifg):
                 plt.subplot(n_rows, n_cols, i+1)
                 plt.scatter(lonlat[:,0], lonlat[:,1], 
-                        c=np.angle(ph[:, i]),
+                        c=np.angle(ph_reref[:, i]),
                         cmap='hsv', vmin=-np.pi, vmax=np.pi, s=1)
                 plt.colorbar(label='Phase (rad)')
                 plt.xlabel('Longitude')
@@ -2678,7 +2755,7 @@ class StaMPSStep:
         self._update_psver(2, self.patch_dir)
 
     def _ps_calc_ifg_std(self):
-        print("   -> Estimating noise standard deviation (degrees)...")
+        print("   -> Estimating noise standard deviation (mm)...")
         small_baseline_flag = self.parms.get('small_baseline_flag')
         patch_dir = os.path.join(self.config['processing_parameters']['current_result'], self.patch_dir)
         psver = self.psver
@@ -2749,11 +2826,11 @@ class StaMPSStep:
         # Print results
         if small_baseline_flag == 'y':
             for i in range(ps['n_ifg'][0][0]):
-                print(f"      {i+1:3d} IFG {i+1:3d} {ifg_std[i]:3.2f}")
+                print(f"      {i+1:3d} IFG {i+1:3d} {ifg_std[i]/180*np.pi*self.parms['lambda']/4/np.pi*1000:3.6f} mm")
         else:
             for i in range(ps['n_ifg'][0][0]):
                 date = datetime(1,1,1) + timedelta(days=int(ps['day'][0][i])-1)
-                print(f"      {i+1:3d} {date.strftime('%Y-%b-%d')} {ifg_std[i]:3.2f}")
+                print(f"      {i+1:3d} {date.strftime('%Y-%b-%d')} {ifg_std[i]/180*np.pi*self.parms['lambda']/4/np.pi*1000:3.6f} mm")
 
         sio.savemat(os.path.join(self.config['processing_parameters']['current_result'], self.patch_dir, ifgstdname), {'ifg_std': ifg_std})
         
@@ -3966,7 +4043,6 @@ class StaMPSStep:
             results.append((i, result))
         return results
 
-
     def _gradient_filt(self, ph, n_win):
         """
         Determine 2-D gradient through FFT.
@@ -4356,18 +4432,26 @@ class StaMPSStep:
                     
                     for i in range(n_dph):
                         # Give more weight to predefined unwrapped
-                        W = predef_ix[i,:] + 0.01
-                        L = np.linalg.cholesky(np.diag(W))     # so V = L L^T
-                        G_tilde = np.linalg.solve(L, G)         # L^{-1} G
-                        dph_space_angle_tilde = np.linalg.solve(L, dph_space_angle[i,:].T)       # L^{-1} ph
-                        # Solve weighted least squares
-                        dph_space_series[1:,i] = np.linalg.lstsq(G_tilde[:,1:].astype(np.float64) * W[:,np.newaxis], 
-                                                    dph_space_angle_tilde[i,:], rcond=None)[0]
+                        # weights (n_obs,)
+                        W = predef_ix[i, :] + 0.01
+                        # design matrix
+                        A = G[:, 1:].astype(np.float64)          # (n_obs, n_param)
+                        # observations
+                        b = dph_space_angle[i, :].astype(np.float64)[:, None]  # (n_obs, 1)
+                        # diagonal weight matrix
+                        Wmat = np.diag(W)                        # (n_obs, n_obs)
+                        # weighted least squares solution
+                        x = np.linalg.solve(
+                            A.T @ Wmat @ A,
+                            A.T @ Wmat @ b
+                        )
+                        # store result
+                        dph_space_series[1:, i] = x.ravel()
                 else:
                     # Stack zeros with least squares solution
                     dph_space_series = np.vstack([
                         np.zeros((1, ui['n_edge'])),
-                        np.linalg.lstsq(G[:,1:].astype(np.float64), np.angle(dph_space).T.astype(np.float64), rcond=None)[0]
+                        np.linalg.solve(G[:,1:].astype(np.float64), np.angle(dph_space).T.astype(np.float64))
                     ])
 
                 dph_smooth_series = np.zeros((G.shape[1], ui['n_edge']), dtype=np.float32)
@@ -4564,6 +4648,9 @@ class StaMPSStep:
         interleaved[..., 1] = np.imag(data)
         interleaved = interleaved.reshape(-1)
         interleaved.tofile(filename)
+
+    def _writefloat(self, filename, data, precision='float32', endian='native'):
+        data.astype(precision).tofile(filename)
 
     @staticmethod
     def _process_chunk(args):
@@ -4780,13 +4867,13 @@ class StaMPSStep:
             f"OUTFILE {self.config['processing_parameters']['current_result']}/{self.patch_dir}/step6/snaphu.out\n"
             f"COSTINFILE {self.config['processing_parameters']['current_result']}/{self.patch_dir}/step6/snaphu.costinfile\n"
             "INITMETHOD MCF\n"
-            f"LAMBDA {self.parms.get('lambda')}\n"
-            "VERBOSE TRUE\n"
-            "NLOOKSRANGE 4\n"
-            "NLOOKSAZ 4\n"
+            "NTILEROW 10\n"
+            "NTILECOL 10\n"
+            "ROWOVRLP 500\n"
+            "COLOVRLP 500\n"
             f"NPROC {self.config['computing_resources']['cpu']}\n"
             "STATCOSTMODE  DEFO\n"
-            "INFILEFORMAT  COMPLEX_DATA\n"
+            "INFILEFORMAT  FLOAT_DATA\n"
             "OUTFILEFORMAT FLOAT_DATA\n"
         )
         
@@ -4906,14 +4993,14 @@ class StaMPSStep:
 
                     valid_mask = (Z >= 0) & (Z < ph.shape[0])
                     phase_grid = np.full(Z.shape, np.nan, dtype=np.float32)
-                    phase_grid[valid_mask] = np.angle(ph[Z[valid_mask], i1])
+                    phase_grid[valid_mask] = np.angle(ph[Z[valid_mask], i1]) * self.parms['lambda'] / 4 / np.pi * 1000
 
                     # Only plot points where we have valid lon/lat and phase
                     plot_mask = (lon_grid != 0) & (lat_grid != 0) & (~np.isnan(phase_grid))
 
                     plt.figure(figsize=(24,12))
                     plt.scatter(lon_grid[plot_mask], lat_grid[plot_mask], c=phase_grid[plot_mask], cmap='jet', s=1)
-                    plt.colorbar(label='Phase (rad)')
+                    plt.colorbar(label='Phase (mm)')
                     plt.xlabel('Longitude')
                     plt.ylabel('Latitude')
                     plt.title(f'[BU] {days[i1]}')
@@ -4924,8 +5011,9 @@ class StaMPSStep:
                             dpi=300, bbox_inches='tight')
                     plt.close()
 
-                    self._writecpx(f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/step6/snaphu.in', ifgw)
-                    
+                    # self._writecpx(f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/step6/snaphu.in', ifgw)
+                    self._writefloat(f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/step6/snaphu.in', np.angle(ifgw))
+
                     # Execute SNAPHU with error handling
                     original_dir = os.getcwd()
                     try:
@@ -4963,8 +5051,8 @@ class StaMPSStep:
                     # Plot
                     plt.figure(figsize=(24, 12))
                     plot_mask = (lon_grid != 0) & (lat_grid != 0) & (~np.isnan(ifguw))
-                    plt.scatter(lon_grid[plot_mask], lat_grid[plot_mask], c=ifguw[plot_mask], cmap='jet_r', s=1)
-                    plt.colorbar(label='Unwrapped Phase (rad)')
+                    plt.scatter(lon_grid[plot_mask], lat_grid[plot_mask], c=ifguw[plot_mask] * self.parms['lambda'] / 4 / np.pi * 1000, cmap='jet_r', s=1)
+                    plt.colorbar(label='Unwrapped Phase (mm)')
                     plt.xlabel('Longitude'); plt.ylabel('Latitude')
                     plt.title(f'[AU] {days[i1]}')
                     plt.grid(True)
@@ -5027,9 +5115,9 @@ class StaMPSStep:
 
         """
         if len(ifgday_ix) == 0:
-            single_master_flag = True
-        else:
             single_master_flag = False
+        else:
+            single_master_flag = True
             
         valid_options = ['la_flag', 'scf_flag', 'master_day', 'grid_size', 'prefilt_win', 'time_win', 'unwrap_method', 'goldfilt_flag', 'lowfilt_flag', 'gold_alpha', 'n_trial_wraps', 'temp', 'n_temp_wraps', 'max_bperp_for_temp_est', 'variance', 'ph_uw_predef']
         invalid_options = set(options.keys()) - set(valid_options)
@@ -5428,18 +5516,24 @@ class StaMPSStep:
         phuw_file = os.path.join(save_path, f'step6/phuw{psver}.mat' if small_baseline_flag != 'y' else f'step6/phuw_sb{psver}.mat')
         phuw = sio.loadmat(phuw_file)['ph_uw']
         
+        # Initialize variables that depend on phuw
+        n_points = phuw.shape[0]
+        n_dates = phuw.shape[1]
+
         # Load lonlat data
         ll_file = os.path.join(save_path, f'step4/ps{psver}.mat')
         ps_data = sio.loadmat(ll_file)
         lonlat = ps_data['lonlat'] if 'lonlat' in ps_data else None
+
+        # Load weights (NEW)
+        if 'coh_ps' in ps_data:
+            weights = ps_data['coh_ps'].flatten()
+        else:
+            weights = np.ones(n_points)
         
         # Load height data
         hgt_file = os.path.join(save_path, f'step4/hgt{psver}.mat')
         hgt = sio.loadmat(hgt_file)['hgt']
-        
-        # Initialize variables
-        n_points = phuw.shape[0]
-        n_dates = phuw.shape[1]
             
         # Handle non-deforming area if specified
         if non_defo_flag == 'y':
@@ -5494,8 +5588,15 @@ class StaMPSStep:
             # Set up design matrix
             A = np.column_stack((hgt.T[valid_points], np.ones_like(hgt.T[valid_points])))
             
+            # Weighted Least Squares
+            w = weights[valid_points]
+            w_sqrt = np.sqrt(w)
+            
+            A_w = A * w_sqrt[:, None]
+            b_w = phuw[valid_points, k] * w_sqrt
+            
             # Compute linear relation
-            coeff = np.linalg.lstsq(A, phuw[valid_points, k], rcond=None)[0]
+            coeff = np.linalg.lstsq(A_w, b_w, rcond=None)[0]
             
             # Compute delay for all points
             ph_tropo_linear[:, k] = np.column_stack([hgt.T, np.ones_like(hgt).T]) @ coeff
@@ -5563,13 +5664,28 @@ class StaMPSStep:
                                np.ones((ps['n_ps'][0][0], 1))))
             print("      **** z = ax^3 + by^3 + cx^2y + dy^2x + ex^2 + fy^2 + gxy + h")
 
+        # Check for weights
+        if 'coh_ps' in ps:
+            weights = ps['coh_ps'].flatten()
+        else:
+            weights = np.ones(ph_all.shape[0])
+
         ph_ramp = np.full_like(ph_all, np.nan)  # equivalent of NaN(size(ph_all))
 
         for k in range(ps['n_ifg'][0][0]):
             ix = np.isnan(ph_all[:, k])
             if ps['n_ps'][0][0] - np.sum(ix) > 5:
                 # Select only rows where ph_all is not NaN
-                coeff = np.linalg.lstsq(A[~ix, :], ph_all[~ix, k], rcond=None)[0]
+                valid_ix = ~ix
+                
+                # Weighted Least Squares
+                w = weights[valid_ix]
+                w_sqrt = np.sqrt(w)
+                
+                A_w = A[valid_ix, :] * w_sqrt[:, None]
+                b_w = ph_all[valid_ix, k] * w_sqrt
+                
+                coeff = np.linalg.lstsq(A_w, b_w, rcond=None)[0]
                 ph_ramp[:, k] = A @ coeff
                 ph_all[:, k] = ph_all[:, k] - ph_ramp[:, k]
             else:
@@ -5684,16 +5800,20 @@ class StaMPSStep:
 
         if os.path.exists(ifgstdname):
             ifgstd = sio.loadmat(ifgstdname)["ifg_std"].ravel()
-            ifg_vcm = np.diag((ifgstd * np.pi/180)**2).astype('float64')
+            ifg_vcm = np.diag(1 / (ifgstd * np.pi/180) ** 2).astype('float64')
         else:
             ifg_vcm = np.eye(ps["n_ifg"][0][0])
-        ifg_vcm = ifg_vcm[np.ix_(unwrap_ifg_index, unwrap_ifg_index)]
+        W = ifg_vcm[np.ix_(unwrap_ifg_index, unwrap_ifg_index)]
 
-        L = np.linalg.cholesky(ifg_vcm)   # so V = L L^T
-        G_tilde = np.linalg.solve(L, G)         # L^{-1} G
-        ph_tilde = np.linalg.solve(L, ph.T)       # L^{-1} ph
-        m = np.linalg.lstsq(G_tilde, ph_tilde, rcond=None)[0]
-        K_ps_uw = m[1,:]
+        # Normal matrix
+        GTWG = G.T @ W @ G        # (3, 3)
+
+        # Right-hand side for all PS
+        GTWd = G.T @ W @ ph.T     # (3, 100578)
+
+        # Solve
+        m = np.linalg.solve(GTWG, GTWd).T  # (100578, 3)
+        K_ps_uw = m[:, 1]
 
         if scla_method == 'L1':
             from scipy.optimize import fmin
@@ -5712,7 +5832,11 @@ class StaMPSStep:
             else:
                 G = np.column_stack((np.ones(len(unwrap_ifg_index)), 
                                 ps["day"][0][unwrap_ifg_index] - ps["day"][0][ps["master_ix"][0][0]]))
-                m = np.linalg.lstsq(G, (uw["ph_uw"][:,unwrap_ifg_index] - ph_scla[:,unwrap_ifg_index]).T, rcond=None)[0]
+                
+                # Weighted Least Squares for C_ps_uw
+                d_w = G.T @ W @ (uw["ph_uw"][:,unwrap_ifg_index] - ph_scla[:,unwrap_ifg_index]).T
+                G_w = G.T @ W @ G
+                m = np.linalg.solve(G_w, d_w)
                 C_ps_uw = m[1,:]
         else:
             C_ps_uw = np.zeros(ps["n_ps"][0][0])
@@ -5859,6 +5983,12 @@ class StaMPSStep:
         n_ps = ps['n_ps'][0][0]
 
         ph_all = uw['ph_uw'][:,unwrap_ifg_index].astype('float32')
+    
+        # Load weights
+        if 'coh_ps' in ps:
+            weights = ps['coh_ps'].flatten()
+        else:
+            weights = np.ones(n_ps)
         
         sclaname = os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'step7/scla{psver}.mat')
         if os.path.exists(sclaname):
@@ -5901,6 +6031,8 @@ class StaMPSStep:
                 i3 = np.where(unwrap_ifg_index == deramp_ifg[i])[0][0]
                 deramp_ix[i] = i3
                 d = ph_all[:,i3]
+                
+                # LS
                 m = np.linalg.lstsq(G, d, rcond=None)[0]
                 ph_this_ramp = G @ m
                 ph_all[:,i3] = ph_all[:,i3] - ph_this_ramp
@@ -5930,15 +6062,27 @@ class StaMPSStep:
         ph_hpt = np.zeros((n_ps-1, n_ifg))
         ref_ix = 0
 
-        # Build sparse matrix A
+        # Build weighted sparse matrix A
         rows = np.concatenate([np.arange(n_edges), np.arange(n_edges)])
         cols = np.concatenate([edges_nz[:,1].astype(int)-1, edges_nz[:,2].astype(int)-1])
         data = np.concatenate([-np.ones(n_edges), np.ones(n_edges)])
+        
+        # Apply edge weights
+        p1_ix = edges_nz[:,1].astype(int)-1
+        p2_ix = edges_nz[:,2].astype(int)-1
+        edge_weights = np.sqrt(weights[p1_ix] * weights[p2_ix])
+        sqrt_w = np.sqrt(edge_weights)
+        
+        data[:n_edges] *= sqrt_w
+        data[n_edges:] *= sqrt_w
+        
         A = sparse.csr_matrix((data, (rows, cols)))
         A = A[:,np.concatenate([np.arange(ref_ix), np.arange(ref_ix+1,n_ps)])]
 
         for i in tqdm(range(n_ifg), desc="         Processing ifgs"):
-            ph_hpt[:,i] = sparse.linalg.spsolve(A.T @ A, A.T @ dph_hpt[:,i])
+            # Solve weighted system
+            b_w = dph_hpt[:,i] * sqrt_w
+            ph_hpt[:,i] = sparse.linalg.spsolve(A.T @ A, A.T @ b_w)
 
         ph_hpt = np.vstack((ph_hpt[:ref_ix,:], np.zeros((1,n_ifg)), ph_hpt[ref_ix:,:]))
 
@@ -6090,19 +6234,17 @@ class StaMPSStep:
         else:
             ifg_std = sio.loadmat(os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'step5/ifg_std{self.psver}.mat'))['ifg_std']
             if 'ifg_std' in ifg_std:
-                ifg_std = (ifg_std['ifg_std'] * np.pi/180)**2
-                ifg_std = ifg_std * self.parms['lambda'] / (4 * np.pi) * 1000
+                ifg_std = 1 / (ifg_std['ifg_std'] * np.pi/180)
                 sm_cov = np.diag(ifg_std[unwrap_ifg_index])
             else:
                 sm_cov = np.eye(len(unwrap_ifg_index))
 
         G = np.column_stack((ps['day'][0][unwrap_ifg_index]-ps['day'][0][ps['master_ix'][0][0]], np.ones((len(ps['day'][0][unwrap_ifg_index]),1))))
-        disp = -ph_uw.astype('float64')*self.parms['lambda']/(4*np.pi)*1000
-        L = np.linalg.cholesky(sm_cov)     # so V = L L^T
-        G_tilde = np.linalg.solve(L, G)         # L^{-1} G
-        ph_tilde = np.linalg.solve(L, disp.T)       # L^{-1} ph
-        m = np.linalg.lstsq(G_tilde, ph_tilde, rcond=None)[0].T 
-        v_dao = m[:, 0]*365.25
+        disp = -ph_uw.astype('float64')
+        GTWG = G.T @ sm_cov @ G        # (2, 2)
+        GTWd = G.T @ sm_cov @ disp.T  # (2, n_ps)
+        m = np.linalg.solve(GTWG, GTWd).T  # (n_ps, 2)
+        v_dao = m[:, 0]*365.25*self.parms['lambda']/(4*np.pi)*1000
         # Save v_dao to ph_disp in ps_plot_v-dao.mat
         sio.savemat(os.path.join(self.config["processing_parameters"]["current_result"], 
                                 self.patch_dir, 'step7/ps_plot_v-dao.mat'), 
@@ -6400,11 +6542,12 @@ def run_normal():
     parms.set('weed_zero_elevation', in_json['weed_zero_elevation'])
     parms.set('weed_neighbours', in_json['weed_neighbours'])
     parms.set('merge_resample_size', in_json['merge_resample_size'])
+    parms.set('unwrap_prefilter_flag', in_json['unwrap_prefilter_flag'])
+    parms.set('unwrap_lowfilt_flag', in_json['unwrap_lowfilt_flag'])
     parms.set('unwrap_grid_size', in_json['unwrap_grid_size'])
     parms.set('unwrap_time_win', in_json['unwrap_time_win'])
     parms.set('unwrap_gold_n_win', in_json['unwrap_gold_n_win'])
     parms.set('scla_deramp', in_json['scla_deramp'])
-    parms.set('subtr_tropo', in_json['subtr_tropo'])
     parms.set('scn_time_win', in_json['scn_time_win'])
     parms.save()
     parms.load()
@@ -6415,8 +6558,10 @@ def run_normal():
     stamps_step.run(3, 3, plot_flag=False)
     stamps_step.run(4, 4)
     stamps_step.run(5, 5, False)
+    parms.set('subtr_tropo', 'n')
     stamps_step.run(6, 6, True, aps_flag=True)
     stamps_step.run(7, 7, False)
+    parms.set('subtr_tropo', 'y')
     stamps_step.run(6, 6, True)
     stamps_step.run(7, 7, True)
     stamps_step.run(8, 8, True)
