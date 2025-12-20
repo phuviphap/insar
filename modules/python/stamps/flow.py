@@ -5063,7 +5063,7 @@ class StaMPSStep:
                     else:
                         msd[i1] = np.nan
                     
-                    ifg_std_val = ifgstd['ifg_std'][i1] * self.parms['lambda'] / 4 / 180.0 * 1000
+                    ifg_std_val = ifgstd['ifg_std'].flatten()[i1] * self.parms['lambda'] / 4 / 180.0 * 1000
 
                     # Plot
                     plt.figure(figsize=(24, 12))
@@ -5071,7 +5071,7 @@ class StaMPSStep:
                     plt.scatter(lon_grid[plot_mask], lat_grid[plot_mask], c=ifguw[plot_mask] * self.parms['lambda'] / 4 / np.pi * 1000, cmap='jet_r', s=1)
                     plt.colorbar(label='Unwrapped Phase (mm)')
                     plt.xlabel('Longitude'); plt.ylabel('Latitude')
-                    plt.title(f'[AU] {days[i1]} - Std: {ifg_std_val[0]:.2f} mm, MSD: {msd[i1][0] * self.parms["lambda"] / 4 / 180.0 * 1000:.2f} mm')
+                    plt.title(f'[AU] {days[i1]} - Std: {float(ifg_std_val):.2f} mm, MSD: {float(msd[i1][0] * self.parms["lambda"] / 4 / 180.0 * 1000):.2f} mm')
                     plt.grid(True)
                     plt.tight_layout()
                     plt.savefig(os.path.join(self.config["processing_parameters"]["current_result"],
