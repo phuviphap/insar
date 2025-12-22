@@ -245,6 +245,18 @@ class Initialize:
                 gpt = "/usr/local/snap/bin/gpt"
         
         # Update configuration
+        # If project exists and bbox is empty, reuse current bbox
+        current_bbox = self.bbox
+        if self.project_name in self.config_parser.config.get('projects', {}):
+            existing_config = self.config_parser.config['projects'][self.project_name]
+            # Check if self.bbox is empty (e.g., [] or [None, None, None, None])
+            if not self.bbox or all(x is None for x in self.bbox):
+                eb = existing_config.get('aoi_bbox', {})
+                current_bbox = [
+                    eb.get('lon_min'), eb.get('lat_min'),
+                    eb.get('lon_max'), eb.get('lat_max')
+                ]
+
         config_data = {
             'project_definition': {
                 'project_folder': project_folder,
@@ -287,10 +299,10 @@ class Initialize:
                 'ptype': self.ptype
             },
             'aoi_bbox': {
-                'lon_min': self.bbox[0],
-                'lat_min': self.bbox[1],
-                'lon_max': self.bbox[2],
-                'lat_max': self.bbox[3]
+                'lon_min': current_bbox[0] if current_bbox and len(current_bbox) > 0 else None,
+                'lat_min': current_bbox[1] if current_bbox and len(current_bbox) > 1 else None,
+                'lon_max': current_bbox[2] if current_bbox and len(current_bbox) > 2 else None,
+                'lat_max': current_bbox[3] if current_bbox and len(current_bbox) > 3 else None
             },
             'snap_gpt': {
                 'gptbin_path': gpt
