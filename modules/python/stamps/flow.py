@@ -6567,7 +6567,7 @@ def run_normal():
     parms.set('subtr_tropo', 'y')
     stamps_step.run(6, 6, True)
     stamps_step.run(7, 7, True)
-    stamps_step.run(8, 8, True)
+    # stamps_step.run(8, 8, True)
 
 if __name__ == "__main__":
     run_normal()
