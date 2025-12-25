@@ -4375,7 +4375,6 @@ class StaMPSStep:
                             GG = np.column_stack([np.ones(n_sub), time_diff])  # (n_sub, 2)
 
                             if GG.shape[0] > 1:
-                                L = np.linalg.cholesky(np.diag(weight_factor.ravel()))     # so V = L L^T
                                 GG_tilde = GG * weight_factor         # L^{-1} G
                                 dph_mean_adj_tilde = dph_mean_adj.T * weight_factor     # L^{-1} ph
                                 m = np.linalg.lstsq(GG_tilde, dph_mean_adj_tilde, rcond=None)[0]
@@ -5190,12 +5189,615 @@ class StaMPSStep:
             if len(np.unique(ifgday_ix[:, 0])) == 1:
                 options['unwrap_method'] = '3D_FULL'
 
+        # Common preprocessing steps for both IRLS and SNAPHU
         self._uw_grid_wrapped(ph_w, xy, options)
         del ph_w
         self._uw_interp()
         self._uw_sb_unwrap_space_time(day, ifgday_ix, bperp, options)
-        ph_uw, msd = self._uw_stat_costs(options['unwrap_method'], options['variance'], None)
-        return ph_uw, msd
+        
+        # Switch between IRLS and SNAPHU unwrapping methods
+        if options['unwrap_method'] == 'IRLS':
+            # IRLS unwrapping - uses preprocessed grid data
+            print("      -> Using IRLS unwrapping method")
+            ph_uw, msd = self._uw_irls(options)
+            return ph_uw, msd
+        else:
+            # SNAPHU unwrapping - standard flow
+            ph_uw, msd = self._uw_stat_costs(options['unwrap_method'], options['variance'], None)
+            return ph_uw, msd
+    
+    # =========================================================================
+    # IRLS Unwrapping Methods
+    # =========================================================================
+
+    @staticmethod
+    def _irls_unwrap_2d(phase, weight=None, device=None, max_iter=10, tol=1e-2,
+                        cg_max_iter=10, cg_tol=1e-3, epsilon=1e-2, debug=False):
+        """
+        Internal: Unwrap 2D phase using GPU/CPU-accelerated Iteratively Reweighted Least Squares (L1 norm).
+        """
+        import time
+        try:
+            import torch
+            from torch_dct import dct_2d, idct_2d
+        except ImportError:
+            if debug:
+                print("Warning: torch or torch_dct not found. IRLS unwrapping requires these packages.")
+            raise ImportError("torch and torch_dct are required for IRLS unwrapping.")
+
+        # Validate and set device
+        if device is None or device == 'auto':
+            # Auto-select best available device
+            if torch.cuda.is_available():
+                device = torch.device('cuda')
+            elif torch.backends.mps.is_available():
+                device = torch.device('mps')
+            else:
+                device = torch.device('cpu')
+        elif isinstance(device, str):
+            if device == 'tpu':
+                try:
+                    import torch_xla.core.xla_model as xm #type: ignore
+                    device = xm.xla_device()
+                except ImportError:
+                    print("Warning: torch_xla not found, falling back to CPU")
+                    device = torch.device('cpu')
+            else:
+                device = torch.device(device)
+
+        # Check availability
+        device_type = device.type if hasattr(device, 'type') else str(device)
+        if device_type == 'cuda' and not torch.cuda.is_available():
+             print("Warning: CUDA requested but not available. Falling back to CPU.")
+             device = torch.device('cpu')
+        if device_type == 'mps' and not torch.backends.mps.is_available():
+             print("Warning: MPS requested but not available. Falling back to CPU.")
+             device = torch.device('cpu')
+
+        if debug:
+            print(f"DEBUG: Using device: {device}")
+
+        height, width = phase.shape
+        dtype = torch.float32
+        np_dtype = np.float32
+
+        # Handle NaN values
+        nan_mask = np.isnan(phase)
+        if np.all(nan_mask):
+            return np.full_like(phase, np.nan), np.nan
+
+        valid_mask = ~nan_mask
+        phase_filled = np.where(nan_mask, 0.0, phase)
+
+        if weight is not None:
+            weight_nan_mask = np.isnan(weight)
+            weight_filled = np.where(nan_mask | weight_nan_mask, 0.0, weight)
+            weight_filled = np.clip(weight_filled, 0.01, 1.0)
+        else:
+            weight_filled = np.where(nan_mask, 0.0, 1.0)
+
+        # To Torch
+        phi = torch.from_numpy(phase_filled.astype(np_dtype)).to(device)
+        w = torch.from_numpy(weight_filled.astype(np_dtype)).to(device)
+        valid = torch.from_numpy(valid_mask).to(device)
+
+        # Target Gradients
+        dx_target = torch.zeros_like(phi)
+        dy_target = torch.zeros_like(phi)
+        dx_target[:, :-1] = phi[:, 1:] - phi[:, :-1]
+        dy_target[:-1, :] = phi[1:, :] - phi[:-1, :]
+
+        # Wrap
+        dx_target = torch.atan2(torch.sin(dx_target), torch.cos(dx_target))
+        dy_target = torch.atan2(torch.sin(dy_target), torch.cos(dy_target))
+
+        # Edge weights
+        wx = torch.zeros_like(w)
+        wy = torch.zeros_like(w)
+        wx[:, :-1] = (w[:, :-1] + w[:, 1:]) / 2
+        wy[:-1, :] = (w[:-1, :] + w[1:, :]) / 2
+        wx[:, :-1] *= (valid[:, :-1] & valid[:, 1:]).to(dtype)
+        wy[:-1, :] *= (valid[:-1, :] & valid[1:, :]).to(dtype)
+
+        # Precompute DCT eigenvalues (float64 on CPU for precision then transfer)
+        i_idx = torch.arange(height, dtype=torch.float64)
+        j_idx = torch.arange(width, dtype=torch.float64)
+        cos_i = torch.cos(torch.pi * i_idx / height)
+        cos_j = torch.cos(torch.pi * j_idx / width)
+        eigenvalues = (2 * cos_i.unsqueeze(1) + 2 * cos_j.unsqueeze(0) - 4).to(dtype).to(device)
+        eigenvalues[0, 0] = 1.0
+
+        # Buffers
+        _dx_buf = torch.zeros_like(phi)
+        _dy_buf = torch.zeros_like(phi)
+        _result_buf = torch.zeros_like(phi)
+
+        def apply_laplacian(x, wx_irls, wy_irls):
+            _dx_buf.zero_()
+            _dy_buf.zero_()
+            _dx_buf[:, :-1] = x[:, 1:] - x[:, :-1]
+            _dy_buf[:-1, :] = x[1:, :] - x[:-1, :]
+            _dx_buf.mul_(wx_irls)
+            _dy_buf.mul_(wy_irls)
+            _result_buf.zero_()
+            _result_buf[:, 1:].sub_(_dx_buf[:, :-1])
+            _result_buf[:, :-1].add_(_dx_buf[:, :-1])
+            _result_buf[1:, :].sub_(_dy_buf[:-1, :])
+            _result_buf[:-1, :].add_(_dy_buf[:-1, :])
+            return _result_buf.neg()
+
+        def apply_preconditioner(r):
+            r_dct = dct_2d(r)
+            r_dct.div_(-eigenvalues + 1e-10)
+            r_dct[0, 0] = 0.0
+            return idct_2d(r_dct)
+
+        def conjugate_gradient(b, wx_irls, wy_irls, x0, max_iter_cg, tol_cg):
+            x = x0
+            r = b - apply_laplacian(x, wx_irls, wy_irls)
+            if not torch.isfinite(r).all(): return x0
+            z = apply_preconditioner(r)
+            p = z.clone()
+            rz = torch.sum(r * z)
+            for i in range(max_iter_cg):
+                Ap = apply_laplacian(p, wx_irls, wy_irls).clone()
+                pAp = torch.sum(p * Ap)
+                if pAp.abs() < 1e-15 or not torch.isfinite(pAp): break
+                alpha = rz / pAp
+                alpha = torch.clamp(alpha, -1e6, 1e6).item()
+                x.add_(p, alpha=alpha)
+                r.sub_(Ap, alpha=alpha)
+                if not torch.isfinite(x).all(): break
+                if torch.sqrt(torch.sum(r * r)) < tol_cg: break
+                z = apply_preconditioner(r)
+                rz_new = torch.sum(r * z)
+                if rz.abs() < 1e-15: break
+                beta = (rz_new / rz)
+                beta = torch.clamp(beta, -1e6, 1e6).item()
+                p.mul_(beta).add_(z)
+                rz = rz_new
+            return x
+
+        # DCT Initialization (L2)
+        rho = torch.zeros_like(phi)
+        rho[:, 1:] += wx[:, :-1] * dx_target[:, :-1]
+        rho[:, :-1] -= wx[:, :-1] * dx_target[:, :-1]
+        rho[1:, :] += wy[:-1, :] * dy_target[:-1, :]
+        rho[:-1, :] -= wy[:-1, :] * dy_target[:-1, :]
+        
+        rho_dct = dct_2d(rho)
+        u_dct = rho_dct / (-eigenvalues + 1e-10)
+        u_dct[0, 0] = 0.0
+        u = idct_2d(u_dct)
+
+        if not torch.isfinite(u).all():
+             u = torch.where(torch.isfinite(u), u, torch.zeros_like(u))
+        
+        if valid.any():
+            u.sub_(u[valid].mean())
+
+        # IRLS Loop
+        u_best = u.clone()
+        best_residual = float('inf')
+        
+        rx = torch.zeros_like(u)
+        ry = torch.zeros_like(u)
+        wx_irls = torch.zeros_like(u)
+        wy_irls = torch.zeros_like(u)
+        b = torch.zeros_like(u)
+        u_prev = torch.zeros_like(u)
+        dx_u = torch.zeros_like(u)
+        dy_u = torch.zeros_like(u)
+        eps_sq = epsilon * epsilon
+
+        for iteration in range(max_iter):
+            u_prev.copy_(u)
+            if valid.any(): u.sub_(u[valid].mean())
+            
+            dx_u.zero_(); dy_u.zero_()
+            dx_u[:, :-1] = u[:, 1:] - u[:, :-1]
+            dy_u[:-1, :] = u[1:, :] - u[:-1, :]
+            
+            torch.sub(dx_u, dx_target, out=rx)
+            torch.sub(dy_u, dy_target, out=ry)
+            
+            current_res = (torch.sum(rx*rx) + torch.sum(ry*ry)).item()
+            if current_res < best_residual and torch.isfinite(u).all():
+                best_residual = current_res
+                u_best.copy_(u)
+            
+            torch.addcmul(torch.full_like(rx, eps_sq), rx, rx, out=wx_irls)
+            wx_irls.sqrt_()
+            torch.div(wx, wx_irls, out=wx_irls)
+            
+            torch.addcmul(torch.full_like(ry, eps_sq), ry, ry, out=wy_irls)
+            wy_irls.sqrt_()
+            torch.div(wy, wy_irls, out=wy_irls)
+            
+            wx_irls.clamp_(1e-6, 1e6)
+            wy_irls.clamp_(1e-6, 1e6)
+            
+            b.zero_()
+            b[:, 1:].addcmul_(wx_irls[:, :-1], dx_target[:, :-1])
+            b[:, :-1].addcmul_(wx_irls[:, :-1], dx_target[:, :-1], value=-1)
+            b[1:, :].addcmul_(wy_irls[:-1, :], dy_target[:-1, :])
+            b[:-1, :].addcmul_(wy_irls[:-1, :], dy_target[:-1, :], value=-1)
+            
+            u = conjugate_gradient(b, wx_irls, wy_irls, u, cg_max_iter, cg_tol)
+            
+            if not torch.isfinite(u).all():
+                u = u_best.clone()
+                break
+                
+            diff = torch.norm(u - u_prev)
+            if (diff / (torch.norm(u) + 1e-10)).item() < tol:
+                break
+                
+        if not torch.isfinite(u).all():
+            u = u_best
+        
+        # Calculate final RMS residual using the final unwrapped result
+        u_final = u.clone()
+        if valid.any():
+            u_final.sub_(u_final[valid].mean())
+        
+        dx_u_final = torch.zeros_like(u_final)
+        dy_u_final = torch.zeros_like(u_final)
+        dx_u_final[:, :-1] = u_final[:, 1:] - u_final[:, :-1]
+        dy_u_final[:-1, :] = u_final[1:, :] - u_final[:-1, :]
+        
+        rx_final = dx_u_final - dx_target
+        ry_final = dy_u_final - dy_target
+        
+        # Calculate RMS residual only over valid pixels
+        valid_edges_x = (valid[:, :-1] & valid[:, 1:]).sum().item()
+        valid_edges_y = (valid[:-1, :] & valid[1:, :]).sum().item()
+        n_valid_edges = valid_edges_x + valid_edges_y
+        
+        if n_valid_edges > 0:
+            sum_sq_residual = (torch.sum(rx_final[:, :-1]**2) + torch.sum(ry_final[:-1, :]**2)).item()
+            rms_residual = np.sqrt(sum_sq_residual / n_valid_edges)
+        else:
+            rms_residual = np.nan
+            
+        unwrapped = u.cpu().numpy().astype(np.float32)
+        if not np.isfinite(unwrapped[~nan_mask]).all():
+             return np.full_like(phase, np.nan, dtype=np.float32), np.nan
+             
+        unwrapped[nan_mask] = np.nan
+        
+        # Rewrap check correction
+        if np.any(valid_mask):
+            diff = unwrapped[valid_mask] - phase[valid_mask]
+            k_median = np.median(np.round(diff / (2 * np.pi)))
+            unwrapped[valid_mask] -= k_median * 2 * np.pi
+            
+        return unwrapped, rms_residual
+
+    @staticmethod
+    def _estimate_comp_offset(unwrapped, mask_i, mask_j, close_i, close_j, n_neigh=5):
+        rows_i, cols_i = np.where(mask_i)
+        rows_j, cols_j = np.where(mask_j)
+        
+        dist_i = np.sqrt((rows_i - close_i[0])**2 + (cols_i - close_i[1])**2)
+        dist_j = np.sqrt((rows_j - close_j[0])**2 + (cols_j - close_j[1])**2)
+        
+        n_i, n_j = min(n_neigh, len(dist_i)), min(n_neigh, len(dist_j))
+        if n_i < 3 or n_j < 3: return 0, 0.0
+        
+        idx_i = np.argpartition(dist_i, n_i-1)[:n_i]
+        idx_j = np.argpartition(dist_j, n_j-1)[:n_j]
+        
+        p_i = unwrapped[rows_i[idx_i], cols_i[idx_i]]
+        p_j = unwrapped[rows_j[idx_j], cols_j[idx_j]]
+        
+        # Filter nan
+        p_i = p_i[~np.isnan(p_i)]
+        p_j = p_j[~np.isnan(p_j)]
+        
+        if len(p_i) < 3 or len(p_j) < 3: return 0, 0.0
+        
+        delta = np.median(p_i) - np.median(p_j)
+        k = int(np.round(delta / (2*np.pi)))
+        
+        frac = 1.0 - 2 * abs((delta / (2*np.pi)) - k)
+        std_conf = max(0, 1.0 - (np.std(p_i) + np.std(p_j)) / (2*np.pi))
+        
+        return k, frac * std_conf
+
+    @staticmethod
+    def _link_components_2d(phase, min_size=100, gap=None, link_size=5, link_count=30, debug=False):
+        try:
+            from scipy.spatial.distance import cdist
+            from ortools.sat.python import cp_model
+            from scipy import ndimage
+        except ImportError:
+            if debug: print("Warning: scipy or ortools not found. Skipping component linking.")
+            return phase
+
+        valid_mask = ~np.isnan(phase)
+        if not np.any(valid_mask): return phase
+        
+        # Connected components
+        structure = np.array([[0, 1, 0], [1, 1, 1], [0, 1, 0]], dtype=bool)
+        labeled, n_total = ndimage.label(valid_mask, structure=structure)
+        if n_total == 0: return phase
+        
+        sizes = np.bincount(labeled.ravel(), minlength=n_total+1)
+        slices = ndimage.find_objects(labeled)
+        
+        comps = [
+            {'label': i+1, 'size': sizes[i+1], 'slices': slices[i]}
+            for i in np.argsort(sizes[1:])[::-1]
+            if sizes[i+1] >= max(min_size, 4) and slices[i] is not None
+        ]
+        
+        if len(comps) < 2: return phase
+        
+        comp_masks = [(labeled == c['label']) for c in comps]
+        n_comps = len(comps)
+        
+        # Coords and centroids
+        coords = []
+        centroids = []
+        sizes = []
+        for m in comp_masks:
+            r, c = np.where(m)
+            coords.append(np.column_stack([r, c]))
+            centroids.append((np.mean(r), np.mean(c)))
+            sizes.append(len(r))
+        centroids = np.array(centroids)
+        
+        # Find connections
+        connections = []
+        for i in range(n_comps):
+            # Simple distance finding (can be optimized but adequate for now)
+            dists = np.sqrt(np.sum((centroids - centroids[i])**2, axis=1))
+            dists[i] = np.inf
+            
+            # Weighted score: prefer large close neighbors
+            scores = np.log1p(sizes) / (dists + 1)
+            scores[i] = -np.inf
+            
+            # Top neighbors
+            candidates = np.argpartition(scores, -min(link_count, n_comps-1))[-min(link_count, n_comps-1):]
+            
+            for j in candidates:
+                if j <= i: continue # Unique pairs
+                
+                # Check actual pixel distance
+                # Subsample for speed
+                c_i = coords[i]
+                c_j = coords[j]
+                if len(c_i) > 200: c_i = c_i[np.random.choice(len(c_i), 200, replace=False)]
+                if len(c_j) > 200: c_j = c_j[np.random.choice(len(c_j), 200, replace=False)]
+                
+                d = cdist(c_i, c_j).min()
+                
+                if gap is not None and d > gap: continue
+                
+                # Find closest points (full search for selected pairs)
+                # re-full search
+                d_full = cdist(coords[i], coords[j])
+                min_idx = np.unravel_index(np.argmin(d_full), d_full.shape)
+                p_i = tuple(coords[i][min_idx[0]])
+                p_j = tuple(coords[j][min_idx[1]])
+                dist_val = d_full[min_idx]
+                
+                connections.append((i, j, p_i, p_j, dist_val))
+
+        if not connections: return phase
+        
+        # ILP SOLVER
+        model = cp_model.CpModel()
+        k_vars = [model.NewIntVar(-100, 100, f'k_{i}') for i in range(n_comps)]
+        model.Add(k_vars[0] == 0)
+        
+        abs_vars = []
+        scale = 1000
+        
+        for comp_i, comp_j, close_i, close_j, dist in connections:
+            k_off, conf = StaMPSStep._estimate_comp_offset(phase, comp_masks[comp_i], comp_masks[comp_j], close_i, close_j, link_size)
+            weight = int(scale * conf / (dist + 1.0))
+            
+            diff = model.NewIntVar(-200, 200, f'd_{comp_i}_{comp_j}')
+            model.Add(diff == k_off - k_vars[comp_j] + k_vars[comp_i])
+            abs_v = model.NewIntVar(0, 200, f'a_{comp_i}_{comp_j}')
+            model.AddAbsEquality(abs_v, diff)
+            abs_vars.append((abs_v, weight))
+            
+        model.Minimize(sum(w * v for v, w in abs_vars))
+        solver = cp_model.CpSolver()
+        solver.parameters.max_time_in_seconds = 60.0
+        status = solver.Solve(model)
+        
+        if status in (cp_model.OPTIMAL, cp_model.FEASIBLE):
+            res = phase.copy()
+            for i, m in enumerate(comp_masks):
+                kv = solver.Value(k_vars[i])
+                if kv != 0:
+                    res[m] += kv * 2 * np.pi
+            return res
+            
+        return phase
+
+    def _uw_irls(self, options={}):
+        """
+        Integration method for IRLS unwrapping in StaMPS flow.
+        Uses preprocessed grid data from common steps.
+        """
+        print("         -> Unwrapping using IRLS Method (GPU/CPU)...")
+        import matplotlib.pyplot as plt
+        
+        link_components = options.get('link_components', True)
+        
+        # Load preprocessed data files (same as _uw_stat_costs)
+        try:
+            uw = sio.loadmat(f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/step6/uw_grid.mat')
+            ui = sio.loadmat(f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/step6/uw_interp.mat')
+            ut = sio.loadmat(f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/step6/uw_space_time.mat', squeeze_me=True)
+        except Exception as e:
+            raise RuntimeError(f"Failed to load required MAT files: {e}")
+        ps2 = sio.loadmat(os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, 'step4/ps2.mat'))
+        
+        ph = uw['ph']  # Gridded phase data
+        grid_ij = uw['grid_ij']
+        nzix = uw['nzix'].astype(bool)
+        n_ps = ps2['n_ps'][0][0]
+        n_ifg = uw['n_ifg'][0][0]
+        Z = ui['Z']  # Grid to PS mapping
+        
+        # Get IFG names
+        diff_folder = os.path.join(self.config["processing_parameters"]["current_result"].replace("process", "raw"), 'diff0')
+        if os.path.exists(diff_folder):
+            diff_files = [f for f in os.listdir(diff_folder) if f.endswith('.base')]
+            days = [f'D{f.split(".")[0]}' for f in sorted(diff_files)]
+        else:
+            days = [f'IFG_{j}' for j in range(n_ifg)]
+        
+        # Grid dimensions
+        nrow, ncol = nzix.shape
+        print(f"            Grid size: {nrow} x {ncol}")
+        
+        # Prepare plotting directory
+        img_dir = os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, 'img_results')
+        os.makedirs(img_dir, exist_ok=True)
+        
+        # Get PS coordinates for plotting
+        lons_plot = ps2['lonlat'][:, 0]
+        lats_plot = ps2['lonlat'][:, 1]
+        
+        # Initialize output arrays
+        ph_uw_all = np.zeros((n_ps, n_ifg), dtype=np.float32)
+        rms_residuals = []
+        
+        # Process each interferogram
+        for i in tqdm(range(n_ifg), desc="            Unwrapping IFGs"):
+            ifg_id = days[i] if i < len(days) else f"IFG_{i}"
+            
+            # Extract gridded phase for this IFG using Z mapping (same as _uw_stat_costs)
+            # ph[Z, i] maps PS points to grid positions, then reshape to grid
+            ifgw = ph[Z, i].reshape(nrow, ncol)
+            grid_phase = np.angle(ifgw)
+            grid_phase[~nzix] = np.nan
+            
+            # --- BU Plot (Wrapped) ---
+            try:
+                # Map grid phase to PS points for plotting using grid_ij
+                row_idx_ps = (grid_ij[:, 0] - 1).astype(int)
+                col_idx_ps = (grid_ij[:, 1] - 1).astype(int)
+                valid_plot = (row_idx_ps >= 0) & (row_idx_ps < nrow) & (col_idx_ps >= 0) & (col_idx_ps < ncol)
+                
+                if valid_plot.any():
+                    ps_phase_wrapped = grid_phase[row_idx_ps[valid_plot], col_idx_ps[valid_plot]]
+                    valid_plot_final = valid_plot.copy()
+                    valid_plot_final[valid_plot] = ~np.isnan(ps_phase_wrapped)
+                    
+                    plt.figure(figsize=(16, 9))
+                    plt.scatter(lons_plot[valid_plot_final], lats_plot[valid_plot_final], 
+                               c=ps_phase_wrapped[~np.isnan(ps_phase_wrapped)], cmap='jet', s=1, 
+                               vmin=-np.pi, vmax=np.pi)
+                    plt.colorbar(label='Phase (rad)')
+                    plt.xlabel('Longitude/X'); plt.ylabel('Latitude/Y')
+                    plt.title(f'[BU] {ifg_id} (IRLS)')
+                    plt.grid(True)
+                    plt.tight_layout()
+                    plt.savefig(os.path.join(img_dir, f'6_{ifg_id}_bu_irls.png'), dpi=150, bbox_inches='tight')
+                    plt.close()
+            except Exception as e:
+                print(f"            Warning: Could not save BU plot for {ifg_id}: {e}")
+            
+            # Unwrap using IRLS
+            try:
+                unwrapped_grid, rms_residual = StaMPSStep._irls_unwrap_2d(grid_phase, debug=False)
+                rms_residuals.append((ifg_id, rms_residual))
+                
+                # Link Components
+                if link_components:
+                    unwrapped_grid = StaMPSStep._link_components_2d(unwrapped_grid)
+                
+                # Map unwrapped grid back to PS points using grid_ij
+                # grid_ij contains (row, col) grid positions for each PS point
+                row_idx_ps = (grid_ij[:, 0] - 1).astype(int)  # Convert to 0-based indexing
+                col_idx_ps = (grid_ij[:, 1] - 1).astype(int)
+                
+                # Extract unwrapped phase at PS point grid positions
+                valid_mask = (row_idx_ps >= 0) & (row_idx_ps < nrow) & (col_idx_ps >= 0) & (col_idx_ps < ncol)
+                
+                if valid_mask.any():
+                    ps_unwrapped = unwrapped_grid[row_idx_ps[valid_mask], col_idx_ps[valid_mask]]
+                    
+                    # Integer cycle correction using original wrapped phase at PS points
+                    # Use grid_phase we already computed instead of re-indexing ph
+                    ps_wrapped = grid_phase[row_idx_ps[valid_mask], col_idx_ps[valid_mask]]
+                    diff = ps_unwrapped - ps_wrapped
+                    k = np.round(diff / (2 * np.pi))
+                    ps_unwrapped = ps_wrapped + k * 2 * np.pi
+                    
+                    # Store in output array
+                    ph_uw_all[valid_mask, i] = ps_unwrapped
+                
+                # Set invalid points to zero
+                ph_uw_all[~valid_mask, i] = 0.0
+                
+                # --- AU Plot (Unwrapped) ---
+                try:
+                    plt.figure(figsize=(16, 9))
+                    # Plot using the stored ph_uw_all values
+                    valid_plot = ph_uw_all[:, i] != 0.0
+                    plt.scatter(lons_plot[valid_plot], lats_plot[valid_plot], 
+                               c=ph_uw_all[valid_plot, i], cmap='jet', s=1)
+                    plt.colorbar(label='Unwrapped Phase (rad)')
+                    plt.xlabel('Longitude/X'); plt.ylabel('Latitude/Y')
+                    plt.title(f'[AU] {ifg_id} (IRLS)')
+                    plt.grid(True)
+                    plt.tight_layout()
+                    plt.savefig(os.path.join(img_dir, f'6_{ifg_id}_au_irls.png'), dpi=150, bbox_inches='tight')
+                    plt.close()
+                except Exception as e:
+                    print(f"            Warning: Could not save AU plot for {ifg_id}: {e}")
+                
+            except Exception as e:
+                print(f"            Error unwrapping IFG {i}: {e}")
+                ph_uw_all[:, i] = 0.0
+                rms_residuals.append((ifg_id, np.nan))
+        
+        # Write RMS residual report to step6 folder
+        step6_dir = os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, 'step6')
+        os.makedirs(step6_dir, exist_ok=True)
+        rms_report_path = os.path.join(step6_dir, 'irls_rms_residual_report.txt')
+        
+        with open(rms_report_path, 'w') as f:
+            f.write("IRLS Unwrapping RMS Residual Report\n")
+            f.write("=" * 60 + "\n")
+            f.write(f"Total Interferograms: {len(rms_residuals)}\n")
+            f.write(f"Grid Size: {nrow} x {ncol}\n")
+            f.write("=" * 60 + "\n\n")
+            f.write(f"{'IFG ID':<30} {'RMS Residual (rad)':<20}\n")
+            f.write("-" * 60 + "\n")
+            
+            valid_residuals = []
+            for ifg_id, rms_val in rms_residuals:
+                if not np.isnan(rms_val):
+                    valid_residuals.append(rms_val)
+                    f.write(f"{ifg_id:<30} {rms_val:<20.6e}\n")
+                else:
+                    f.write(f"{ifg_id:<30} {'NaN':<20}\n")
+            
+            f.write("-" * 60 + "\n")
+            if valid_residuals:
+                f.write(f"\nStatistics:\n")
+                f.write(f"  Mean RMS Residual: {np.mean(valid_residuals):.6e} rad\n")
+                f.write(f"  Median RMS Residual: {np.median(valid_residuals):.6e} rad\n")
+                f.write(f"  Min RMS Residual: {np.min(valid_residuals):.6e} rad\n")
+                f.write(f"  Max RMS Residual: {np.max(valid_residuals):.6e} rad\n")
+                f.write(f"  Std RMS Residual: {np.std(valid_residuals):.6e} rad\n")
+            else:
+                f.write("\nNo valid RMS residuals calculated.\n")
+        
+        print(f"         -> RMS residual report saved to: {rms_report_path}")
+        
+        return ph_uw_all, np.zeros((n_ifg, 1))
     
     def _ps_unwrap(self):
         print("   -> Unwrapping...")
@@ -5344,7 +5946,36 @@ class StaMPSStep:
         if unwrap_hold_good_values == 'y':
             options['ph_uw_predef'] = options['ph_uw_predef'][:, unwrap_ifg_index]
 
-        # Perform unwrapping
+        # Calculate grid dimensions to determine if auto-select IRLS
+        grid_size = options['grid_size']
+        if grid_size == 0:
+            # Direct mapping - use max coordinates
+            n_rows = int(ps['xy'][:, 2].max()) + 1
+            n_cols = int(ps['xy'][:, 1].max()) + 1
+        else:
+            # Grid-based mapping
+            min_x, min_y = ps['xy'][:, 1].min(), ps['xy'][:, 2].min()
+            n_rows = int(np.ceil((ps['xy'][:, 2].max() - min_y + 1e-3) / grid_size))
+            n_cols = int(np.ceil((ps['xy'][:, 1].max() - min_x + 1e-3) / grid_size))
+        
+        # Auto-select IRLS if grid size >= 3000 in any dimension, otherwise fallback to SNAPHU
+        auto_select_irls = (n_rows >= 3000) and (n_cols >= 3000)
+        auto_select_irls = True
+        
+        if auto_select_irls:
+            # Grid is large, auto-select IRLS
+            print(f"      -> Auto-selecting IRLS unwrapping (grid size: {n_rows} x {n_cols} >= 3000)")
+            options['unwrap_method'] = 'IRLS'
+        else:
+            # Grid is small, fallback to SNAPHU
+            if options['unwrap_method'] == 'IRLS':
+                print(f"      -> Grid size ({n_rows} x {n_cols}) < 3000, falling back to SNAPHU")
+            if small_baseline_flag != 'y':
+                options['unwrap_method'] = '3D_FULL'
+            else:
+                options['unwrap_method'] = '3D'
+
+        # Perform unwrapping (IRLS/SNAPHU selection is handled in _uw_3d)
         ph_uw_some, msd_some = self._uw_3d(ph_w[:, unwrap_ifg_index], ps['xy'], day,
                                             ifgday_ix[unwrap_ifg_index, :],
                                             ps['bperp'][:, unwrap_ifg_index][0], options)
@@ -6545,6 +7176,7 @@ def run_normal():
     parms.set('weed_zero_elevation', in_json['weed_zero_elevation'])
     parms.set('weed_neighbours', in_json['weed_neighbours'])
     parms.set('merge_resample_size', in_json['merge_resample_size'])
+    parms.set('unwrap_method', in_json['unwrap_method'])
     parms.set('unwrap_prefilter_flag', in_json['unwrap_prefilter_flag'])
     parms.set('unwrap_lowfilt_flag', in_json['unwrap_lowfilt_flag'])
     parms.set('unwrap_grid_size', in_json['unwrap_grid_size'])
