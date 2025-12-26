@@ -5874,6 +5874,7 @@ class StaMPSStep:
         # Initialize flags
         self.scla_subtracted_sw = False
         self.ramp_subtracted_sw = False
+        self.aps_subtracted_in_unwrap = False  # Track if APS was subtracted during unwrapping
 
         # Handle good values
         options = {'master_day': ps['master_day'][0][0]}
@@ -5902,6 +5903,7 @@ class StaMPSStep:
             aps = sio.loadmat(f'{os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, apsname)}')
             aps_corr = self._ps_plot_tca(aps, aps_name)[0]
             ph_w = ph_w * np.exp(-1j * aps_corr)
+            self.aps_subtracted_in_unwrap = True  # Mark that APS was subtracted
 
         # Set unwrapping options
         options.update({
@@ -5998,6 +6000,10 @@ class StaMPSStep:
                 ph_uw = ph_uw + scla['ph_ramp']
 
         # Add back APS if subtracted
+        # Note: Step 6 subtracts APS before unwrapping (if subtr_tropo='y'), then adds it back after unwrapping
+        # This ensures the saved unwrapped phase doesn't have APS correction
+        # Step 7 will then subtract APS from the unwrapped phase
+        # This prevents double subtraction: step 6 always adds it back, so step 7 subtracts once
         if os.path.exists(os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'{apsname}')) and subtr_tropo == 'y':
             print('      -> Adding back slave APS...')
             aps = sio.loadmat(os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'{apsname}'))
@@ -6021,7 +6027,10 @@ class StaMPSStep:
 
         # Save results
         uuw = sio.loadmat(os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'step6/uw_phaseuw.mat'))
-        sio.savemat(os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, phuwname.replace('step5', 'step6')), {'ph_uw': ph_uw, 'msd': msd, 'lonlat': uuw['lonlat']})
+        # Save flag indicating if APS was subtracted during unwrapping (even though it was added back)
+        aps_handled_flag = self.aps_subtracted_in_unwrap if hasattr(self, 'aps_subtracted_in_unwrap') else False
+        sio.savemat(os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, phuwname.replace('step5', 'step6')), 
+                   {'ph_uw': ph_uw, 'msd': msd, 'lonlat': uuw['lonlat'], 'aps_subtracted_in_unwrap': aps_handled_flag})
 
     def _aps_parms(self):
         """Set APS parameters to default values if not already set"""
@@ -6374,10 +6383,23 @@ class StaMPSStep:
             bp["bperp_mat"] = np.tile(bperp, (ps['n_ps'][0][0], 1))
 
         uw = sio.loadmat(phuwname)
+        # Handle APS subtraction
+        # Note: Step 6 subtracts APS before unwrapping (if subtr_tropo='y'), then adds it back after unwrapping
+        # So the saved unwrapped phase file doesn't have APS correction, and step 7 should subtract it
+        # This ensures APS is subtracted exactly once (in step 7), avoiding double subtraction
         if subtr_tropo == 'y':
-            aps = sio.loadmat(apsname)
-            aps_corr, fig_name_tca, tropo_method = self._ps_plot_tca(aps, tropo_method)
-            uw["ph_uw"] = uw["ph_uw"] - aps_corr
+            if os.path.exists(apsname):
+                # Check if old APS file exists - this indicates APS might have been subtracted before
+                if os.path.exists(apsname_old):
+                    print(f"         -> Warning: Old APS file ({apsname_old}) exists.")
+                    print(f"         -> If APS was already subtracted in a previous step 7 run, this will cause double subtraction.")
+                    print(f"         -> Consider removing old APS file or setting subtr_tropo='n' to avoid double subtraction.")
+                
+                aps = sio.loadmat(apsname)
+                aps_corr, fig_name_tca, tropo_method = self._ps_plot_tca(aps, tropo_method)
+                uw["ph_uw"] = uw["ph_uw"] - aps_corr
+            else:
+                print('         -> Warning: APS file not found, skipping APS subtraction')
         else:
             ph_ramp = np.array([])
 
