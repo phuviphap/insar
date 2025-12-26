@@ -2,6 +2,7 @@ import concurrent.futures
 import glob
 import json
 import math
+import multiprocessing
 import os
 import platform
 import shutil
@@ -4491,65 +4492,54 @@ class StaMPSStep:
                     not_small_ix = np.where(np.std(dph_noise, axis=1) > 1)[0]
                     print(f'         -> Performing complex smoothing on {len(not_small_ix)} edges (elapsed time={round(time.time()-start_time)}s)')
                     
-                    # Parallel processing: Process in waves of 5 chunks of 200 edges each
-                    chunk_size = 200
-                    n_parallel_chunks = 5  # Process 5 chunks simultaneously per wave
-
-                    # Calculate total waves needed
+                    # Optimized parallel processing: Use all available CPU cores
+                    max_workers = max(1, self.clap_parallel_workers)  # Use all cores except one
+                    chunk_size = 500  # Increased chunk size to reduce overhead
+                    
+                    # Calculate total chunks needed
                     total_edges = len(not_small_ix)
-                    edges_per_wave = chunk_size * n_parallel_chunks
-                    n_waves = (total_edges + edges_per_wave - 1) // edges_per_wave  # Ceiling division
+                    n_chunks = (total_edges + chunk_size - 1) // chunk_size  # Ceiling division
 
-                    print(f'         -> Processing {total_edges} edges in waves of {n_parallel_chunks} chunks × {chunk_size} edges')
-                    print(f'         -> Total waves needed: {n_waves} ({edges_per_wave} edges per wave)')
+                    print(f'         -> Processing {total_edges} edges using {max_workers} workers')
+                    print(f'         -> Chunk size: {chunk_size} edges, Total chunks: {n_chunks}')
 
                     completed_edges = 0
-                    total_chunks_processed = 0
+
+                    # Create all chunks upfront
+                    all_chunks = []
+                    for chunk_idx in range(n_chunks):
+                        chunk_start = chunk_idx * chunk_size
+                        chunk_end = min(chunk_start + chunk_size, total_edges)
+                        if chunk_start < total_edges:
+                            chunk = not_small_ix[chunk_start:chunk_end].tolist()
+                            if chunk:
+                                all_chunks.append((chunk_idx, chunk))
 
                     # Single progress bar for all processing
-                    with tqdm(total=total_edges, desc="            Processing edges") as pbar:
-                        for wave_idx in range(n_waves):
-                            wave_start = wave_idx * edges_per_wave
-                            wave_end = min((wave_idx + 1) * edges_per_wave, total_edges)
+                    # Reuse ProcessPoolExecutor across all chunks for better performance
+                    with ProcessPoolExecutor(max_workers=max_workers) as executor:
+                        with tqdm(total=total_edges, desc="            Processing edges") as pbar:
+                            # Submit all chunks for parallel processing
+                            chunk_futures = []
+                            for chunk_idx, chunk in all_chunks:
+                                future = executor.submit(StaMPSStep.process_chunk_static,
+                                                       chunk, m_minmax, anneal_opts, G, W, dph_space, x, chunk_idx)
+                                chunk_futures.append(future)
 
-                            # Create chunks for this wave
-                            wave_chunks = []
-                            for i in range(n_parallel_chunks):
-                                chunk_start = wave_start + i * chunk_size
-                                chunk_end = min(chunk_start + chunk_size, wave_end)
-                                if chunk_start < wave_end:
-                                    chunk = not_small_ix[chunk_start:chunk_end].tolist()
-                                    if chunk:  # Only add non-empty chunks
-                                        wave_chunks.append(chunk)
+                            # Collect results as chunks complete (using as_completed for better progress tracking)
+                            for future in as_completed(chunk_futures):
+                                chunk_results = future.result()
+                                for edge_idx, edge_result in chunk_results:
+                                    dph_smooth_series[:,edge_idx] = edge_result
+                                    completed_edges += 1
+                                    pbar.update(1)
 
-                            if not wave_chunks:
-                                break
+                                    # Save checkpoint every 1000 edges
+                                    if completed_edges % 1000 == 0:
+                                        sio.savemat(f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/step6/uw_unwrap_time.mat',
+                                                  {'G': G, 'dph_space': dph_space, 'dph_smooth_series': dph_smooth_series})
 
-                            # Process chunks in this wave simultaneously
-                            with ProcessPoolExecutor(max_workers=len(wave_chunks)) as executor:
-                                # Submit all chunks for parallel processing
-                                chunk_futures = []
-                                for chunk_idx, chunk in enumerate(wave_chunks):
-                                    future = executor.submit(StaMPSStep.process_chunk_static,
-                                                           chunk, m_minmax, anneal_opts, G, W, dph_space, x, chunk_idx)
-                                    chunk_futures.append((chunk_idx, future))
-
-                                # Collect results as chunks complete
-                                for chunk_idx, future in chunk_futures:
-                                    chunk_results = future.result()
-                                    for edge_idx, edge_result in chunk_results:
-                                        dph_smooth_series[:,edge_idx] = edge_result
-                                        completed_edges += 1
-                                        pbar.update(1)
-
-                                        # Save checkpoint every 1000 edges
-                                        if completed_edges % 1000 == 0:
-                                            sio.savemat(f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/step6/uw_unwrap_time.mat',
-                                                      {'G': G, 'dph_space': dph_space, 'dph_smooth_series': dph_smooth_series})
-
-                            total_chunks_processed += len(wave_chunks)
-
-                    print(f'         -> Completed processing {total_edges} edges across {total_chunks_processed} chunks in {n_waves} waves')
+                    print(f'         -> Completed processing {total_edges} edges across {n_chunks} chunks')
                             
                     dph_smooth_ifg = (G @ dph_smooth_series).T
                     dph_noise = np.angle(dph_space * np.exp(-1j * dph_smooth_ifg))
