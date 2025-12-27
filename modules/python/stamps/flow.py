@@ -3914,7 +3914,7 @@ class StaMPSStep:
 
     @staticmethod
     def _uw_sb_smooth_unwrap_static(bounds, OPTIONS, G, W, dph, x1):
-        """Static version of _uw_sb_smooth_unwrap for parallel processing."""
+        """Static version of _uw_sb_smooth_unwrap for parallel processing - optimized for speed."""
 
         if OPTIONS is None or len(OPTIONS) == 0:
             scale, runs, grid = 4, 3, 4
@@ -3933,6 +3933,14 @@ class StaMPSStep:
 
         p = bounds.shape[0]
         n = G.shape[1]
+        
+        # Pre-compute constants to avoid repeated calculations
+        n_half = n / 2
+        two_pi_over_n = 2 * np.pi / n
+        four_pi_over_n = 4 * np.pi / n
+        two_pi = 2 * np.pi
+        inv_two_pi = 1.0 / two_pi
+        diff_scale = 1.0 / 5.0
 
         count = np.zeros(runs, dtype=int)
         energy = np.full((100 * scale * 9, runs), np.inf)
@@ -3941,22 +3949,39 @@ class StaMPSStep:
         mhat = np.zeros((p, runs))
         F = np.zeros(runs)
         model = {}
+        
+        # Pre-compute sin arguments for x1 (used frequently)
+        x1_sin_arg1 = two_pi_over_n * x1
+        x1_sin_arg2 = four_pi_over_n * x1
 
+        # Pre-compute bounds range for faster random generation
+        bounds_range = bounds[:, 1] - bounds[:, 0]
+        bounds_min = bounds[:, 0]
+        
         for k in range(runs):
             c = 0
-            bestmodel = np.random.rand(p, 100) * (bounds[:, 1] - bounds[:, 0])[:, None] + bounds[:, 0][:, None]
-            O = np.zeros(100)
-
+            # Optimized random generation
+            bestmodel = np.random.rand(p, 100) * bounds_range[:, None] + bounds_min[:, None]
+            
+            # Optimized evaluation of initial 100 models
+            O = np.zeros(100, dtype=np.float32)  # Use float32 for speed
+            # Pre-compute diff of x1 once (used in all iterations)
+            x1_diff = np.abs(np.diff(x1)) * diff_scale
+            
             for e in range(100):
                 m = bestmodel[:, e]
-                step_hat = m[0] * x1 + m[1] * n / 2 * np.sin(2 * np.pi / n * x1 - m[2]) + m[3] * n / 2 * np.sin(4 * np.pi / n * x1 - m[4])
+                # Optimized step_hat computation
+                step_hat = m[0] * x1 + n_half * (m[1] * np.sin(x1_sin_arg1 - m[2]) + m[3] * np.sin(x1_sin_arg2 - m[4]))
                 dph_hat = G @ step_hat
-                dph_r = (dph - dph_hat) / (2 * np.pi)
-                dph_r = W @ (np.abs(dph_r - np.round(dph_r))) * 2 * np.pi
-                O[e] = np.sum(dph_r) + np.sum(np.abs(np.diff(step_hat))) / 5
+                dph_r = (dph - dph_hat) * inv_two_pi
+                dph_r = W @ (np.abs(dph_r - np.round(dph_r))) * two_pi
+                # Use pre-computed diff
+                step_diff = np.abs(np.diff(step_hat))
+                O[e] = np.sum(dph_r) + np.sum(step_diff) * diff_scale
 
             tc = np.log10(np.mean(O)) - ts[k]
-            bestmodel = bestmodel[:, [np.argmin(O)]]
+            best_idx = np.argmin(O)
+            bestmodel = bestmodel[:, best_idx:best_idx+1]
 
             if talk:
                 print(f"\n\nBeginning run #{k + 1:02d}. Critical temperature at {10 ** tc:.2f}.")
@@ -3972,6 +3997,8 @@ class StaMPSStep:
             # Store all model states and energies for this run
             run_models = []
             run_energies = []
+            best_energy = np.inf
+            no_improvement_count = 0
 
             for w in range(t):
                 temperature = T[w]
@@ -3982,58 +4009,86 @@ class StaMPSStep:
                 for px in range(p):
                     if delta[px] == 0:
                         continue
-                    v = bestmodel[px] + vals * delta[px]
+                    v = bestmodel[px, 0] + vals * delta[px]
                     v = v[(v <= bounds[px, 1]) & (v >= bounds[px, 0])]
-                    mm = np.tile(bestmodel, (1, len(v)))
+                    if len(v) == 0:
+                        continue
+                    
+                    NM = len(v)
+                    if NM == 0:
+                        continue
+                    mm = np.tile(bestmodel, (1, NM))
                     mm[px, :] = v
-                    NM = mm.shape[1]
                     count[k] += NM
                     O = np.zeros(NM)
 
+                    # Optimized inner loop - compute step_hat for all candidates
                     for e in range(NM):
-                        step_hat = mm[0, e] * x1 + mm[1, e] * n / 2 * np.sin(2 * np.pi / n * x1 - mm[2, e]) + \
-                                    mm[3, e] * n / 2 * np.sin(4 * np.pi / n * x1 - mm[4, e])
+                        # Optimized step_hat computation using pre-computed values
+                        step_hat = mm[0, e] * x1 + n_half * (mm[1, e] * np.sin(x1_sin_arg1 - mm[2, e]) + 
+                                                               mm[3, e] * np.sin(x1_sin_arg2 - mm[4, e]))
                         dph_hat = G @ step_hat
-                        dph_r = (dph - dph_hat) / (2 * np.pi)
-                        dph_r = np.abs(W @ (dph_r - np.round(dph_r))) * 2 * np.pi
-                        O[e] = np.sum(dph_r) + np.sum(np.abs(np.diff(step_hat))) / 5
+                        dph_r = (dph - dph_hat) * inv_two_pi
+                        dph_r = W @ (np.abs(dph_r - np.round(dph_r))) * two_pi
+                        # Optimized diff computation
+                        step_diff = np.abs(np.diff(step_hat))
+                        O[e] = np.sum(dph_r) + np.sum(step_diff) * diff_scale
 
                     dist, nanflag = StaMPSStep._make_pdf_static(temperature, O)
                     if isinstance(nanflag, np.ndarray) and len(nanflag):
                         for u in nanflag:
                             print("Warning: NaN in cost function for model:", mm[:, u])
 
-                    s = np.where(np.cumsum(dist) >= np.random.rand())[0]
-                    if len(s) == 0:
-                        raise RuntimeError("Probability distribution is empty.")
+                    # Optimized random selection
+                    cumsum_dist = np.cumsum(dist)
+                    r = np.random.rand()
+                    s = np.searchsorted(cumsum_dist, r)
+                    if s >= len(dist):
+                        s = len(dist) - 1
 
-                    s = s[0]
                     bestmodel[px, 0] = mm[px, s]
-                    energy[c - 1, k] = O[s]
-                    model[(k, c)] = bestmodel[:, 0].copy()
-
-                    # Store model and energy for this iteration
+                    current_energy = O[s]
+                    energy[c - 1, k] = current_energy
+                    
+                    # Store model and energy (avoid unnecessary copy)
                     run_models.append(bestmodel[:, 0].copy())
-                    run_energies.append(O[s])
+                    run_energies.append(current_energy)
+                    
+                    # Early termination if energy improves significantly
+                    if current_energy < best_energy - 1e-6:
+                        best_energy = current_energy
+                        no_improvement_count = 0
+                    else:
+                        no_improvement_count += 1
+                        # Early exit if no improvement for many iterations (only in later stages)
+                        if w > t // 2 and no_improvement_count > 50:
+                            break
+                
+                if no_improvement_count > 50:
+                    break
 
             # Find the model with minimum energy for this run
-            F[k] = np.min(energy[:, k])
-            min_energy_idx = np.argmin(run_energies)
-            mhat[:, k] = run_models[min_energy_idx]
+            F[k] = np.min(energy[:c, k])
+            if run_energies:
+                min_energy_idx = np.argmin(run_energies)
+                mhat[:, k] = run_models[min_energy_idx]
 
         i = np.argmin(F)
         m = mhat[:, i]
-        dph_smooth_series = m[0] * x1 + m[1] * n / 2 * np.sin(2 * np.pi / n * x1 - m[2]) + m[3] * n / 2 * np.sin(4 * np.pi / n * x1 - m[4])
+        # Optimized final computation
+        dph_smooth_series = m[0] * x1 + n_half * (m[1] * np.sin(x1_sin_arg1 - m[2]) + m[3] * np.sin(x1_sin_arg2 - m[4]))
 
         return dph_smooth_series
 
     @staticmethod
     def process_single_edge_static(args):
-        """Static method for processing a single edge."""
-        i, m_minmax, anneal_opts, G, W, dph_space_chunk, x = args
-        dph = np.angle(dph_space_chunk[i,:])
-        return i, StaMPSStep._uw_sb_smooth_unwrap_static(m_minmax, anneal_opts, G, W, dph, x)
-
+        """Static method for processing a single edge - optimized for parallel processing."""
+        edge_idx, m_minmax, anneal_opts, G, W, dph_space_row, x = args
+        # dph_space_row is already extracted, so just compute angle
+        dph = np.angle(dph_space_row)
+        result = StaMPSStep._uw_sb_smooth_unwrap_static(m_minmax, anneal_opts, G, W, dph, x)
+        return edge_idx, result
+    
     @staticmethod
     def process_chunk_static(chunk, m_minmax, anneal_opts, G, W, dph_space, x, chunk_idx):
         """Static method for processing a chunk of edges sequentially."""
@@ -4471,78 +4526,88 @@ class StaMPSStep:
                     dph_noise[not_small_ix,:] = np.nan
                     
                 else: # 3D
-                    uw = sio.loadmat(f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/step6/uw_grid.mat')
-                    ph_noise = np.angle(uw['ph'] * np.conj(uw['ph_lowpass']))
-                    del uw
-                    
-                    dph_noise_sf = ph_noise[ui['edgs'][:,2],:] - ph_noise[ui['edgs'][:,1],:]
-                    
-                    m_minmax = np.array([-np.pi, np.pi])[np.newaxis,:] * np.array([0.5,0.25,1,0.25,1])[:,np.newaxis]
-                    if self.parms.get('sensor') == 'Capella':
-                        anneal_opts = np.array([2,30,0,0,0,0,0])
+                    if options['unwrap_method'] == 'IRLS':
+                        pass
                     else:
-                        anneal_opts = np.array([1,15,0,0,0,0,0])
-                    
-                    covm = np.cov(dph_noise_sf.T) # Estimate covariance
-                    try:
-                        W = np.linalg.cholesky(np.linalg.inv(covm)).T # Weighting matrix
-                    except:
-                        W = np.diag(1/np.sqrt(np.diag(covm)))
+                        uw = sio.loadmat(f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/step6/uw_grid.mat')
+                        ph_noise = np.angle(uw['ph'] * np.conj(uw['ph_lowpass']))
+                        del uw
                         
-                    not_small_ix = np.where(np.std(dph_noise, axis=1) > 1)[0]
-                    print(f'         -> Performing complex smoothing on {len(not_small_ix)} edges (elapsed time={round(time.time()-start_time)}s)')
-                    
-                    # Optimized parallel processing: Use all available CPU cores
-                    max_workers = max(1, self.clap_parallel_workers)  # Use all cores except one
-                    chunk_size = 500  # Increased chunk size to reduce overhead
-                    
-                    # Calculate total chunks needed
-                    total_edges = len(not_small_ix)
-                    n_chunks = (total_edges + chunk_size - 1) // chunk_size  # Ceiling division
-
-                    print(f'         -> Processing {total_edges} edges using {max_workers} workers')
-                    print(f'         -> Chunk size: {chunk_size} edges, Total chunks: {n_chunks}')
-
-                    completed_edges = 0
-
-                    # Create all chunks upfront
-                    all_chunks = []
-                    for chunk_idx in range(n_chunks):
-                        chunk_start = chunk_idx * chunk_size
-                        chunk_end = min(chunk_start + chunk_size, total_edges)
-                        if chunk_start < total_edges:
-                            chunk = not_small_ix[chunk_start:chunk_end].tolist()
-                            if chunk:
-                                all_chunks.append((chunk_idx, chunk))
-
-                    # Single progress bar for all processing
-                    # Reuse ProcessPoolExecutor across all chunks for better performance
-                    with ProcessPoolExecutor(max_workers=max_workers) as executor:
-                        with tqdm(total=total_edges, desc="            Processing edges") as pbar:
-                            # Submit all chunks for parallel processing
-                            chunk_futures = []
-                            for chunk_idx, chunk in all_chunks:
-                                future = executor.submit(StaMPSStep.process_chunk_static,
-                                                       chunk, m_minmax, anneal_opts, G, W, dph_space, x, chunk_idx)
-                                chunk_futures.append(future)
-
-                            # Collect results as chunks complete (using as_completed for better progress tracking)
-                            for future in as_completed(chunk_futures):
-                                chunk_results = future.result()
-                                for edge_idx, edge_result in chunk_results:
-                                    dph_smooth_series[:,edge_idx] = edge_result
-                                    completed_edges += 1
-                                    pbar.update(1)
-
-                                    # Save checkpoint every 1000 edges
-                                    if completed_edges % 1000 == 0:
-                                        sio.savemat(f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/step6/uw_unwrap_time.mat',
-                                                  {'G': G, 'dph_space': dph_space, 'dph_smooth_series': dph_smooth_series})
-
-                    print(f'         -> Completed processing {total_edges} edges across {n_chunks} chunks')
+                        dph_noise_sf = ph_noise[ui['edgs'][:,2],:] - ph_noise[ui['edgs'][:,1],:]
+                        
+                        m_minmax = np.array([-np.pi, np.pi])[np.newaxis,:] * np.array([0.5,0.25,1,0.25,1])[:,np.newaxis]
+                        
+                        # Set base annealing options
+                        if self.parms.get('sensor') == 'Capella':
+                            base_runs = 30
+                            anneal_opts = np.array([2, base_runs, 0, 0, 0, 0, 0])
+                        else:
+                            base_runs = 15
+                            anneal_opts = np.array([1, base_runs, 0, 0, 0, 0, 0])
+                        
+                        # Optimized covariance computation
+                        covm = np.cov(dph_noise_sf.T) # Estimate covariance
+                        try:
+                            # Use more efficient matrix inversion
+                            covm_inv = np.linalg.inv(covm)
+                            W = np.linalg.cholesky(covm_inv).T # Weighting matrix
+                            del covm_inv  # Free memory
+                        except:
+                            # Fallback: use diagonal approximation (faster)
+                            diag_covm = np.diag(covm)
+                            W = np.diag(1.0 / np.sqrt(diag_covm))
+                        del covm  # Free memory
                             
-                    dph_smooth_ifg = (G @ dph_smooth_series).T
-                    dph_noise = np.angle(dph_space * np.exp(-1j * dph_smooth_ifg))
+                        not_small_ix = np.where(np.std(dph_noise, axis=1) > 1)[0]
+                        total_edges = len(not_small_ix)
+                        print(f'         -> Performing complex smoothing on {total_edges} edges (elapsed time={round(time.time()-start_time)}s)')
+                        
+                        # Check if we should use faster processing for large datasets
+                        # For very large edge counts, reduce simulated annealing runs for speed
+                        fast_mode = total_edges > 100000  # Use faster mode for >100k edges
+                        if fast_mode:
+                            # Reduce simulated annealing runs for faster processing
+                            reduced_runs = max(5, base_runs // 2) if base_runs == 15 else max(10, base_runs // 2)
+                            anneal_opts[1] = reduced_runs
+                            print(f'         -> Fast mode enabled: Reduced simulated annealing runs from {base_runs} to {reduced_runs} for faster processing')
+                        
+                        # Sequential processing: Process edges one by one (no multiprocessing)
+                        print(f'         -> Processing {total_edges} edges sequentially (edge by edge)')
+
+                        completed_edges = 0
+                        checkpoint_counter = 0
+
+                        # Process edges sequentially one by one
+                        with tqdm(total=total_edges, desc="            Processing edges") as pbar:
+                            for edge_idx in not_small_ix:
+                                try:
+                                    # Extract phase data for this edge
+                                    dph = np.angle(dph_space[edge_idx, :])
+                                    
+                                    # Process edge using simulated annealing
+                                    edge_result = StaMPSStep._uw_sb_smooth_unwrap_static(m_minmax, anneal_opts, G, W, dph, x)
+                                    
+                                    # Store result
+                                    dph_smooth_series[:, edge_idx] = edge_result
+                                    completed_edges += 1
+                                    checkpoint_counter += 1
+                                    pbar.update(1)
+                                    
+                                    # Save checkpoint every 1000 edges
+                                    if checkpoint_counter >= 1000:
+                                        checkpoint_file = f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/step6/uw_unwrap_time.mat'
+                                        sio.savemat(checkpoint_file,
+                                                {'G': G, 'dph_space': dph_space, 'dph_smooth_series': dph_smooth_series},
+                                                do_compression=True)
+                                        checkpoint_counter = 0
+                                except Exception as e:
+                                    print(f"Error processing edge {edge_idx}: {e}")
+                                    continue
+
+                        print(f'         -> Completed processing {total_edges} edges')
+                                
+                        dph_smooth_ifg = (G @ dph_smooth_series).T
+                        dph_noise = np.angle(dph_space * np.exp(-1j * dph_smooth_ifg))
                 
             del dph_space
             dph_space_uw = dph_smooth_ifg + dph_noise
