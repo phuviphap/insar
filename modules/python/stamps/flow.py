@@ -6181,13 +6181,13 @@ class StaMPSStep:
                         scatter = ax.scatter(lons_plot[valid_plot_final], lats_plot[valid_plot_final], 
                                            c=ps_phase_wrapped[~np.isnan(ps_phase_wrapped)], cmap='jet', s=1, 
                                            vmin=-np.pi, vmax=np.pi)
-                        plt.colorbar(scatter, ax=ax, label='Phase (rad)')
+                        fig.colorbar(scatter, ax=ax, label='Phase (rad)')
                         ax.set_xlabel('Longitude/X')
                         ax.set_ylabel('Latitude/Y')
                         ax.set_title(f'[BU] {ifg_id} (IRLS)')
                         ax.grid(True)
-                        plt.tight_layout()
-                        plt.savefig(os.path.join(img_dir, f'6_{ifg_id}_bu_irls.png'), dpi=150, bbox_inches='tight')
+                        fig.tight_layout()
+                        fig.savefig(os.path.join(img_dir, f'6_{ifg_id}_bu_irls.png'), dpi=150, bbox_inches='tight')
                         plt.close(fig)
                 except Exception as e:
                     print(f"            Warning: Could not save BU plot for {ifg_id}: {e}")
@@ -6222,13 +6222,13 @@ class StaMPSStep:
                         valid_plot = ps_unwrapped_col != 0.0
                         scatter = ax.scatter(lons_plot[valid_plot], lats_plot[valid_plot], 
                                            c=ps_unwrapped_col[valid_plot], cmap='jet', s=1)
-                        plt.colorbar(scatter, ax=ax, label='Unwrapped Phase (rad)')
+                        fig.colorbar(scatter, ax=ax, label='Unwrapped Phase (rad)')
                         ax.set_xlabel('Longitude/X')
                         ax.set_ylabel('Latitude/Y')
                         ax.set_title(f'[AU] {ifg_id} (IRLS)')
                         ax.grid(True)
-                        plt.tight_layout()
-                        plt.savefig(os.path.join(img_dir, f'6_{ifg_id}_au_irls.png'), dpi=150, bbox_inches='tight')
+                        fig.tight_layout()
+                        fig.savefig(os.path.join(img_dir, f'6_{ifg_id}_au_irls.png'), dpi=150, bbox_inches='tight')
                         plt.close(fig)
                     except Exception as e:
                         print(f"            Warning: Could not save AU plot for {ifg_id}: {e}")
