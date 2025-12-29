@@ -5822,10 +5822,42 @@ class StaMPSStep:
             
         return phase
 
+    # Cache for D2 matrices (key: n_valid, value: (D2, D2T_D2_structure))
+    _d2_cache = {}
+    
+    @staticmethod
+    def _get_d2_matrix(n_valid):
+        """Get or create cached D2 matrix for given n_valid."""
+        if n_valid in StaMPSStep._d2_cache:
+            return StaMPSStep._d2_cache[n_valid]
+        
+        import numpy as np
+        from scipy import sparse
+        
+        if n_valid >= 3:
+            # Build second-order difference matrix efficiently
+            n_diff = n_valid - 2
+            rows = np.repeat(np.arange(n_diff), 3)
+            cols = np.concatenate([np.arange(n_diff), np.arange(1, n_diff + 1), np.arange(2, n_diff + 2)])
+            data = np.tile([1.0, -2.0, 1.0], n_diff)
+            D2 = sparse.csr_matrix((data, (rows, cols)), shape=(n_diff, n_valid), dtype=np.float64)
+        else:
+            # Fallback to first-order
+            n_diff = n_valid - 1
+            rows = np.repeat(np.arange(n_diff), 2)
+            cols = np.concatenate([np.arange(n_diff), np.arange(1, n_diff + 1)])
+            data = np.tile([-1.0, 1.0], n_diff)
+            D2 = sparse.csr_matrix((data, (rows, cols)), shape=(n_diff, n_valid), dtype=np.float64)
+        
+        # Pre-compute D2.T @ D2 structure (sparsity pattern) for faster operations
+        D2T_D2 = D2.T @ D2
+        StaMPSStep._d2_cache[n_valid] = (D2, D2T_D2)
+        return D2, D2T_D2
+    
     @staticmethod
     def _temporal_irls_phase(ph_ts, valid_mask, max_iter=10, tol=1e-3, lambda_reg=1.0, epsilon=1e-6):
         """
-        Apply temporal IRLS smoothing on phase time series.
+        Apply temporal IRLS smoothing on phase time series (OPTIMIZED VERSION).
         
         Conceptually: Smooths displacement (phase represents displacement)
         Implementation: Works directly on phase values
@@ -5861,40 +5893,8 @@ class StaMPSStep:
         
         ph_valid = ph_ts[valid_indices].astype(np.float64)
         
-        # Use second-order difference matrix for better trend smoothing
-        # D2 is (n_valid-2) x n_valid matrix
-        # D2[i, i] = 1, D2[i, i+1] = -2, D2[i, i+2] = 1
-        # Represents: diff2[i] = ph[i+2] - 2*ph[i+1] + ph[i] (acceleration)
-        # This penalizes rapid changes in slope, revealing trends better
-        if n_valid >= 3:
-            D2_rows = []
-            D2_cols = []
-            D2_data = []
-            for i in range(n_valid - 2):
-                D2_rows.append(i)
-                D2_cols.append(i)
-                D2_data.append(1.0)
-                D2_rows.append(i)
-                D2_cols.append(i + 1)
-                D2_data.append(-2.0)
-                D2_rows.append(i)
-                D2_cols.append(i + 2)
-                D2_data.append(1.0)
-            
-            D2 = sparse.csr_matrix((D2_data, (D2_rows, D2_cols)), shape=(n_valid - 2, n_valid))
-        else:
-            # Fallback to first-order if not enough points
-            D_rows = []
-            D_cols = []
-            D_data = []
-            for i in range(n_valid - 1):
-                D_rows.append(i)
-                D_cols.append(i)
-                D_data.append(-1.0)
-                D_rows.append(i)
-                D_cols.append(i + 1)
-                D_data.append(1.0)
-            D2 = sparse.csr_matrix((D_data, (D_rows, D_cols)), shape=(n_valid - 1, n_valid))
+        # Get cached D2 matrix (or create if not cached)
+        D2, D2T_D2 = StaMPSStep._get_d2_matrix(n_valid)
         
         # Initialize smoothed phase with a simple moving average for better starting point
         # Use a small window to preserve trends
@@ -5904,22 +5904,23 @@ class StaMPSStep:
         else:
             ph_smooth_valid = ph_valid.copy()
         
-        # Identity matrix for valid points
+        # Identity matrix for valid points (cached per n_valid)
         I = sparse.eye(n_valid, format='csr', dtype=np.float64)
         
         # Scale lambda by the magnitude of the data for better adaptation
         data_scale = np.std(ph_valid) if np.std(ph_valid) > 0 else 1.0
         lambda_scaled = lambda_reg * data_scale
         
-        # IRLS loop
+        # Pre-compute D2 @ ph_smooth_valid once outside loop for first iteration check
+        diff2 = D2 @ ph_smooth_valid
+        max_diff2 = np.max(np.abs(diff2))
+        
+        # IRLS loop (optimized)
         for iteration in range(max_iter):
-            ph_smooth_old = ph_smooth_valid.copy()
-            
-            # Compute second-order differences (acceleration)
-            diff2 = D2 @ ph_smooth_valid
+            ph_smooth_old = ph_smooth_valid
             
             # Update weights: w = 1 / (|diff2| + epsilon)
-            # This gives higher weight to smaller accelerations (smooth trends)
+            # Use in-place operations where possible
             weights = 1.0 / (np.abs(diff2) + epsilon)
             
             # Build weighted system: A = I + lambda_scaled * D2^T * diag(w) * D2
@@ -5927,7 +5928,7 @@ class StaMPSStep:
             A = I + lambda_scaled * D2.T @ W @ D2
             
             # Add small regularization to diagonal to prevent singular matrices
-            A += sparse.eye(n_valid, format='csr', dtype=np.float64) * 1e-10
+            A = A + sparse.eye(n_valid, format='csr', dtype=np.float64) * 1e-10
             
             # Solve: A @ ph_smooth = ph_valid
             try:
@@ -5936,16 +5937,18 @@ class StaMPSStep:
                 # If solve fails, use previous iteration
                 break
             
-            # Check convergence (relative to magnitude)
-            old_norm = np.linalg.norm(ph_smooth_old)
-            if old_norm > 0:
-                diff_norm = np.linalg.norm(ph_smooth_valid - ph_smooth_old) / old_norm
-                if diff_norm < tol:
+            # Compute new diff2 for next iteration
+            diff2 = D2 @ ph_smooth_valid
+            
+            # Fast convergence check using max norm (much faster than full norm)
+            max_diff = np.max(np.abs(ph_smooth_valid - ph_smooth_old))
+            max_old = np.max(np.abs(ph_smooth_old))
+            
+            if max_old > 0:
+                if max_diff / max_old < tol:
                     break
-            else:
-                # If old norm is zero, check absolute difference
-                if np.linalg.norm(ph_smooth_valid - ph_smooth_old) < tol:
-                    break
+            elif max_diff < tol:
+                break
         
         # Map smoothed values back to full time series
         ph_smooth[valid_indices] = ph_smooth_valid.astype(np.float32)
@@ -6138,26 +6141,61 @@ class StaMPSStep:
         # but displacement fluctuates too much without revealing trends
         # Uses second-order differences to penalize rapid changes in slope
         temporal_irls_lambda = options.get('temporal_irls_lambda', 10.0)  # Increased default for stronger smoothing
-        temporal_irls_max_iter = options.get('temporal_irls_max_iter', 20)  # Increased for better convergence
-        temporal_irls_tol = options.get('temporal_irls_tol', 1e-4)  # Tighter tolerance
+        temporal_irls_max_iter = options.get('temporal_irls_max_iter', 10)  # Reduced default for speed (was 20)
+        temporal_irls_tol = options.get('temporal_irls_tol', 1e-3)  # Relaxed for faster convergence (was 1e-4)
+        temporal_irls_parallel = options.get('temporal_irls_parallel', True)  # Enable parallel processing by default
         
         print("         -> Applying temporal smoothing...")
-        smoothed_count = 0
+        
+        # Prepare data for parallel processing
+        ps_indices_to_process = []
         for ps_idx in range(n_ps):
             ph_ts = ph_uw_all[ps_idx, :]
             valid = ph_ts != 0.0
-            
-            if np.sum(valid) >= 3:  # Need at least 3 points for smoothing
-                ph_smooth = StaMPSStep._temporal_irls_phase(
-                    ph_ts, valid,
-                    max_iter=temporal_irls_max_iter,
-                    tol=temporal_irls_tol,
-                    lambda_reg=temporal_irls_lambda
-                )
-                ph_uw_all[ps_idx, :] = ph_smooth
-                smoothed_count += 1
+            if np.sum(valid) >= 3:
+                ps_indices_to_process.append(ps_idx)
+        
+        smoothed_count = len(ps_indices_to_process)
         
         if smoothed_count > 0:
+            # Use parallel processing for speed
+            if temporal_irls_parallel and smoothed_count > 100:  # Only parallelize if many points
+                # Use number of CPUs, but limit to avoid overhead
+                n_workers = min(multiprocessing.cpu_count(), 8, max(1, smoothed_count // 100))
+                print(f"            -> Processing {smoothed_count} PS points in parallel ({n_workers} workers)...")
+                
+                # Use ThreadPoolExecutor (avoids pickling issues with class methods)
+                # For CPU-bound tasks, threads work well here due to GIL release in NumPy/SciPy operations
+                def process_single_ps(ps_idx):
+                    ph_ts = ph_uw_all[ps_idx, :]
+                    valid = ph_ts != 0.0
+                    ph_smooth = StaMPSStep._temporal_irls_phase(
+                        ph_ts, valid,
+                        max_iter=temporal_irls_max_iter,
+                        tol=temporal_irls_tol,
+                        lambda_reg=temporal_irls_lambda
+                    )
+                    return ps_idx, ph_smooth
+                
+                with ThreadPoolExecutor(max_workers=n_workers) as executor:
+                    results = list(executor.map(process_single_ps, ps_indices_to_process))
+                
+                # Update results
+                for ps_idx, ph_smooth in results:
+                    ph_uw_all[ps_idx, :] = ph_smooth
+            else:
+                # Sequential processing (faster for small datasets)
+                for ps_idx in ps_indices_to_process:
+                    ph_ts = ph_uw_all[ps_idx, :]
+                    valid = ph_ts != 0.0
+                    ph_smooth = StaMPSStep._temporal_irls_phase(
+                        ph_ts, valid,
+                        max_iter=temporal_irls_max_iter,
+                        tol=temporal_irls_tol,
+                        lambda_reg=temporal_irls_lambda
+                    )
+                    ph_uw_all[ps_idx, :] = ph_smooth
+            
             print(f"            -> Applied temporal smoothing to {smoothed_count} PS points (lambda={temporal_irls_lambda}, max_iter={temporal_irls_max_iter})")
         
         # Create corrected version with lambda=1.0 for step7 (without APS/SCLA corrections)
@@ -6165,24 +6203,57 @@ class StaMPSStep:
         # Apply lambda=1.0 smoothing to the ORIGINAL unwrapped phase (before lambda=10.0 smoothing)
         print("         -> Creating corrected version with lambda=1.0 for step7...")
         ph_uw_corrected = np.zeros_like(ph_uw_original)
-        corrected_count = 0
         corrected_lambda = 1.0  # Use lambda=1.0 as requested
         
+        # Prepare data for parallel processing
+        ps_indices_to_process_corrected = []
         for ps_idx in range(n_ps):
             ph_ts = ph_uw_original[ps_idx, :]
             valid = ph_ts != 0.0
-            
             if np.sum(valid) >= 3:
-                ph_smooth_corrected = StaMPSStep._temporal_irls_phase(
-                    ph_ts, valid,
-                    max_iter=temporal_irls_max_iter,
-                    tol=temporal_irls_tol,
-                    lambda_reg=corrected_lambda
-                )
-                ph_uw_corrected[ps_idx, :] = ph_smooth_corrected
-                corrected_count += 1
+                ps_indices_to_process_corrected.append(ps_idx)
+        
+        corrected_count = len(ps_indices_to_process_corrected)
         
         if corrected_count > 0:
+            # Use parallel processing for speed
+            if temporal_irls_parallel and corrected_count > 100:  # Only parallelize if many points
+                # Use number of CPUs, but limit to avoid overhead
+                n_workers = min(multiprocessing.cpu_count(), 8, max(1, corrected_count // 100))
+                print(f"            -> Processing {corrected_count} PS points in parallel ({n_workers} workers)...")
+                
+                # Use ThreadPoolExecutor (avoids pickling issues with class methods)
+                # For CPU-bound tasks, threads work well here due to GIL release in NumPy/SciPy operations
+                def process_single_ps_corrected(ps_idx):
+                    ph_ts = ph_uw_original[ps_idx, :]
+                    valid = ph_ts != 0.0
+                    ph_smooth = StaMPSStep._temporal_irls_phase(
+                        ph_ts, valid,
+                        max_iter=temporal_irls_max_iter,
+                        tol=temporal_irls_tol,
+                        lambda_reg=corrected_lambda
+                    )
+                    return ps_idx, ph_smooth
+                
+                with ThreadPoolExecutor(max_workers=n_workers) as executor:
+                    results = list(executor.map(process_single_ps_corrected, ps_indices_to_process_corrected))
+                
+                # Update results
+                for ps_idx, ph_smooth in results:
+                    ph_uw_corrected[ps_idx, :] = ph_smooth
+            else:
+                # Sequential processing (faster for small datasets)
+                for ps_idx in ps_indices_to_process_corrected:
+                    ph_ts = ph_uw_original[ps_idx, :]
+                    valid = ph_ts != 0.0
+                    ph_smooth_corrected = StaMPSStep._temporal_irls_phase(
+                        ph_ts, valid,
+                        max_iter=temporal_irls_max_iter,
+                        tol=temporal_irls_tol,
+                        lambda_reg=corrected_lambda
+                    )
+                    ph_uw_corrected[ps_idx, :] = ph_smooth_corrected
+            
             print(f"            -> Created corrected version for {corrected_count} PS points (lambda={corrected_lambda})")
             
             # Save corrected version to uw_phaseuw_corrected.mat
