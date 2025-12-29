@@ -6001,100 +6001,258 @@ class StaMPSStep:
         lons_plot = ps2['lonlat'][:, 0]
         lats_plot = ps2['lonlat'][:, 1]
         
-        # Initialize output arrays
-        ph_uw_all = np.zeros((n_ps, n_ifg), dtype=np.float32)
-        rms_residuals = []
+        # Checkpoint file for unwrapping progress
+        step6_dir = os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, 'step6')
+        os.makedirs(step6_dir, exist_ok=True)
+        checkpoint_file = os.path.join(step6_dir, 'uw_irls_checkpoint.mat')
+        final_output_file = os.path.join(step6_dir, 'uw_phaseuw.mat')
         
-        # Process each interferogram
-        for i in tqdm(range(n_ifg), desc="            Unwrapping IFGs"):
-            ifg_id = days[i] if i < len(days) else f"IFG_{i}"
-            
-            # Extract gridded phase for this IFG using Z mapping (same as _uw_stat_costs)
-            # ph[Z, i] maps PS points to grid positions, then reshape to grid
-            ifgw = ph[Z, i].reshape(nrow, ncol)
-            grid_phase = np.angle(ifgw)
-            grid_phase[~nzix] = np.nan
-            
-            # --- BU Plot (Wrapped) ---
+        # Input files that determine if unwrapping should be reset
+        input_files = [
+            os.path.join(step6_dir, 'uw_grid.mat'),
+            os.path.join(step6_dir, 'uw_interp.mat'),
+            os.path.join(step6_dir, 'uw_space_time.mat')
+        ]
+        
+        # Check if input files are newer than output (indicating phase data has changed)
+        input_modified = False
+        if os.path.exists(final_output_file):
+            output_mtime = os.path.getmtime(final_output_file)
+            for input_file in input_files:
+                if os.path.exists(input_file):
+                    input_mtime = os.path.getmtime(input_file)
+                    if input_mtime > output_mtime:
+                        input_modified = True
+                        print(f"         -> Input file {os.path.basename(input_file)} is newer than output, resetting unwrapping...")
+                        break
+        
+        # Also compute a hash of the phase data to detect changes even if timestamps are same
+        import hashlib
+        phase_hash = None
+        try:
+            # Compute hash of phase data (using a sample to avoid memory issues)
+            ph_sample = ph.flatten()[::max(1, ph.size // 10000)]  # Sample every Nth element
+            phase_hash = hashlib.md5(ph_sample.tobytes()).hexdigest()
+        except Exception as e:
+            print(f"         -> Warning: Could not compute phase hash: {e}")
+        
+        # Check if final output exists and is complete
+        unwrapping_complete = False
+        start_ifg = 0
+        
+        if os.path.exists(final_output_file) and not input_modified:
             try:
-                # Map grid phase to PS points for plotting using grid_ij
-                row_idx_ps = (grid_ij[:, 0] - 1).astype(int)
-                col_idx_ps = (grid_ij[:, 1] - 1).astype(int)
-                valid_plot = (row_idx_ps >= 0) & (row_idx_ps < nrow) & (col_idx_ps >= 0) & (col_idx_ps < ncol)
-                
-                if valid_plot.any():
-                    ps_phase_wrapped = grid_phase[row_idx_ps[valid_plot], col_idx_ps[valid_plot]]
-                    valid_plot_final = valid_plot.copy()
-                    valid_plot_final[valid_plot] = ~np.isnan(ps_phase_wrapped)
-                    
-                    plt.figure(figsize=(16, 9))
-                    plt.scatter(lons_plot[valid_plot_final], lats_plot[valid_plot_final], 
-                               c=ps_phase_wrapped[~np.isnan(ps_phase_wrapped)], cmap='jet', s=1, 
-                               vmin=-np.pi, vmax=np.pi)
-                    plt.colorbar(label='Phase (rad)')
-                    plt.xlabel('Longitude/X'); plt.ylabel('Latitude/Y')
-                    plt.title(f'[BU] {ifg_id} (IRLS)')
-                    plt.grid(True)
-                    plt.tight_layout()
-                    plt.savefig(os.path.join(img_dir, f'6_{ifg_id}_bu_irls.png'), dpi=150, bbox_inches='tight')
-                    plt.close()
+                final_data = sio.loadmat(final_output_file, squeeze_me=True)
+                if 'ph_uw' in final_data:
+                    final_ph_uw = final_data['ph_uw']
+                    # Check if dimensions match and all IFGs are unwrapped
+                    if final_ph_uw.shape == (n_ps, n_ifg):
+                        # Check if all IFGs have been unwrapped (non-zero values)
+                        unwrapped_ifgs = np.sum(np.any(final_ph_uw != 0, axis=0))
+                        if unwrapped_ifgs == n_ifg:
+                            # Check if phase hash matches (if available)
+                            if phase_hash is not None and 'phase_hash' in final_data:
+                                saved_hash = str(final_data['phase_hash'])
+                                if saved_hash == phase_hash:
+                                    unwrapping_complete = True
+                                    print(f"         -> Unwrapping already complete ({unwrapped_ifgs}/{n_ifg} IFGs unwrapped)")
+                                    print(f"         -> Skipping unwrapping, loading existing results...")
+                                    ph_uw_all = final_ph_uw.astype(np.float32)
+                                    # Load RMS residuals if available
+                                    rms_residuals = []
+                                    if 'rms_residuals' in final_data:
+                                        rms_data = final_data['rms_residuals']
+                                        # Handle different formats from .mat file
+                                        if isinstance(rms_data, np.ndarray):
+                                            if rms_data.dtype.names:  # Structured array
+                                                rms_residuals = [(str(row[0]), float(row[1])) for row in rms_data]
+                                            elif rms_data.ndim == 0:  # Scalar
+                                                rms_residuals = []
+                                            else:
+                                                # Try to convert to list of tuples
+                                                try:
+                                                    rms_residuals = rms_data.tolist()
+                                                    # Ensure it's a list of tuples
+                                                    if rms_residuals and not isinstance(rms_residuals[0], tuple):
+                                                        rms_residuals = []
+                                                except:
+                                                    rms_residuals = []
+                                        elif isinstance(rms_data, list):
+                                            # Ensure it's a list of tuples
+                                            if rms_data and isinstance(rms_data[0], (tuple, list)):
+                                                rms_residuals = [(str(t[0]), float(t[1])) if len(t) >= 2 else (str(t[0]), np.nan) for t in rms_data]
+                                            else:
+                                                rms_residuals = []
+                                else:
+                                    print(f"         -> Phase data hash mismatch, resetting unwrapping...")
+                            elif phase_hash is None:
+                                # If we can't compute hash, trust timestamp check
+                                unwrapping_complete = True
+                                print(f"         -> Unwrapping already complete ({unwrapped_ifgs}/{n_ifg} IFGs unwrapped)")
+                                print(f"         -> Skipping unwrapping, loading existing results...")
+                                ph_uw_all = final_ph_uw.astype(np.float32)
+                                rms_residuals = []
             except Exception as e:
-                print(f"            Warning: Could not save BU plot for {ifg_id}: {e}")
-            
-            # Unwrap using IRLS
-            try:
-                unwrapped_grid, rms_residual = StaMPSStep._irls_unwrap_2d(grid_phase, debug=False)
-                rms_residuals.append((ifg_id, rms_residual))
-                
-                # Link Components
-                if link_components:
-                    unwrapped_grid = StaMPSStep._link_components_2d(unwrapped_grid)
-                
-                # Map unwrapped grid back to PS points using grid_ij
-                # grid_ij contains (row, col) grid positions for each PS point
-                row_idx_ps = (grid_ij[:, 0] - 1).astype(int)  # Convert to 0-based indexing
-                col_idx_ps = (grid_ij[:, 1] - 1).astype(int)
-                
-                # Extract unwrapped phase at PS point grid positions
-                valid_mask = (row_idx_ps >= 0) & (row_idx_ps < nrow) & (col_idx_ps >= 0) & (col_idx_ps < ncol)
-                
-                if valid_mask.any():
-                    ps_unwrapped = unwrapped_grid[row_idx_ps[valid_mask], col_idx_ps[valid_mask]]
-                    
-                    # Integer cycle correction using original wrapped phase at PS points
-                    # Use grid_phase we already computed instead of re-indexing ph
-                    ps_wrapped = grid_phase[row_idx_ps[valid_mask], col_idx_ps[valid_mask]]
-                    diff = ps_unwrapped - ps_wrapped
-                    k = np.round(diff / (2 * np.pi))
-                    ps_unwrapped = ps_wrapped + k * 2 * np.pi
-                    
-                    # Store in output array
-                    ph_uw_all[valid_mask, i] = ps_unwrapped
-                
-                # Set invalid points to zero
-                ph_uw_all[~valid_mask, i] = 0.0
-                
-                # --- AU Plot (Unwrapped) ---
+                print(f"         -> Warning: Could not verify final output ({e}), will check checkpoint...")
+        
+        # If input was modified, remove old checkpoint and output to force fresh unwrapping
+        if input_modified:
+            if os.path.exists(checkpoint_file):
                 try:
-                    plt.figure(figsize=(16, 9))
-                    # Plot using the stored ph_uw_all values
-                    valid_plot = ph_uw_all[:, i] != 0.0
-                    plt.scatter(lons_plot[valid_plot], lats_plot[valid_plot], 
-                               c=ph_uw_all[valid_plot, i], cmap='jet', s=1)
-                    plt.colorbar(label='Unwrapped Phase (rad)')
-                    plt.xlabel('Longitude/X'); plt.ylabel('Latitude/Y')
-                    plt.title(f'[AU] {ifg_id} (IRLS)')
-                    plt.grid(True)
-                    plt.tight_layout()
-                    plt.savefig(os.path.join(img_dir, f'6_{ifg_id}_au_irls.png'), dpi=150, bbox_inches='tight')
-                    plt.close()
+                    os.remove(checkpoint_file)
+                    print(f"         -> Removed old checkpoint file (input data changed)")
                 except Exception as e:
-                    print(f"            Warning: Could not save AU plot for {ifg_id}: {e}")
+                    print(f"         -> Warning: Could not remove checkpoint file: {e}")
+        
+        # If not complete, try to load checkpoint
+        if not unwrapping_complete:
+            checkpoint_loaded = False
+            if os.path.exists(checkpoint_file):
+                try:
+                    checkpoint_data = sio.loadmat(checkpoint_file, squeeze_me=True)
+                    # Validate checkpoint data
+                    if ('ph_uw_all' in checkpoint_data and 'n_ps' in checkpoint_data and 
+                        'n_ifg' in checkpoint_data and 'start_ifg' in checkpoint_data):
+                        checkpoint_n_ps = int(checkpoint_data['n_ps'])
+                        checkpoint_n_ifg = int(checkpoint_data['n_ifg'])
+                        checkpoint_start_ifg = int(checkpoint_data['start_ifg'])
+                        
+                        # Verify dimensions match
+                        if checkpoint_n_ps == n_ps and checkpoint_n_ifg == n_ifg:
+                            ph_uw_all = checkpoint_data['ph_uw_all'].astype(np.float32)
+                            if 'rms_residuals' in checkpoint_data:
+                                rms_data = checkpoint_data['rms_residuals']
+                                # Handle different formats (list, array, etc.)
+                                if isinstance(rms_data, np.ndarray):
+                                    if rms_data.dtype.names:  # Structured array
+                                        rms_residuals = [(str(row[0]), float(row[1])) for row in rms_data]
+                                    else:
+                                        rms_residuals = rms_data.tolist()
+                                elif isinstance(rms_data, list):
+                                    rms_residuals = rms_data
+                                else:
+                                    rms_residuals = []
+                            else:
+                                rms_residuals = []
+                            start_ifg = checkpoint_start_ifg
+                            checkpoint_loaded = True
+                            print(f"         -> Loaded unwrapping checkpoint (resuming from IFG {start_ifg}/{n_ifg})")
+                        else:
+                            print(f"         -> Warning: Checkpoint dimensions mismatch (PS: {checkpoint_n_ps} vs {n_ps}, IFG: {checkpoint_n_ifg} vs {n_ifg}), starting fresh...")
+                    else:
+                        print(f"         -> Warning: Checkpoint file missing required fields, starting fresh...")
+                except Exception as e:
+                    print(f"         -> Warning: Failed to load checkpoint ({e}), starting fresh...")
+            
+            # Initialize arrays if checkpoint not loaded
+            if not checkpoint_loaded:
+                ph_uw_all = np.zeros((n_ps, n_ifg), dtype=np.float32)
+                rms_residuals = []
+                start_ifg = 0
+        
+        # Process each interferogram (only if not complete)
+        if not unwrapping_complete:
+            for i in tqdm(range(start_ifg, n_ifg), desc="            Unwrapping IFGs", initial=start_ifg, total=n_ifg):
+                ifg_id = days[i] if i < len(days) else f"IFG_{i}"
                 
-            except Exception as e:
-                print(f"            Error unwrapping IFG {i}: {e}")
-                ph_uw_all[:, i] = 0.0
-                rms_residuals.append((ifg_id, np.nan))
+                # Extract gridded phase for this IFG using Z mapping (same as _uw_stat_costs)
+                # ph[Z, i] maps PS points to grid positions, then reshape to grid
+                ifgw = ph[Z, i].reshape(nrow, ncol)
+                grid_phase = np.angle(ifgw)
+                grid_phase[~nzix] = np.nan
+                
+                # --- BU Plot (Wrapped) ---
+                try:
+                    # Map grid phase to PS points for plotting using grid_ij
+                    row_idx_ps = (grid_ij[:, 0] - 1).astype(int)
+                    col_idx_ps = (grid_ij[:, 1] - 1).astype(int)
+                    valid_plot = (row_idx_ps >= 0) & (row_idx_ps < nrow) & (col_idx_ps >= 0) & (col_idx_ps < ncol)
+                    
+                    if valid_plot.any():
+                        ps_phase_wrapped = grid_phase[row_idx_ps[valid_plot], col_idx_ps[valid_plot]]
+                        valid_plot_final = valid_plot.copy()
+                        valid_plot_final[valid_plot] = ~np.isnan(ps_phase_wrapped)
+                        
+                        plt.figure(figsize=(16, 9))
+                        plt.scatter(lons_plot[valid_plot_final], lats_plot[valid_plot_final], 
+                                   c=ps_phase_wrapped[~np.isnan(ps_phase_wrapped)], cmap='jet', s=1, 
+                                   vmin=-np.pi, vmax=np.pi)
+                        plt.colorbar(label='Phase (rad)')
+                        plt.xlabel('Longitude/X'); plt.ylabel('Latitude/Y')
+                        plt.title(f'[BU] {ifg_id} (IRLS)')
+                        plt.grid(True)
+                        plt.tight_layout()
+                        plt.savefig(os.path.join(img_dir, f'6_{ifg_id}_bu_irls.png'), dpi=150, bbox_inches='tight')
+                        plt.close()
+                except Exception as e:
+                    print(f"            Warning: Could not save BU plot for {ifg_id}: {e}")
+                
+                # Unwrap using IRLS
+                try:
+                    unwrapped_grid, rms_residual = StaMPSStep._irls_unwrap_2d(grid_phase, debug=False)
+                    rms_residuals.append((ifg_id, rms_residual))
+                    
+                    # Link Components
+                    if link_components:
+                        unwrapped_grid = StaMPSStep._link_components_2d(unwrapped_grid)
+                    
+                    # Map unwrapped grid back to PS points using grid_ij
+                    # grid_ij contains (row, col) grid positions for each PS point
+                    row_idx_ps = (grid_ij[:, 0] - 1).astype(int)  # Convert to 0-based indexing
+                    col_idx_ps = (grid_ij[:, 1] - 1).astype(int)
+                    
+                    # Extract unwrapped phase at PS point grid positions
+                    valid_mask = (row_idx_ps >= 0) & (row_idx_ps < nrow) & (col_idx_ps >= 0) & (col_idx_ps < ncol)
+                    
+                    if valid_mask.any():
+                        ps_unwrapped = unwrapped_grid[row_idx_ps[valid_mask], col_idx_ps[valid_mask]]
+                        
+                        # Integer cycle correction using original wrapped phase at PS points
+                        # Use grid_phase we already computed instead of re-indexing ph
+                        ps_wrapped = grid_phase[row_idx_ps[valid_mask], col_idx_ps[valid_mask]]
+                        diff = ps_unwrapped - ps_wrapped
+                        k = np.round(diff / (2 * np.pi))
+                        ps_unwrapped = ps_wrapped + k * 2 * np.pi
+                        
+                        # Store in output array
+                        ph_uw_all[valid_mask, i] = ps_unwrapped
+                    
+                    # Set invalid points to zero
+                    ph_uw_all[~valid_mask, i] = 0.0
+                    
+                    # --- AU Plot (Unwrapped) ---
+                    try:
+                        plt.figure(figsize=(16, 9))
+                        # Plot using the stored ph_uw_all values
+                        valid_plot = ph_uw_all[:, i] != 0.0
+                        plt.scatter(lons_plot[valid_plot], lats_plot[valid_plot], 
+                                   c=ph_uw_all[valid_plot, i], cmap='jet', s=1)
+                        plt.colorbar(label='Unwrapped Phase (rad)')
+                        plt.xlabel('Longitude/X'); plt.ylabel('Latitude/Y')
+                        plt.title(f'[AU] {ifg_id} (IRLS)')
+                        plt.grid(True)
+                        plt.tight_layout()
+                        plt.savefig(os.path.join(img_dir, f'6_{ifg_id}_au_irls.png'), dpi=150, bbox_inches='tight')
+                        plt.close()
+                    except Exception as e:
+                        print(f"            Warning: Could not save AU plot for {ifg_id}: {e}")
+                    
+                except Exception as e:
+                    print(f"            Error unwrapping IFG {i}: {e}")
+                    ph_uw_all[:, i] = 0.0
+                    rms_residuals.append((ifg_id, np.nan))
+                
+                # Save checkpoint after each IFG (including errors)
+                try:
+                    sio.savemat(checkpoint_file, {
+                        'ph_uw_all': ph_uw_all,
+                        'rms_residuals': rms_residuals,
+                        'n_ps': n_ps,
+                        'n_ifg': n_ifg,
+                        'start_ifg': i + 1  # Next IFG to process
+                    }, do_compression=True)
+                except Exception as e:
+                    print(f"            Warning: Failed to save checkpoint: {e}")
         
         # Write RMS residual report to step6 folder
         step6_dir = os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, 'step6')
@@ -6130,6 +6288,47 @@ class StaMPSStep:
                 f.write("\nNo valid RMS residuals calculated.\n")
         
         print(f"         -> RMS residual report saved to: {rms_report_path}")
+        
+        # Save final output and remove checkpoint if unwrapping is complete
+        if not unwrapping_complete:
+            # Save final unwrapped phase (before temporal smoothing) to uw_phaseuw.mat
+            # This is the intermediate file that will be used by _ps_unwrap
+            try:
+                # Load lonlat from ps2 if available
+                try:
+                    lonlat = ps2['lonlat']
+                except:
+                    lonlat = np.column_stack([lons_plot, lats_plot])
+                
+                # Use the phase_hash computed earlier (or recompute if not available)
+                if 'phase_hash' not in locals() or phase_hash is None:
+                    import hashlib
+                    try:
+                        ph_sample = ph.flatten()[::max(1, ph.size // 10000)]
+                        phase_hash = hashlib.md5(ph_sample.tobytes()).hexdigest()
+                    except:
+                        phase_hash = ''
+                
+                sio.savemat(final_output_file, {
+                    'ph_uw': ph_uw_all,
+                    'msd': np.zeros((n_ifg, 1)),
+                    'lonlat': lonlat,
+                    'rms_residuals': rms_residuals,
+                    'unwrapping_complete': True,
+                    'phase_hash': phase_hash if phase_hash else ''
+                }, do_compression=True)
+                
+                # Remove checkpoint file since unwrapping is complete
+                if os.path.exists(checkpoint_file):
+                    try:
+                        os.remove(checkpoint_file)
+                        print(f"         -> Removed checkpoint file (unwrapping complete)")
+                    except Exception as e:
+                        print(f"         -> Warning: Could not remove checkpoint file: {e}")
+                
+                print(f"         -> Saved final unwrapped phase to: {final_output_file}")
+            except Exception as e:
+                print(f"         -> Warning: Failed to save final output: {e}")
         
         # Save original unwrapped phase BEFORE temporal smoothing
         # This will be used to create the corrected version with lambda=1.0
