@@ -5377,6 +5377,9 @@ class StaMPSStep:
             options['temporal_irls_lambda'] = 1.0  # Increased default for stronger smoothing
         if not 'temporal_irls_max_iter' in options:
             options['temporal_irls_max_iter'] = 20  # Increased for better convergence
+        else:
+            # Ensure it's an integer (might come from JSON as float)
+            options['temporal_irls_max_iter'] = int(options['temporal_irls_max_iter'])
         if not 'temporal_irls_tol' in options:
             options['temporal_irls_tol'] = 1e-4  # Tighter tolerance
 
@@ -6265,7 +6268,14 @@ class StaMPSStep:
                             # Update results
                             for i, ifg_id, ps_unwrapped_col, rms_residual in results:
                                 ph_uw_all[:, i] = ps_unwrapped_col
-                                rms_residuals.append((ifg_id, rms_residual))
+                                # Convert rms_residual to Python float to avoid type issues
+                                try:
+                                    rms_residual_float = float(rms_residual)
+                                    if np.isnan(rms_residual_float):
+                                        rms_residual_float = np.nan
+                                except (ValueError, TypeError):
+                                    rms_residual_float = np.nan
+                                rms_residuals.append((ifg_id, rms_residual_float))
                             
                             # Update progress bar
                             pbar.update(len(batch_indices))
@@ -6286,7 +6296,14 @@ class StaMPSStep:
                 for i in tqdm(range(start_ifg, n_ifg), desc="            Unwrapping IFGs", initial=start_ifg, total=n_ifg):
                     _, ifg_id, ps_unwrapped_col, rms_residual = process_single_ifg(i)
                     ph_uw_all[:, i] = ps_unwrapped_col
-                    rms_residuals.append((ifg_id, rms_residual))
+                    # Convert rms_residual to Python float to avoid type issues
+                    try:
+                        rms_residual_float = float(rms_residual)
+                        if np.isnan(rms_residual_float):
+                            rms_residual_float = np.nan
+                    except (ValueError, TypeError):
+                        rms_residual_float = np.nan
+                    rms_residuals.append((ifg_id, rms_residual_float))
                     
                     # Save checkpoint after each IFG
                     try:
@@ -6316,10 +6333,16 @@ class StaMPSStep:
             
             valid_residuals = []
             for ifg_id, rms_val in rms_residuals:
-                if not np.isnan(rms_val):
-                    valid_residuals.append(rms_val)
-                    f.write(f"{ifg_id:<30} {rms_val:<20.6e}\n")
-                else:
+                # Convert to float and check if NaN
+                try:
+                    rms_val_float = float(rms_val)
+                    if not np.isnan(rms_val_float):
+                        valid_residuals.append(rms_val_float)
+                        f.write(f"{ifg_id:<30} {rms_val_float:<20.6e}\n")
+                    else:
+                        f.write(f"{ifg_id:<30} {'NaN':<20}\n")
+                except (ValueError, TypeError):
+                    # If conversion fails, treat as NaN
                     f.write(f"{ifg_id:<30} {'NaN':<20}\n")
             
             f.write("-" * 60 + "\n")
@@ -6332,8 +6355,6 @@ class StaMPSStep:
                 f.write(f"  Std RMS Residual: {np.std(valid_residuals):.6e} rad\n")
             else:
                 f.write("\nNo valid RMS residuals calculated.\n")
-        
-        print(f"         -> RMS residual report saved to: {rms_report_path}")
         
         # Save final output and remove checkpoint if unwrapping is complete
         if not unwrapping_complete:
@@ -6368,11 +6389,8 @@ class StaMPSStep:
                 if os.path.exists(checkpoint_file):
                     try:
                         os.remove(checkpoint_file)
-                        print(f"         -> Removed checkpoint file (unwrapping complete)")
                     except Exception as e:
                         print(f"         -> Warning: Could not remove checkpoint file: {e}")
-                
-                print(f"         -> Saved final unwrapped phase to: {final_output_file}")
             except Exception as e:
                 print(f"         -> Warning: Failed to save final output: {e}")
         
@@ -6386,7 +6404,7 @@ class StaMPSStep:
         # but displacement fluctuates too much without revealing trends
         # Uses second-order differences to penalize rapid changes in slope
         temporal_irls_lambda = options.get('temporal_irls_lambda', 10.0)  # Increased default for stronger smoothing
-        temporal_irls_max_iter = options.get('temporal_irls_max_iter', 10)  # Reduced default for speed (was 20)
+        temporal_irls_max_iter = int(options.get('temporal_irls_max_iter', 10))  # Reduced default for speed (was 20)
         temporal_irls_tol = options.get('temporal_irls_tol', 1e-3)  # Relaxed for faster convergence (was 1e-4)
         temporal_irls_parallel = options.get('temporal_irls_parallel', True)  # Enable parallel processing by default
         
@@ -6644,7 +6662,7 @@ class StaMPSStep:
             'time_win': self.parms['unwrap_time_win'],
             'unwrap_method': self.parms['unwrap_method'],
             'temporal_irls_lambda': self.parms.get('temporal_irls_lambda', 1.0),
-            'temporal_irls_max_iter': self.parms.get('temporal_irls_max_iter', 20),
+            'temporal_irls_max_iter': int(self.parms.get('temporal_irls_max_iter', 20)),
             'temporal_irls_tol': self.parms.get('temporal_irls_tol', 1e-4),
             'grid_size': self.parms['unwrap_grid_size'],
             'prefilt_win': self.parms['unwrap_gold_n_win'],
@@ -7961,9 +7979,9 @@ def run_normal():
     parms.set('unwrap_gold_n_win', in_json['unwrap_gold_n_win'])
     parms.set('unwrap_spatial_cost_func_flag', "n")
     # Temporal IRLS smoothing options (mandatory for IRLS unwrapping)
-    parms.set('temporal_irls_lambda', in_json.get('temporal_irls_lambda', 10.0))
-    parms.set('temporal_irls_max_iter', in_json.get('temporal_irls_max_iter', 20))
-    parms.set('temporal_irls_tol', in_json.get('temporal_irls_tol', 0.0001))
+    parms.set('temporal_irls_lambda', in_json.get('temporal_irls_lambda', 1.0))
+    parms.set('temporal_irls_max_iter', int(in_json.get('temporal_irls_max_iter', 10)))
+    parms.set('temporal_irls_tol', in_json.get('temporal_irls_tol', 0.001))
     parms.set('scla_deramp', in_json['scla_deramp'])
     parms.set('scn_time_win', in_json['scn_time_win'])
     parms.save()
