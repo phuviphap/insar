@@ -4233,131 +4233,214 @@ class StaMPSStep:
         if options['la_flag'].lower() == 'y':
             print(f"         -> Estimating look angle error (elapsed time={round(time.perf_counter() - start_time)}s)")
             
-            bperp_range = np.amax(bperp) - np.amin(bperp)
-            ix = np.where(np.abs(np.diff(ifgday_ix, axis=1)) == 1)[0]
-            if len(ix) >= len(day) - 1:
-                print('         -> Single image sequential daisy chain of interferograms')
-                dph_sub = dph_space[:, ix]
-                bperp_sub = bperp[ix]
-                bperp_range_sub = np.amax(bperp_sub) - np.amin(bperp_sub)
-                n_trial_wraps = options['n_trial_wraps'] * (bperp_range_sub / bperp_range)
-            else:
-                ifgs_per_image = np.sum(np.abs(G), axis=0)
-                max_ifgs_per_image = np.amax(ifgs_per_image)
-                max_ix = np.argmax(ifgs_per_image)
-                if max_ifgs_per_image >= len(day) - 2:
-                    print('         -> Multiple image sequential daisy chain of interferograms')
-                    # Select interferograms using the chosen master image
-                    ix = G[:, max_ix] != 0
-                    gsub = G[ix, max_ix]
-                    sign_ix = -np.sign(gsub.astype(np.float32))
+            # Checkpoint file for edge reestimation results
+            step6_dir = os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, 'step6')
+            os.makedirs(step6_dir, exist_ok=True)
+            checkpoint_file = os.path.join(step6_dir, 'edge_reestimation_checkpoint.mat')
+            
+            # Try to load checkpoint
+            checkpoint_loaded = False
+            if os.path.exists(checkpoint_file):
+                try:
+                    checkpoint_data = sio.loadmat(checkpoint_file, squeeze_me=True)
+                    # Validate checkpoint data
+                    if ('K' in checkpoint_data and 'coh' in checkpoint_data and 
+                        'n_edge' in checkpoint_data and 'n_ifg' in checkpoint_data):
+                        checkpoint_n_edge = int(checkpoint_data['n_edge'])
+                        checkpoint_n_ifg = int(checkpoint_data['n_ifg'])
+                        
+                        # Check if subtr_tropo matches (critical for checkpoint validity)
+                        checkpoint_subtr_tropo = checkpoint_data.get('subtr_tropo', None)
+                        current_subtr_tropo = options.get("subtr_tropo", 'n')
+                        
+                        # Convert to string and normalize
+                        if isinstance(checkpoint_subtr_tropo, np.ndarray):
+                            checkpoint_subtr_tropo = checkpoint_subtr_tropo.item()
+                        if isinstance(checkpoint_subtr_tropo, str):
+                            checkpoint_subtr_tropo = checkpoint_subtr_tropo.lower()
+                        else:
+                            checkpoint_subtr_tropo = str(checkpoint_subtr_tropo).lower() if checkpoint_subtr_tropo is not None else None
+                        
+                        current_subtr_tropo = str(current_subtr_tropo).lower()
+                        
+                        # Verify dimensions match
+                        if (checkpoint_n_edge == ui['n_edge'] and checkpoint_n_ifg == n_ifg):
+                            # Check if subtr_tropo matches
+                            if checkpoint_subtr_tropo == current_subtr_tropo:
+                                K = checkpoint_data['K'].astype(np.float32)
+                                coh = checkpoint_data['coh'].astype(np.float32)
+                                
+                                # Ensure correct shape
+                                if K.shape == (ui['n_edge'],) and coh.shape == (ui['n_edge'],):
+                                    checkpoint_loaded = True
+                                    print(f"         -> Loaded edge reestimation checkpoint ({checkpoint_n_edge} edges, {n_ifg} IFGs, subtr_tropo={current_subtr_tropo})")
+                                else:
+                                    print(f"         -> Warning: Checkpoint shape mismatch, recomputing...")
+                            else:
+                                print(f"         -> Warning: Checkpoint subtr_tropo mismatch (checkpoint: {checkpoint_subtr_tropo}, current: {current_subtr_tropo}), recomputing...")
+                        else:
+                            print(f"         -> Warning: Checkpoint dimensions mismatch (edges: {checkpoint_n_edge} vs {ui['n_edge']}, IFGs: {checkpoint_n_ifg} vs {n_ifg}), recomputing...")
+                    else:
+                        print(f"         -> Warning: Checkpoint file missing required fields, recomputing...")
+                except Exception as e:
+                    print(f"         -> Warning: Failed to load checkpoint ({e}), recomputing...")
 
-                    dph_sub = dph_space[:, ix]  # dph for selected interferograms
-                    bperp_sub = bperp[ix].copy()
-
-                    # Flip bperp sign for negative direction
-                    bperp_sub[sign_ix == -1] = -bperp_sub[sign_ix == -1]
-
-                    # Add master bperp (0) at the end
-                    bperp_sub = np.concatenate([bperp_sub, [0]])
-
-                    # Flip dph sign by taking conjugate where needed
-                    sign_matrix = np.tile(sign_ix, (ui['n_edge'], 1))  # shape: (n_edge, num_selected_ifgs)
-                    dph_sub[sign_matrix == -1] = np.conj(dph_sub[sign_matrix == -1])
-
-                    # Add master interferogram with zero phase (mean magnitude)
-                    dph_sub = np.hstack([dph_sub, np.mean(np.abs(dph_sub), axis=1, keepdims=True)])
-
-                    # Get slave image indices relative to max_ix (master)
-                    slave_ix = np.sum(ifgday_ix[ix, :], axis=1) - max_ix
-                    slave_ix = slave_ix.astype(np.int32)
-                    day_sub = day[np.concatenate([slave_ix, [max_ix]])]
-                    sort_ix = np.argsort(day_sub, axis=0)
-                    day_sub = np.sort(day_sub, axis=0)
-
-                    # Sort by ascending day
-                    dph_sub = dph_sub[:, sort_ix]
-                    bperp_sub = bperp_sub[sort_ix]
-                    # Compute perpendicular baseline differences between sequential image pairs
-                    bperp_sub = np.diff(bperp_sub, axis=0)
+            # In the checkpoint saving section (around line 4395-4405):
+            # Save checkpoint
+            try:
+                current_subtr_tropo = options.get("subtr_tropo", 'n')
+                sio.savemat(checkpoint_file, {
+                    'K': K,
+                    'coh': coh,
+                    'n_edge': ui['n_edge'],
+                    'n_ifg': n_ifg,
+                    'subtr_tropo': current_subtr_tropo  # Save subtr_tropo value
+                }, do_compression=True)
+                print(f"         -> Saved edge reestimation checkpoint to {checkpoint_file} (subtr_tropo={current_subtr_tropo})")
+            except Exception as e:
+                print(f"         -> Warning: Failed to save checkpoint: {e}")
+            
+            # Process edges if checkpoint not loaded
+            if not checkpoint_loaded:
+                bperp_range = np.amax(bperp) - np.amin(bperp)
+                ix = np.where(np.abs(np.diff(ifgday_ix, axis=1)) == 1)[0]
+                if len(ix) >= len(day) - 1:
+                    print('         -> Single image sequential daisy chain of interferograms')
+                    dph_sub = dph_space[:, ix]
+                    bperp_sub = bperp[ix]
                     bperp_range_sub = np.amax(bperp_sub) - np.amin(bperp_sub)
                     n_trial_wraps = options['n_trial_wraps'] * (bperp_range_sub / bperp_range)
-                    n_sub = len(day_sub)
+                else:
+                    ifgs_per_image = np.sum(np.abs(G), axis=0)
+                    max_ifgs_per_image = np.amax(ifgs_per_image)
+                    max_ix = np.argmax(ifgs_per_image)
+                    if max_ifgs_per_image >= len(day) - 2:
+                        print('         -> Multiple image sequential daisy chain of interferograms')
+                        # Select interferograms using the chosen master image
+                        ix = G[:, max_ix] != 0
+                        gsub = G[ix, max_ix]
+                        sign_ix = -np.sign(gsub.astype(np.float32))
 
-                    # Sequential phase differences between adjacent acquisitions
-                    dph_sub = dph_sub[:, 1:] * np.conj(dph_sub[:, :-1])
+                        dph_sub = dph_space[:, ix]  # dph for selected interferograms
+                        bperp_sub = bperp[ix].copy()
 
-                    # Normalize to unit magnitude
-                    with np.errstate(divide='ignore', invalid='ignore'):
-                        dph_sub /= np.abs(dph_sub)
+                        # Flip bperp sign for negative direction
+                        bperp_sub[sign_ix == -1] = -bperp_sub[sign_ix == -1]
+
+                        # Add master bperp (0) at the end
+                        bperp_sub = np.concatenate([bperp_sub, [0]])
+
+                        # Flip dph sign by taking conjugate where needed
+                        sign_matrix = np.tile(sign_ix, (ui['n_edge'], 1))  # shape: (n_edge, num_selected_ifgs)
+                        dph_sub[sign_matrix == -1] = np.conj(dph_sub[sign_matrix == -1])
+
+                        # Add master interferogram with zero phase (mean magnitude)
+                        dph_sub = np.hstack([dph_sub, np.mean(np.abs(dph_sub), axis=1, keepdims=True)])
+
+                        # Get slave image indices relative to max_ix (master)
+                        slave_ix = np.sum(ifgday_ix[ix, :], axis=1) - max_ix
+                        slave_ix = slave_ix.astype(np.int32)
+                        day_sub = day[np.concatenate([slave_ix, [max_ix]])]
+                        sort_ix = np.argsort(day_sub, axis=0)
+                        day_sub = np.sort(day_sub, axis=0)
+
+                        # Sort by ascending day
+                        dph_sub = dph_sub[:, sort_ix]
+                        bperp_sub = bperp_sub[sort_ix]
+                        # Compute perpendicular baseline differences between sequential image pairs
+                        bperp_sub = np.diff(bperp_sub, axis=0)
+                        bperp_range_sub = np.amax(bperp_sub) - np.amin(bperp_sub)
+                        n_trial_wraps = options['n_trial_wraps'] * (bperp_range_sub / bperp_range)
+                        n_sub = len(day_sub)
+
+                        # Sequential phase differences between adjacent acquisitions
+                        dph_sub = dph_sub[:, 1:] * np.conj(dph_sub[:, :-1])
+
+                        # Normalize to unit magnitude
+                        with np.errstate(divide='ignore', invalid='ignore'):
+                            dph_sub /= np.abs(dph_sub)
+                    else:
+                        dph_sub = dph_space
+                        bperp_sub = bperp
+                        bperp_range_sub = bperp_range
+                        
+                trial_mult = np.arange(-int(np.ceil(8 * n_trial_wraps).item()), int(np.ceil(8 * n_trial_wraps).item()))
+                n_trials = len(trial_mult)
+                trial_phase = bperp_sub / bperp_range_sub * np.pi / 4
+                trial_phase_mat = np.exp(-1j * trial_phase[:, np.newaxis] * trial_mult[np.newaxis, :])
+                K = np.zeros(ui['n_edge'], dtype=np.float32)
+                coh = np.zeros(ui['n_edge'], dtype=np.float32)
+                
+                # Parallel processing function for edge estimation
+                def _process_edge(i):
+                    cpxphase = dph_sub[i, :].reshape(-1, 1)
+                    cpxphase_mat = np.tile(cpxphase, (1, n_trials))
+                    phaser = trial_phase_mat * cpxphase_mat
+                    phaser_sum = np.sum(phaser, axis=0)
+                    coh_trial = np.abs(phaser_sum) / np.sum(np.abs(cpxphase))
+                    coh_max_ix = np.argmax(coh_trial)
+                    coh_max = coh_trial[coh_max_ix]
+                    falling_ix = np.where(np.diff(coh_trial[:coh_max_ix]) < 0)[0]
+                    if falling_ix.shape[0] > 0:
+                        peak_start_ix = falling_ix[-1] + 1
+                    else:
+                        peak_start_ix = 0
+                    rising_ix = np.where(np.diff(coh_trial[coh_max_ix:]) > 0)[0]
+                    if rising_ix.shape[0] > 0:
+                        peak_end_ix = rising_ix[0] + coh_max_ix-1
+                    else:
+                        peak_end_ix = n_trials
+                    coh_trial[peak_start_ix:peak_end_ix + 1] = 0
+                    if coh_max - np.amax(coh_trial) > 0.1:
+                        K0 = np.pi / 4 / bperp_range_sub * trial_mult[coh_max_ix]
+                        resphase = cpxphase.ravel() * np.exp(-1j * (K0 * bperp_sub))
+                        offset_phase = np.sum(resphase)
+                        resphase = np.angle(resphase * np.conj(offset_phase))
+                        weighting = np.abs(cpxphase).ravel()
+                        mopt = np.linalg.lstsq((weighting * bperp_sub).reshape(-1, 1), weighting * resphase, rcond=None)[0]
+                        K_val = K0 + mopt.item()
+                        phase_residual = cpxphase.ravel() * np.exp(-1j * (K_val * bperp_sub))
+                        mean_phase_residual = np.sum(phase_residual)
+                        coh_val = np.abs(mean_phase_residual) / np.sum(np.abs(phase_residual))
+                        return i, K_val, coh_val
+                    else:
+                        return i, 0.0, 0.0
+                
+                # Parallel execution
+                max_workers = self.clap_parallel_workers
+                if not max_workers or max_workers < 1:
+                    max_workers = os.cpu_count() or 1
+                max_workers = min(int(max_workers), ui['n_edge'])
+                
+                if max_workers > 1 and ui['n_edge'] > 1:
+                    with ThreadPoolExecutor(max_workers=max_workers) as executor:
+                        futures = {executor.submit(_process_edge, i): i for i in range(ui['n_edge'])}
+                        for future in tqdm(as_completed(futures), total=ui['n_edge'], desc='         -> Reestimating edges info', unit="edges"):
+                            i, K_val, coh_val = future.result()
+                            K[i] = K_val
+                            coh[i] = coh_val
                 else:
-                    dph_sub = dph_space
-                    bperp_sub = bperp
-                    bperp_range_sub = bperp_range
-                    
-            trial_mult = np.arange(-int(np.ceil(8 * n_trial_wraps).item()), int(np.ceil(8 * n_trial_wraps).item()))
-            n_trials = len(trial_mult)
-            trial_phase = bperp_sub / bperp_range_sub * np.pi / 4
-            trial_phase_mat = np.exp(-1j * trial_phase[:, np.newaxis] * trial_mult[np.newaxis, :])
-            K = np.zeros(ui['n_edge'], dtype=np.float32)
-            coh = np.zeros(ui['n_edge'], dtype=np.float32)
-            
-            # Parallel processing function for edge estimation
-            def _process_edge(i):
-                cpxphase = dph_sub[i, :].reshape(-1, 1)
-                cpxphase_mat = np.tile(cpxphase, (1, n_trials))
-                phaser = trial_phase_mat * cpxphase_mat
-                phaser_sum = np.sum(phaser, axis=0)
-                coh_trial = np.abs(phaser_sum) / np.sum(np.abs(cpxphase))
-                coh_max_ix = np.argmax(coh_trial)
-                coh_max = coh_trial[coh_max_ix]
-                falling_ix = np.where(np.diff(coh_trial[:coh_max_ix]) < 0)[0]
-                if falling_ix.shape[0] > 0:
-                    peak_start_ix = falling_ix[-1] + 1
-                else:
-                    peak_start_ix = 0
-                rising_ix = np.where(np.diff(coh_trial[coh_max_ix:]) > 0)[0]
-                if rising_ix.shape[0] > 0:
-                    peak_end_ix = rising_ix[0] + coh_max_ix-1
-                else:
-                    peak_end_ix = n_trials
-                coh_trial[peak_start_ix:peak_end_ix + 1] = 0
-                if coh_max - np.amax(coh_trial) > 0.1:
-                    K0 = np.pi / 4 / bperp_range_sub * trial_mult[coh_max_ix]
-                    resphase = cpxphase.ravel() * np.exp(-1j * (K0 * bperp_sub))
-                    offset_phase = np.sum(resphase)
-                    resphase = np.angle(resphase * np.conj(offset_phase))
-                    weighting = np.abs(cpxphase).ravel()
-                    mopt = np.linalg.lstsq((weighting * bperp_sub).reshape(-1, 1), weighting * resphase, rcond=None)[0]
-                    K_val = K0 + mopt.item()
-                    phase_residual = cpxphase.ravel() * np.exp(-1j * (K_val * bperp_sub))
-                    mean_phase_residual = np.sum(phase_residual)
-                    coh_val = np.abs(mean_phase_residual) / np.sum(np.abs(phase_residual))
-                    return i, K_val, coh_val
-                else:
-                    return i, 0.0, 0.0
-            
-            # Parallel execution
-            max_workers = self.clap_parallel_workers
-            if not max_workers or max_workers < 1:
-                max_workers = os.cpu_count() or 1
-            max_workers = min(int(max_workers), ui['n_edge'])
-            
-            if max_workers > 1 and ui['n_edge'] > 1:
-                with ThreadPoolExecutor(max_workers=max_workers) as executor:
-                    futures = {executor.submit(_process_edge, i): i for i in range(ui['n_edge'])}
-                    for future in tqdm(as_completed(futures), total=ui['n_edge'], desc='         -> Reestimating edges info', unit="edges"):
-                        i, K_val, coh_val = future.result()
+                    for i in tqdm(range(ui['n_edge']), desc='         -> Reestimating edges info', unit="edges"):
+                        _, K_val, coh_val = _process_edge(i)
                         K[i] = K_val
                         coh[i] = coh_val
-            else:
-                for i in tqdm(range(ui['n_edge']), desc='         -> Reestimating edges info', unit="edges"):
-                    _, K_val, coh_val = _process_edge(i)
-                    K[i] = K_val
-                    coh[i] = coh_val
-                    
-            del trial_phase_mat
-            del dph_sub
+                
+                # Save checkpoint
+                try:
+                    sio.savemat(checkpoint_file, {
+                        'K': K,
+                        'coh': coh,
+                        'n_edge': ui['n_edge'],
+                        'n_ifg': n_ifg
+                    }, do_compression=True)
+                    print(f"         -> Saved edge reestimation checkpoint to {checkpoint_file}")
+                except Exception as e:
+                    print(f"         -> Warning: Failed to save checkpoint: {e}")
+                
+                del trial_phase_mat
+                del dph_sub
+            
+            # Apply coherence threshold (even if loaded from checkpoint)
             K[coh < 0.31] = 0
             dph_space = dph_space * np.exp(-1j * np.outer(K, bperp.T))
             if predef_flag:
@@ -4622,23 +4705,61 @@ class StaMPSStep:
                 ifreq_ij = np.full((n_ps, n_ifg), np.nan, dtype=np.float32)
                 jfreq_ij = np.full((n_ps, n_ifg), np.nan, dtype=np.float32)
                 uw = sio.loadmat(f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/step6/uw_grid.mat')
+                Z = ui['Z']  # Grid to PS mapping matrix
+                
+                # Pre-compute valid mask and Z indices for faster indexing
+                valid_mask = (Z >= 0) & (Z < uw['ph'].shape[0])
+                Z_valid = Z[valid_mask]  # Flattened valid Z indices
+                valid_mask_flat = valid_mask.flatten()
+                
+                # Pre-extract phase angles for all IFGs (vectorized)
+                ph_angle = np.angle(uw['ph'])  # Shape: (n_ps, n_ifg)
 
                 # Parallel processing function for gradient calculation
                 def _process_gradient(i):
-                    ifgw = np.zeros((nrow, ncol))
-                    ifgw[nzix] = uw['ph'][:, i]
+                    # Map PS point phase data to grid using Z mapping (optimized)
+                    # Use pre-computed valid mask and pre-extracted phase angles
+                    ifgw = np.zeros((nrow, ncol), dtype=np.float32)
+                    # Direct assignment using pre-computed indices (much faster)
+                    ifgw.flat[valid_mask_flat] = ph_angle[Z_valid, i]
+                    # Set invalid grid positions to zero
+                    ifgw[~nzix] = 0.0
+                    
                     ifreq, jfreq, grad_ij, Hmag = self._gradient_filt(ifgw, options['prefilt_win'])
 
                     ifreq_result = np.full(n_ps, np.nan, dtype=np.float32)
                     jfreq_result = np.full(n_ps, np.nan, dtype=np.float32)
 
-                    ix = ~np.isnan(ifreq) & (Hmag / (np.abs(ifreq) + 1) > 3)
-                    if np.sum(ix) > 2:
-                        ifreq_result = griddata((grad_ij[ix, 1], grad_ij[ix, 0]), ifreq[ix], (ij[:, 1], ij[:, 0]), method='linear')
+                    # Optimize griddata calls by checking validity first
+                    ix_ifreq = ~np.isnan(ifreq) & (Hmag / (np.abs(ifreq) + 1) > 3)
+                    if np.sum(ix_ifreq) > 2:
+                        # Use 'nearest' method for speed if few valid points, otherwise 'linear'
+                        if np.sum(ix_ifreq) < 100:
+                            method_ifreq = 'nearest'
+                        else:
+                            method_ifreq = 'linear'
+                        ifreq_result = griddata(
+                            (grad_ij[ix_ifreq, 1], grad_ij[ix_ifreq, 0]), 
+                            ifreq[ix_ifreq], 
+                            (ij[:, 1], ij[:, 0]), 
+                            method=method_ifreq,
+                            fill_value=np.nan
+                        )
 
-                    ix = ~np.isnan(jfreq) & (Hmag / (np.abs(jfreq) + 1) > 3)
-                    if np.sum(ix) > 2:
-                        jfreq_result = griddata((grad_ij[ix, 1], grad_ij[ix, 0]), jfreq[ix], (ij[:, 1], ij[:, 0]), method='linear')
+                    ix_jfreq = ~np.isnan(jfreq) & (Hmag / (np.abs(jfreq) + 1) > 3)
+                    if np.sum(ix_jfreq) > 2:
+                        # Use 'nearest' method for speed if few valid points, otherwise 'linear'
+                        if np.sum(ix_jfreq) < 100:
+                            method_jfreq = 'nearest'
+                        else:
+                            method_jfreq = 'linear'
+                        jfreq_result = griddata(
+                            (grad_ij[ix_jfreq, 1], grad_ij[ix_jfreq, 0]), 
+                            jfreq[ix_jfreq], 
+                            (ij[:, 1], ij[:, 0]), 
+                            method=method_jfreq,
+                            fill_value=np.nan
+                        )
 
                     return i, ifreq_result, jfreq_result
 
@@ -4661,21 +4782,38 @@ class StaMPSStep:
                         ifreq_ij[:, i] = ifreq_result
                         jfreq_ij[:, i] = jfreq_result
 
-                del uw
+                del uw, ph_angle, Z_valid, valid_mask_flat
 
                 spread2 = np.zeros_like(spread, dtype=np.float32)
                 dph_smooth_uw2 = np.full((ui['n_edge'], n_ifg), np.nan, dtype=np.float32)
 
                 print(f"         -> Smoothing using local phase gradients (elapsed time={round(time.time() - start_time)}s)")
 
-                for i in range(ui['n_edge']):
-                    nodes_ix = ui['edgs'][i, 1:3]
-                    ifreq_edge = np.nanmean(ifreq_ij[nodes_ix, :], axis=0)
-                    jfreq_edge = np.nanmean(jfreq_ij[nodes_ix, :], axis=0)
-                    diff_i = np.diff(ij[nodes_ix, 0])
-                    diff_j = np.diff(ij[nodes_ix, 1])
-                    dph_smooth_uw2[i, :] = diff_i * ifreq_edge + diff_j * jfreq_edge
-                    spread2[i, :] = np.diff(ifreq_ij[nodes_ix, :], axis=0) + np.diff(jfreq_ij[nodes_ix, :], axis=0)
+                # Vectorize edge processing loop for better performance
+                edges = ui['edgs'][:, 1:3].astype(int)  # Shape: (n_edge, 2)
+                nodes_ix_0 = edges[:, 0]  # First node indices
+                nodes_ix_1 = edges[:, 1]  # Second node indices
+                
+                # Compute differences vectorized (for spatial coordinates)
+                diff_i = ij[nodes_ix_1, 0] - ij[nodes_ix_0, 0]  # Shape: (n_edge,)
+                diff_j = ij[nodes_ix_1, 1] - ij[nodes_ix_0, 1]  # Shape: (n_edge,)
+                
+                # Vectorized computation: mean of frequency gradients for each edge
+                # Stack the two node frequencies: shape (n_edge, 2, n_ifg)
+                ifreq_nodes = np.stack([ifreq_ij[nodes_ix_0, :], ifreq_ij[nodes_ix_1, :]], axis=1)
+                jfreq_nodes = np.stack([jfreq_ij[nodes_ix_0, :], jfreq_ij[nodes_ix_1, :]], axis=1)
+                
+                # Compute mean along node dimension: shape (n_edge, n_ifg)
+                ifreq_edge = np.nanmean(ifreq_nodes, axis=1)
+                jfreq_edge = np.nanmean(jfreq_nodes, axis=1)
+                
+                # Vectorized computation for all edges and IFGs
+                dph_smooth_uw2 = (diff_i[:, np.newaxis] * ifreq_edge + 
+                                 diff_j[:, np.newaxis] * jfreq_edge)
+                
+                # Compute spread vectorized: difference between nodes for each edge
+                spread2 = (ifreq_ij[nodes_ix_1, :] - ifreq_ij[nodes_ix_0, :] + 
+                          jfreq_ij[nodes_ix_1, :] - jfreq_ij[nodes_ix_0, :])
 
                 print(f"         -> Choosing between time and phase gradient smoothing (elapsed time={round(time.time() - start_time)}s)")
 
@@ -5176,7 +5314,7 @@ class StaMPSStep:
         else:
             single_master_flag = True
             
-        valid_options = ['la_flag', 'scf_flag', 'master_day', 'grid_size', 'prefilt_win', 'time_win', 'unwrap_method', 'goldfilt_flag', 'lowfilt_flag', 'gold_alpha', 'n_trial_wraps', 'temp', 'n_temp_wraps', 'max_bperp_for_temp_est', 'variance', 'ph_uw_predef']
+        valid_options = ['la_flag', 'scf_flag', 'master_day', 'grid_size', 'prefilt_win', 'time_win', 'unwrap_method', 'temporal_irls_lambda', 'temporal_irls_max_iter', 'temporal_irls_tol', 'goldfilt_flag', 'lowfilt_flag', 'gold_alpha', 'n_trial_wraps', 'temp', 'n_temp_wraps', 'max_bperp_for_temp_est', 'variance', 'ph_uw_predef']
         invalid_options = set(options.keys()) - set(valid_options)
         if len(invalid_options) > 0:
             raise ValueError(f"Invalid options: {invalid_options}")
@@ -5233,6 +5371,14 @@ class StaMPSStep:
             options['variance'] = np.zeros_like(ph_w, dtype=float)
         if not 'ph_uw_predef' in options:
             options['ph_uw_predef'] = np.array([])
+        
+        # Temporal IRLS smoothing options (mandatory for IRLS unwrapping)
+        if not 'temporal_irls_lambda' in options:
+            options['temporal_irls_lambda'] = 1.0  # Increased default for stronger smoothing
+        if not 'temporal_irls_max_iter' in options:
+            options['temporal_irls_max_iter'] = 20  # Increased for better convergence
+        if not 'temporal_irls_tol' in options:
+            options['temporal_irls_tol'] = 1e-4  # Tighter tolerance
 
         if xy.shape[1] == 2:
             xy[:, 1:3] = xy[:, 0:2]
@@ -5676,6 +5822,136 @@ class StaMPSStep:
             
         return phase
 
+    @staticmethod
+    def _temporal_irls_phase(ph_ts, valid_mask, max_iter=10, tol=1e-3, lambda_reg=1.0, epsilon=1e-6):
+        """
+        Apply temporal IRLS smoothing on phase time series.
+        
+        Conceptually: Smooths displacement (phase represents displacement)
+        Implementation: Works directly on phase values
+        
+        Minimizes: ||ph - ph_smooth||^2 + lambda_reg * ||D2 * ph_smooth||_1
+        where D2 is second-order difference matrix (temporal acceleration)
+        This penalizes rapid changes in the rate of change, revealing trends better.
+        
+        Parameters:
+        - ph_ts: phase time series (1D array, shape: n_ifg)
+        - valid_mask: boolean mask for valid time points
+        - max_iter: maximum IRLS iterations
+        - tol: convergence tolerance (relative)
+        - lambda_reg: regularization parameter (controls smoothing strength)
+        - epsilon: small value to avoid division by zero in weights
+        
+        Returns:
+        - ph_smooth: smoothed phase time series (same shape as ph_ts)
+        """
+        import numpy as np
+        from scipy import sparse
+        from scipy.sparse.linalg import spsolve
+        
+        ph_smooth = ph_ts.copy()
+        
+        # Extract valid phase values
+        valid_indices = np.where(valid_mask)[0]
+        n_valid = len(valid_indices)
+        
+        if n_valid < 3:
+            # Not enough points for smoothing
+            return ph_smooth
+        
+        ph_valid = ph_ts[valid_indices].astype(np.float64)
+        
+        # Use second-order difference matrix for better trend smoothing
+        # D2 is (n_valid-2) x n_valid matrix
+        # D2[i, i] = 1, D2[i, i+1] = -2, D2[i, i+2] = 1
+        # Represents: diff2[i] = ph[i+2] - 2*ph[i+1] + ph[i] (acceleration)
+        # This penalizes rapid changes in slope, revealing trends better
+        if n_valid >= 3:
+            D2_rows = []
+            D2_cols = []
+            D2_data = []
+            for i in range(n_valid - 2):
+                D2_rows.append(i)
+                D2_cols.append(i)
+                D2_data.append(1.0)
+                D2_rows.append(i)
+                D2_cols.append(i + 1)
+                D2_data.append(-2.0)
+                D2_rows.append(i)
+                D2_cols.append(i + 2)
+                D2_data.append(1.0)
+            
+            D2 = sparse.csr_matrix((D2_data, (D2_rows, D2_cols)), shape=(n_valid - 2, n_valid))
+        else:
+            # Fallback to first-order if not enough points
+            D_rows = []
+            D_cols = []
+            D_data = []
+            for i in range(n_valid - 1):
+                D_rows.append(i)
+                D_cols.append(i)
+                D_data.append(-1.0)
+                D_rows.append(i)
+                D_cols.append(i + 1)
+                D_data.append(1.0)
+            D2 = sparse.csr_matrix((D_data, (D_rows, D_cols)), shape=(n_valid - 1, n_valid))
+        
+        # Initialize smoothed phase with a simple moving average for better starting point
+        # Use a small window to preserve trends
+        window = min(5, n_valid // 3)
+        if window >= 3:
+            ph_smooth_valid = np.convolve(ph_valid, np.ones(window)/window, mode='same')
+        else:
+            ph_smooth_valid = ph_valid.copy()
+        
+        # Identity matrix for valid points
+        I = sparse.eye(n_valid, format='csr', dtype=np.float64)
+        
+        # Scale lambda by the magnitude of the data for better adaptation
+        data_scale = np.std(ph_valid) if np.std(ph_valid) > 0 else 1.0
+        lambda_scaled = lambda_reg * data_scale
+        
+        # IRLS loop
+        for iteration in range(max_iter):
+            ph_smooth_old = ph_smooth_valid.copy()
+            
+            # Compute second-order differences (acceleration)
+            diff2 = D2 @ ph_smooth_valid
+            
+            # Update weights: w = 1 / (|diff2| + epsilon)
+            # This gives higher weight to smaller accelerations (smooth trends)
+            weights = 1.0 / (np.abs(diff2) + epsilon)
+            
+            # Build weighted system: A = I + lambda_scaled * D2^T * diag(w) * D2
+            W = sparse.diags(weights, format='csr', dtype=np.float64)
+            A = I + lambda_scaled * D2.T @ W @ D2
+            
+            # Add small regularization to diagonal to prevent singular matrices
+            A += sparse.eye(n_valid, format='csr', dtype=np.float64) * 1e-10
+            
+            # Solve: A @ ph_smooth = ph_valid
+            try:
+                ph_smooth_valid = spsolve(A, ph_valid)
+            except Exception as e:
+                # If solve fails, use previous iteration
+                break
+            
+            # Check convergence (relative to magnitude)
+            old_norm = np.linalg.norm(ph_smooth_old)
+            if old_norm > 0:
+                diff_norm = np.linalg.norm(ph_smooth_valid - ph_smooth_old) / old_norm
+                if diff_norm < tol:
+                    break
+            else:
+                # If old norm is zero, check absolute difference
+                if np.linalg.norm(ph_smooth_valid - ph_smooth_old) < tol:
+                    break
+        
+        # Map smoothed values back to full time series
+        ph_smooth[valid_indices] = ph_smooth_valid.astype(np.float32)
+        
+        return ph_smooth
+
     def _uw_irls(self, options={}):
         """
         Integration method for IRLS unwrapping in StaMPS flow.
@@ -5852,6 +6128,93 @@ class StaMPSStep:
         
         print(f"         -> RMS residual report saved to: {rms_report_path}")
         
+        # Save original unwrapped phase BEFORE temporal smoothing
+        # This will be used to create the corrected version with lambda=1.0
+        ph_uw_original = ph_uw_all.copy()
+        
+        # Temporal IRLS smoothing on phase (conceptually smooths displacement)
+        # MANDATORY for IRLS unwrapping - always applied
+        # This addresses the issue where IRLS unwrapping produces robust results
+        # but displacement fluctuates too much without revealing trends
+        # Uses second-order differences to penalize rapid changes in slope
+        temporal_irls_lambda = options.get('temporal_irls_lambda', 10.0)  # Increased default for stronger smoothing
+        temporal_irls_max_iter = options.get('temporal_irls_max_iter', 20)  # Increased for better convergence
+        temporal_irls_tol = options.get('temporal_irls_tol', 1e-4)  # Tighter tolerance
+        
+        print("         -> Applying temporal smoothing...")
+        smoothed_count = 0
+        for ps_idx in range(n_ps):
+            ph_ts = ph_uw_all[ps_idx, :]
+            valid = ph_ts != 0.0
+            
+            if np.sum(valid) >= 3:  # Need at least 3 points for smoothing
+                ph_smooth = StaMPSStep._temporal_irls_phase(
+                    ph_ts, valid,
+                    max_iter=temporal_irls_max_iter,
+                    tol=temporal_irls_tol,
+                    lambda_reg=temporal_irls_lambda
+                )
+                ph_uw_all[ps_idx, :] = ph_smooth
+                smoothed_count += 1
+        
+        if smoothed_count > 0:
+            print(f"            -> Applied temporal smoothing to {smoothed_count} PS points (lambda={temporal_irls_lambda}, max_iter={temporal_irls_max_iter})")
+        
+        # Create corrected version with lambda=1.0 for step7 (without APS/SCLA corrections)
+        # This is saved BEFORE any APS/SCLA corrections are added back in _ps_unwrap
+        # Apply lambda=1.0 smoothing to the ORIGINAL unwrapped phase (before lambda=10.0 smoothing)
+        print("         -> Creating corrected version with lambda=1.0 for step7...")
+        ph_uw_corrected = np.zeros_like(ph_uw_original)
+        corrected_count = 0
+        corrected_lambda = 1.0  # Use lambda=1.0 as requested
+        
+        for ps_idx in range(n_ps):
+            ph_ts = ph_uw_original[ps_idx, :]
+            valid = ph_ts != 0.0
+            
+            if np.sum(valid) >= 3:
+                ph_smooth_corrected = StaMPSStep._temporal_irls_phase(
+                    ph_ts, valid,
+                    max_iter=temporal_irls_max_iter,
+                    tol=temporal_irls_tol,
+                    lambda_reg=corrected_lambda
+                )
+                ph_uw_corrected[ps_idx, :] = ph_smooth_corrected
+                corrected_count += 1
+        
+        if corrected_count > 0:
+            print(f"            -> Created corrected version for {corrected_count} PS points (lambda={corrected_lambda})")
+            
+            # Save corrected version to uw_phaseuw_corrected.mat
+            # This file will be used in step7 instead of uw_phaseuw.mat
+            # Note: This is saved BEFORE APS/SCLA corrections are added back
+            corrected_filename = os.path.join(
+                self.config["processing_parameters"]["current_result"], 
+                self.patch_dir, 
+                'step6/uw_phaseuw_corrected.mat'
+            )
+            
+            # Load lonlat from existing uw_phaseuw.mat if it exists, otherwise use ps2 lonlat
+            try:
+                uuw_existing = sio.loadmat(os.path.join(
+                    self.config["processing_parameters"]["current_result"], 
+                    self.patch_dir, 
+                    'step6/uw_phaseuw.mat'
+                ))
+                lonlat = uuw_existing['lonlat']
+            except:
+                # If uw_phaseuw.mat doesn't exist yet, use ps2 lonlat
+                lonlat = ps2['lonlat']
+            
+            sio.savemat(corrected_filename, {
+                'ph_uw': ph_uw_corrected,
+                'msd': np.zeros((n_ifg, 1)),
+                'lonlat': lonlat,
+                'temporal_irls_lambda': corrected_lambda,
+                'temporal_irls_applied': True
+            })
+            print(f"            -> Saved corrected unwrapped phase to: {corrected_filename}")
+        
         return ph_uw_all, np.zeros((n_ifg, 1))
     
     def _ps_unwrap(self):
@@ -5964,6 +6327,9 @@ class StaMPSStep:
         options.update({
             'time_win': self.parms['unwrap_time_win'],
             'unwrap_method': self.parms['unwrap_method'],
+            'temporal_irls_lambda': self.parms.get('temporal_irls_lambda', 1.0),
+            'temporal_irls_max_iter': self.parms.get('temporal_irls_max_iter', 20),
+            'temporal_irls_tol': self.parms.get('temporal_irls_tol', 1e-4),
             'grid_size': self.parms['unwrap_grid_size'],
             'prefilt_win': self.parms['unwrap_gold_n_win'],
             'goldfilt_flag': self.parms['unwrap_prefilter_flag'],
@@ -5975,7 +6341,7 @@ class StaMPSStep:
         # Calculate max K
         max_topo_err = self.parms['max_topo_err']
         lambda_val = self.parms['lambda']
-        rho = 830000  # mean range - need only be approximately correct
+        rho = 831000  # mean range - need only be approximately correct
 
         if 'mean_incidence' in ps:
             inc_mean = ps['mean_incidence']
@@ -6437,12 +6803,27 @@ class StaMPSStep:
                 bperp = bperp[:ps['master_ix'], ps['master_ix']+1:]
             bp["bperp_mat"] = np.tile(bperp, (ps['n_ps'][0][0], 1))
 
-        uw = sio.loadmat(phuwname)
+        # Check if corrected version exists (with lambda=1.0 temporal smoothing)
+        corrected_phuwname = os.path.join(
+            self.config["processing_parameters"]["current_result"], 
+            self.patch_dir, 
+            'step6/uw_phaseuw_corrected.mat'
+        )
+        
+        use_corrected = os.path.exists(corrected_phuwname)
+        if use_corrected:
+            print('         -> Using corrected unwrapped phase (lambda=1.0 temporal smoothing)...')
+            uw = sio.loadmat(corrected_phuwname)
+        else:
+            uw = sio.loadmat(phuwname)
+        
         # Handle APS subtraction
         # Note: Step 6 subtracts APS before unwrapping (if subtr_tropo='y'), then adds it back after unwrapping
         # So the saved unwrapped phase file doesn't have APS correction, and step 7 should subtract it
         # This ensures APS is subtracted exactly once (in step 7), avoiding double subtraction
-        if subtr_tropo == 'y':
+        # However, the corrected version (uw_phaseuw_corrected.mat) should NOT have APS corrections
+        # So we skip APS subtraction for the corrected version
+        if subtr_tropo == 'y' and not use_corrected:
             if os.path.exists(apsname):
                 # Check if old APS file exists - this indicates APS might have been subtracted before
                 if os.path.exists(apsname_old):
@@ -6458,6 +6839,7 @@ class StaMPSStep:
         else:
             ph_ramp = np.array([])
 
+        # Apply deramping (must-have for both normal and corrected versions)
         if self.parms['scla_deramp'] == 'y':
             ph_all, ph_ramp = self._ps_deramp(ps, uw["ph_uw"])
             uw["ph_uw"] = ph_all
@@ -6467,11 +6849,13 @@ class StaMPSStep:
         unwrap_ifg_index = np.setdiff1d(np.arange(ps['n_ifg'][0][0]), drop_ifg_index)
         unwrap_ifg_index = np.setdiff1d(unwrap_ifg_index, scla_drop_index)
 
-        if os.path.exists(apsname_old):
-            if subtr_tropo == 'y':
-                print(f"         -> You are removing atmosphere twice. Do not do this, either do:\n         use {apsname_old} with subtr_tropo='n'\n         remove {apsname_old} use subtr_tropo='y'\n")
-            aps = sio.loadmat(apsname_old)
-            uw["ph_uw"] = uw["ph_uw"] - aps["ph_aps_slave"]
+        # Skip old APS subtraction for corrected version (it should not have APS corrections)
+        if not use_corrected:
+            if os.path.exists(apsname_old):
+                if subtr_tropo == 'y':
+                    print(f"         -> You are removing atmosphere twice. Do not do this, either do:\n         use {apsname_old} with subtr_tropo='n'\n         remove {apsname_old} use subtr_tropo='y'\n")
+                aps = sio.loadmat(apsname_old)
+                uw["ph_uw"] = uw["ph_uw"] - aps["ph_aps_slave"]
 
             ref_ps = self._ps_setref()
             uw["ph_uw"] = uw["ph_uw"] - np.tile(np.nanmean(uw["ph_uw"][ref_ps,:], axis=0), (ps["n_ps"][0][0], 1))
@@ -7259,6 +7643,11 @@ def run_normal():
     parms.set('unwrap_grid_size', in_json['unwrap_grid_size'])
     parms.set('unwrap_time_win', in_json['unwrap_time_win'])
     parms.set('unwrap_gold_n_win', in_json['unwrap_gold_n_win'])
+    parms.set('unwrap_spatial_cost_func_flag', "n")
+    # Temporal IRLS smoothing options (mandatory for IRLS unwrapping)
+    parms.set('temporal_irls_lambda', in_json.get('temporal_irls_lambda', 10.0))
+    parms.set('temporal_irls_max_iter', in_json.get('temporal_irls_max_iter', 20))
+    parms.set('temporal_irls_tol', in_json.get('temporal_irls_tol', 0.0001))
     parms.set('scla_deramp', in_json['scla_deramp'])
     parms.set('scn_time_win', in_json['scn_time_win'])
     parms.save()
