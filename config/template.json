@@ -39,6 +39,7 @@
     "temporal_irls_max_iter": 10,
     "temporal_irls_tol": 0.001,
     "temporal_irls_parallel": true,
+    "unwrap_parallel": true,
     "scla_deramp": "y",
     "subtr_tropo": "n",
     "scn_time_win": 30

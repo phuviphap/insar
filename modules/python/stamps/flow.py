@@ -6152,18 +6152,22 @@ class StaMPSStep:
         
         # Process each interferogram (only if not complete)
         if not unwrapping_complete:
-            for i in tqdm(range(start_ifg, n_ifg), desc="            Unwrapping IFGs", initial=start_ifg, total=n_ifg):
+            # Helper function to process a single IFG (for parallelization)
+            def process_single_ifg(i):
+                """Process a single IFG - thread-safe function for parallel processing."""
+                import matplotlib
+                matplotlib.use('Agg')  # Use non-interactive backend for thread safety
+                import matplotlib.pyplot as plt
+                
                 ifg_id = days[i] if i < len(days) else f"IFG_{i}"
                 
-                # Extract gridded phase for this IFG using Z mapping (same as _uw_stat_costs)
-                # ph[Z, i] maps PS points to grid positions, then reshape to grid
+                # Extract gridded phase for this IFG using Z mapping
                 ifgw = ph[Z, i].reshape(nrow, ncol)
                 grid_phase = np.angle(ifgw)
                 grid_phase[~nzix] = np.nan
                 
                 # --- BU Plot (Wrapped) ---
                 try:
-                    # Map grid phase to PS points for plotting using grid_ij
                     row_idx_ps = (grid_ij[:, 0] - 1).astype(int)
                     col_idx_ps = (grid_ij[:, 1] - 1).astype(int)
                     valid_plot = (row_idx_ps >= 0) & (row_idx_ps < nrow) & (col_idx_ps >= 0) & (col_idx_ps < ncol)
@@ -6173,86 +6177,128 @@ class StaMPSStep:
                         valid_plot_final = valid_plot.copy()
                         valid_plot_final[valid_plot] = ~np.isnan(ps_phase_wrapped)
                         
-                        plt.figure(figsize=(16, 9))
-                        plt.scatter(lons_plot[valid_plot_final], lats_plot[valid_plot_final], 
-                                   c=ps_phase_wrapped[~np.isnan(ps_phase_wrapped)], cmap='jet', s=1, 
-                                   vmin=-np.pi, vmax=np.pi)
-                        plt.colorbar(label='Phase (rad)')
-                        plt.xlabel('Longitude/X'); plt.ylabel('Latitude/Y')
-                        plt.title(f'[BU] {ifg_id} (IRLS)')
-                        plt.grid(True)
+                        fig, ax = plt.subplots(figsize=(16, 9))
+                        scatter = ax.scatter(lons_plot[valid_plot_final], lats_plot[valid_plot_final], 
+                                           c=ps_phase_wrapped[~np.isnan(ps_phase_wrapped)], cmap='jet', s=1, 
+                                           vmin=-np.pi, vmax=np.pi)
+                        plt.colorbar(scatter, ax=ax, label='Phase (rad)')
+                        ax.set_xlabel('Longitude/X')
+                        ax.set_ylabel('Latitude/Y')
+                        ax.set_title(f'[BU] {ifg_id} (IRLS)')
+                        ax.grid(True)
                         plt.tight_layout()
                         plt.savefig(os.path.join(img_dir, f'6_{ifg_id}_bu_irls.png'), dpi=150, bbox_inches='tight')
-                        plt.close()
+                        plt.close(fig)
                 except Exception as e:
                     print(f"            Warning: Could not save BU plot for {ifg_id}: {e}")
                 
                 # Unwrap using IRLS
+                ps_unwrapped_col = np.zeros(n_ps, dtype=np.float32)
+                rms_residual = np.nan
+                
                 try:
                     unwrapped_grid, rms_residual = StaMPSStep._irls_unwrap_2d(grid_phase, debug=False)
-                    rms_residuals.append((ifg_id, rms_residual))
                     
                     # Link Components
                     if link_components:
                         unwrapped_grid = StaMPSStep._link_components_2d(unwrapped_grid)
                     
-                    # Map unwrapped grid back to PS points using grid_ij
-                    # grid_ij contains (row, col) grid positions for each PS point
-                    row_idx_ps = (grid_ij[:, 0] - 1).astype(int)  # Convert to 0-based indexing
+                    # Map unwrapped grid back to PS points
+                    row_idx_ps = (grid_ij[:, 0] - 1).astype(int)
                     col_idx_ps = (grid_ij[:, 1] - 1).astype(int)
-                    
-                    # Extract unwrapped phase at PS point grid positions
                     valid_mask = (row_idx_ps >= 0) & (row_idx_ps < nrow) & (col_idx_ps >= 0) & (col_idx_ps < ncol)
                     
                     if valid_mask.any():
                         ps_unwrapped = unwrapped_grid[row_idx_ps[valid_mask], col_idx_ps[valid_mask]]
-                        
-                        # Integer cycle correction using original wrapped phase at PS points
-                        # Use grid_phase we already computed instead of re-indexing ph
                         ps_wrapped = grid_phase[row_idx_ps[valid_mask], col_idx_ps[valid_mask]]
                         diff = ps_unwrapped - ps_wrapped
                         k = np.round(diff / (2 * np.pi))
                         ps_unwrapped = ps_wrapped + k * 2 * np.pi
-                        
-                        # Store in output array
-                        ph_uw_all[valid_mask, i] = ps_unwrapped
-                    
-                    # Set invalid points to zero
-                    ph_uw_all[~valid_mask, i] = 0.0
+                        ps_unwrapped_col[valid_mask] = ps_unwrapped
                     
                     # --- AU Plot (Unwrapped) ---
                     try:
-                        plt.figure(figsize=(16, 9))
-                        # Plot using the stored ph_uw_all values
-                        valid_plot = ph_uw_all[:, i] != 0.0
-                        plt.scatter(lons_plot[valid_plot], lats_plot[valid_plot], 
-                                   c=ph_uw_all[valid_plot, i], cmap='jet', s=1)
-                        plt.colorbar(label='Unwrapped Phase (rad)')
-                        plt.xlabel('Longitude/X'); plt.ylabel('Latitude/Y')
-                        plt.title(f'[AU] {ifg_id} (IRLS)')
-                        plt.grid(True)
+                        fig, ax = plt.subplots(figsize=(16, 9))
+                        valid_plot = ps_unwrapped_col != 0.0
+                        scatter = ax.scatter(lons_plot[valid_plot], lats_plot[valid_plot], 
+                                           c=ps_unwrapped_col[valid_plot], cmap='jet', s=1)
+                        plt.colorbar(scatter, ax=ax, label='Unwrapped Phase (rad)')
+                        ax.set_xlabel('Longitude/X')
+                        ax.set_ylabel('Latitude/Y')
+                        ax.set_title(f'[AU] {ifg_id} (IRLS)')
+                        ax.grid(True)
                         plt.tight_layout()
                         plt.savefig(os.path.join(img_dir, f'6_{ifg_id}_au_irls.png'), dpi=150, bbox_inches='tight')
-                        plt.close()
+                        plt.close(fig)
                     except Exception as e:
                         print(f"            Warning: Could not save AU plot for {ifg_id}: {e}")
                     
                 except Exception as e:
                     print(f"            Error unwrapping IFG {i}: {e}")
-                    ph_uw_all[:, i] = 0.0
-                    rms_residuals.append((ifg_id, np.nan))
                 
-                # Save checkpoint after each IFG (including errors)
-                try:
-                    sio.savemat(checkpoint_file, {
-                        'ph_uw_all': ph_uw_all,
-                        'rms_residuals': rms_residuals,
-                        'n_ps': n_ps,
-                        'n_ifg': n_ifg,
-                        'start_ifg': i + 1  # Next IFG to process
-                    }, do_compression=True)
-                except Exception as e:
-                    print(f"            Warning: Failed to save checkpoint: {e}")
+                return i, ifg_id, ps_unwrapped_col, rms_residual
+            
+            # Determine if we should use parallel processing
+            unwrap_parallel = options.get('unwrap_parallel', True)
+            n_ifgs_to_process = n_ifg - start_ifg
+            
+            if unwrap_parallel and n_ifgs_to_process > 1:
+                # Use parallel processing
+                n_workers = min(multiprocessing.cpu_count(), 8, max(1, n_ifgs_to_process // 2))
+                print(f"         -> Processing {n_ifgs_to_process} IFGs in parallel ({n_workers} workers)...")
+                
+                # Process IFGs in parallel batches to allow checkpoint saving
+                batch_size = max(1, n_workers)  # Process in batches equal to number of workers
+                ifg_indices = list(range(start_ifg, n_ifg))
+                
+                with ThreadPoolExecutor(max_workers=n_workers) as executor:
+                    # Process in batches to allow periodic checkpoint saving
+                    n_batches = (len(ifg_indices) + batch_size - 1) // batch_size
+                    with tqdm(total=len(ifg_indices), desc="            Unwrapping IFGs", initial=start_ifg) as pbar:
+                        for batch_start in range(0, len(ifg_indices), batch_size):
+                            batch_end = min(batch_start + batch_size, len(ifg_indices))
+                            batch_indices = ifg_indices[batch_start:batch_end]
+                            
+                            # Process batch
+                            results = list(executor.map(process_single_ifg, batch_indices))
+                            
+                            # Update results
+                            for i, ifg_id, ps_unwrapped_col, rms_residual in results:
+                                ph_uw_all[:, i] = ps_unwrapped_col
+                                rms_residuals.append((ifg_id, rms_residual))
+                            
+                            # Update progress bar
+                            pbar.update(len(batch_indices))
+                            
+                            # Save checkpoint after each batch
+                            try:
+                                sio.savemat(checkpoint_file, {
+                                    'ph_uw_all': ph_uw_all,
+                                    'rms_residuals': rms_residuals,
+                                    'n_ps': n_ps,
+                                    'n_ifg': n_ifg,
+                                    'start_ifg': batch_indices[-1] + 1  # Next IFG to process
+                                }, do_compression=True)
+                            except Exception as e:
+                                print(f"            Warning: Failed to save checkpoint: {e}")
+            else:
+                # Sequential processing (for small datasets or when parallel disabled)
+                for i in tqdm(range(start_ifg, n_ifg), desc="            Unwrapping IFGs", initial=start_ifg, total=n_ifg):
+                    _, ifg_id, ps_unwrapped_col, rms_residual = process_single_ifg(i)
+                    ph_uw_all[:, i] = ps_unwrapped_col
+                    rms_residuals.append((ifg_id, rms_residual))
+                    
+                    # Save checkpoint after each IFG
+                    try:
+                        sio.savemat(checkpoint_file, {
+                            'ph_uw_all': ph_uw_all,
+                            'rms_residuals': rms_residuals,
+                            'n_ps': n_ps,
+                            'n_ifg': n_ifg,
+                            'start_ifg': i + 1
+                        }, do_compression=True)
+                    except Exception as e:
+                        print(f"            Warning: Failed to save checkpoint: {e}")
         
         # Write RMS residual report to step6 folder
         step6_dir = os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, 'step6')
