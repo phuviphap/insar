@@ -4285,21 +4285,6 @@ class StaMPSStep:
                 except Exception as e:
                     print(f"         -> Warning: Failed to load checkpoint ({e}), recomputing...")
 
-            # In the checkpoint saving section (around line 4395-4405):
-            # Save checkpoint
-            try:
-                current_subtr_tropo = options.get("subtr_tropo", 'n')
-                sio.savemat(checkpoint_file, {
-                    'K': K,
-                    'coh': coh,
-                    'n_edge': ui['n_edge'],
-                    'n_ifg': n_ifg,
-                    'subtr_tropo': current_subtr_tropo  # Save subtr_tropo value
-                }, do_compression=True)
-                print(f"         -> Saved edge reestimation checkpoint to {checkpoint_file} (subtr_tropo={current_subtr_tropo})")
-            except Exception as e:
-                print(f"         -> Warning: Failed to save checkpoint: {e}")
-            
             # Process edges if checkpoint not loaded
             if not checkpoint_loaded:
                 bperp_range = np.amax(bperp) - np.amin(bperp)
@@ -4425,15 +4410,17 @@ class StaMPSStep:
                         K[i] = K_val
                         coh[i] = coh_val
                 
-                # Save checkpoint
+                # Save checkpoint after computing K and coh
                 try:
+                    current_subtr_tropo = options.get("subtr_tropo", 'n')
                     sio.savemat(checkpoint_file, {
                         'K': K,
                         'coh': coh,
                         'n_edge': ui['n_edge'],
-                        'n_ifg': n_ifg
+                        'n_ifg': n_ifg,
+                        'subtr_tropo': current_subtr_tropo  # Save subtr_tropo value
                     }, do_compression=True)
-                    print(f"         -> Saved edge reestimation checkpoint to {checkpoint_file}")
+                    print(f"         -> Saved edge reestimation checkpoint to {checkpoint_file} (subtr_tropo={current_subtr_tropo})")
                 except Exception as e:
                     print(f"         -> Warning: Failed to save checkpoint: {e}")
                 
@@ -6606,9 +6593,12 @@ class StaMPSStep:
             print('      -> Code to hold good values skipped')
 
         # Handle SCLA subtraction
-        if small_baseline_flag != 'y' and os.path.exists(f'{os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, sclaname)}'):
+        # For PS mode: subtract SCLA and master AOE (regardless of subtr_tropo)
+        # In second trigger (subtr_tropo='y'), ensure SCLA/master AOE are subtracted along with slave APS
+        scla_file_path = os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, sclaname)
+        if small_baseline_flag != 'y' and os.path.exists(scla_file_path):
             print('      -> Subtracting SCLA and Master AOE...')
-            scla = sio.loadmat(f'{os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, sclaname)}')
+            scla = sio.loadmat(scla_file_path)
             if scla['K_ps_uw'].shape[1] == ps['n_ps'][0][0]:
                 self.scla_subtracted_sw = True
                 with np.errstate(divide='ignore', invalid='ignore'):
@@ -6616,10 +6606,28 @@ class StaMPSStep:
                     ph_w = ph_w * np.tile(np.exp(-1j * scla['C_ps_uw']), (ps['n_ifg'][0][0], 1)).T
                 if scla_deramp == 'y' and 'ph_ramp' in scla and scla['ph_ramp'].shape[0] == ps['n_ps'][0][0]:
                     self.ramp_subtracted_sw = True
-                    ph_w = ph_w * np.exp(-1j * scla['ph_ramp'])
+                    ph_ramp = scla['ph_ramp']
+                    # ph_ramp is computed from unwrapped phase which excludes master (n_ifg-1 columns)
+                    # ph_w may or may not include master depending on unwrap_patch_phase flag
+                    # If ph_w includes master but ph_ramp doesn't, insert zero column at master position
+                    if small_baseline_flag != 'y' and ph_w.shape[1] == ps['n_ifg'][0][0] and ph_ramp.shape[1] == ps['n_ifg'][0][0] - 1:
+                        # ph_w includes master, ph_ramp doesn't - insert zero column at master position
+                        master_ix = ps['master_ix'][0][0]
+                        ph_ramp = np.hstack([ph_ramp[:, :master_ix],
+                                            np.zeros((ph_ramp.shape[0], 1)),
+                                            ph_ramp[:, master_ix:]])
+                    elif ph_w.shape[1] != ph_ramp.shape[1]:
+                        # Shape mismatch - use only the columns that match
+                        # This handles case where ph_w doesn't include master but ph_ramp does (shouldn't happen normally)
+                        min_cols = min(ph_w.shape[1], ph_ramp.shape[1])
+                        ph_ramp = ph_ramp[:, :min_cols]
+                        ph_w = ph_w[:, :min_cols]
+                    ph_w = ph_w * np.exp(-1j * ph_ramp)
             else:
                 print('      -> Wrong number of PS in SCLA - subtraction skipped...')
-        # Handle APS subtraction
+        
+        # Handle APS subtraction (only when subtr_tropo='y', i.e., second trigger of step6)
+        # In second trigger, subtract slave APS after SCLA and master AOE have been subtracted
         if os.path.exists(f'{os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, apsname)}') and subtr_tropo == 'y':
             print('      -> Subtracting Slave APS...')
             aps = sio.loadmat(f'{os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, apsname)}')
@@ -6722,7 +6730,21 @@ class StaMPSStep:
                 ph_uw = ph_uw + (np.tile(scla['K_ps_uw'], (ps['n_ifg'][0][0], 1)).T * bperp_mat)
                 ph_uw = ph_uw + np.tile(scla['C_ps_uw'], (ps['n_ifg'][0][0], 1)).T
             if self.ramp_subtracted_sw:
-                ph_uw = ph_uw + scla['ph_ramp']
+                ph_ramp = scla['ph_ramp']
+                # ph_ramp is computed from unwrapped phase which excludes master (n_ifg-1 columns)
+                # ph_uw has n_ifg columns (includes master), so insert zero column at master position
+                if ph_ramp.shape[1] == ps['n_ifg'][0][0] - 1:
+                    # Insert zero column at master position
+                    master_ix = ps['master_ix'][0][0]
+                    ph_ramp = np.hstack([ph_ramp[:, :master_ix],
+                                        np.zeros((ph_ramp.shape[0], 1)),
+                                        ph_ramp[:, master_ix:]])
+                elif ph_ramp.shape[1] != ph_uw.shape[1]:
+                    # Shape mismatch - use only the columns that match
+                    min_cols = min(ph_uw.shape[1], ph_ramp.shape[1])
+                    ph_ramp = ph_ramp[:, :min_cols]
+                    ph_uw = ph_uw[:, :min_cols]
+                ph_uw = ph_uw + ph_ramp
 
         # Add back APS if subtracted
         # Note: Step 6 subtracts APS before unwrapping (if subtr_tropo='y'), then adds it back after unwrapping
