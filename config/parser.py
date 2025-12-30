@@ -71,18 +71,23 @@ class ConfigParser:
         def normalize(path: str) -> str:
             return path.replace('//', '/')
 
+        # Determine suffix for specific folders if using split processing
+        suffix = ""
+        if project_name.endswith("_ASC") or project_name.endswith("_DESC"):
+            suffix = "_" + project_name.split("_")[-1]
+
         # Project definition & paths
         ensure_section('project_definition', {
             'project_folder': base_dir,
             'graphs_folder': normalize(f"{base_dir}/modules/snap2stamps/graphs/"),
-            'log_folder': normalize(f"{base_dir}/logs/"),
+            'log_folder': normalize(f"{base_dir}/logs{suffix}/"),
             'data_folder': normalize(f"{base_dir}/data/"),
-            'master_folder': normalize(f"{base_dir}/data/master/"),
-            'slaves_folder': normalize(f"{base_dir}/data/slaves/"),
+            'master_folder': normalize(f"{base_dir}/data/master{suffix}/"),
+            'slaves_folder': normalize(f"{base_dir}/data/slaves{suffix}/"),
             'raw_data_folder': normalize(f"{base_dir}/data/raw/"),
-            'coreg_folder': normalize(f"{base_dir}/process/coreg/"),
-            'ifg_folder': normalize(f"{base_dir}/process/ifg/"),
-            'stamp_folder': normalize(f"{base_dir}/results/"),
+            'coreg_folder': normalize(f"{base_dir}/process/coreg{suffix}/"),
+            'ifg_folder': normalize(f"{base_dir}/process/ifg{suffix}/"),
+            'stamp_folder': normalize(f"{base_dir}/results{suffix}/"),
             'config_path': normalize(f"{base_dir}/modules/snap2stamps/bin/project.conf")
         })
 
@@ -90,7 +95,7 @@ class ConfigParser:
         ensure_section('cache_files', {
             'download_cache': normalize(f"{base_dir}/data/download_cache.txt"),
             'broken_cache': normalize(f"{base_dir}/data/broken_cache.txt"),
-            'baseline_cache': normalize(f"{base_dir}/data/baseline_cache.txt")
+            'baseline_cache': normalize(f"{base_dir}/data/baseline_cache{suffix}.txt")
         })
 
         # Search parameters
@@ -190,16 +195,21 @@ class Initialize:
             project_in_disk = project_folder[0].upper()
             project_folder = f"{project_in_disk}:{project_folder.split(':')[1]}"
         
+        # Determine suffix for specific folders if using split processing
+        suffix = ""
+        if project_name.endswith("_ASC") or project_name.endswith("_DESC"):
+            suffix = "_" + project_name.split("_")[-1]
+
         # Define folder structure
         folders = {
-            'log_folder': project_folder + '/logs/',
+            'log_folder': project_folder + f'/logs{suffix}/',
             'data_folder': project_folder + '/data/',
-            'master_folder': project_folder + '/data/master/',
-            'slaves_folder': project_folder + '/data/slaves/',
+            'master_folder': project_folder + f'/data/master{suffix}/',
+            'slaves_folder': project_folder + f'/data/slaves{suffix}/',
             'rawdata_folder': project_folder + '/data/raw/',
-            'coreg_folder': project_folder + '/process/coreg/',
-            'ifg_folder': project_folder + '/process/ifg/',
-            'stamp_folder': project_folder + '/results/',
+            'coreg_folder': project_folder + f'/process/coreg{suffix}/',
+            'ifg_folder': project_folder + f'/process/ifg{suffix}/',
+            'stamp_folder': project_folder + f'/results{suffix}/',
             'process_folder': project_folder + '/process/'
         }
         
@@ -214,7 +224,7 @@ class Initialize:
         cache_files = {
             'download_cache': project_folder + '/data/download_cache.txt',
             'broken_cache': project_folder + '/data/broken_cache.txt',
-            'baseline_cache': project_folder + '/data/baseline_cache.txt',
+            'baseline_cache': project_folder + f'/data/baseline_cache{suffix}.txt',
             'datalake': project_folder + '/data/lake.json'
         }
         

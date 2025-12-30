@@ -55,9 +55,33 @@ if __name__ == "__main__":
                         stack_size=ministack_size, uni=unified_flag, project_name=project_name).run_stages()
         time.sleep(1)
     if control["stamps_run"]:
-        ps_results = StaMPSEXE(oobj, project_name).run()
-        time.sleep(2)
+        if direction is None:
+            # DESCENDING
+            print("\n>>> Launching StaMPS DESCENDING chain <<<")
+            ps_results_desc = StaMPSEXE(oobj, f"{project_name}_DESC").run()
+            time.sleep(2)
+
+            # ASCENDING
+            print("\n>>> Launching StaMPS ASCENDING chain <<<")
+            ps_results_asc = StaMPSEXE(oobj, f"{project_name}_ASC").run()
+            time.sleep(2)
+        else:
+            ps_results = StaMPSEXE(oobj, project_name).run()
+            time.sleep(2)
+
     if control["crlink_run"]:
-        crlink = CRLink(ps_results, n_rovers).run()
+        if direction is None:
+            # DESCENDING
+            print("\n>>> Launching CRLink DESCENDING chain <<<")
+            if ps_results_desc: # Check if results exist
+                CRLink(ps_results_desc, n_rovers, f"{project_name}_DESC").run()
+
+            # ASCENDING
+            print("\n>>> Launching CRLink ASCENDING chain <<<")
+            if ps_results_asc: # Check if results exist
+                CRLink(ps_results_asc, n_rovers, f"{project_name}_ASC").run()
+             
+        else:
+            CRLink(ps_results, n_rovers, project_name).run()
 
 

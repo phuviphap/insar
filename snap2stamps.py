@@ -102,6 +102,32 @@ class Manager:
         self.failed_scripts = {}
 
     def run_stages(self):
+        # Auto-detect mix mode/split processing if direction is not specified
+        if not self.direction:
+            print("Direction not specified. Automatically processing both ASCENDING and DESCENDING orbits separately.")
+             
+            # DESCENDING
+            print("\n>>> Launching DESCENDING chain <<<")
+            man_desc = Manager(self.bbox, "DESCENDING", self.frame, self.sub_swath, 
+                               self.download_on, self.max_date, self.reest_flag, 
+                               self.identity_master, self.max_perp, self.da_threshold, 
+                               self.result_folder, self.renew_flag, self.process_range, 
+                               self.stamps_flag, self.ptype, self.stack_size, 
+                               self.uni, project_name=f"{self.project_name}_DESC")
+            man_desc.run_stages()
+            
+            # ASCENDING
+            print("\n>>> Launching ASCENDING chain <<<")
+            man_asc = Manager(self.bbox, "ASCENDING", self.frame, self.sub_swath, 
+                               self.download_on, self.max_date, self.reest_flag, 
+                               self.identity_master, self.max_perp, self.da_threshold, 
+                               self.result_folder, self.renew_flag, self.process_range, 
+                               self.stamps_flag, self.ptype, self.stack_size, 
+                               self.uni, project_name=f"{self.project_name}_ASC")
+            man_asc.run_stages()
+             
+            return True
+
         # Initialize the project configuration
         with open("control.json", "r") as control_file:
             control = json.load(control_file)
