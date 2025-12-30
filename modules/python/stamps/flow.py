@@ -4251,7 +4251,7 @@ class StaMPSStep:
                         
                         # Check if subtr_tropo matches (critical for checkpoint validity)
                         checkpoint_subtr_tropo = checkpoint_data.get('subtr_tropo', None)
-                        current_subtr_tropo = options.get("subtr_tropo", 'n')
+                        current_subtr_tropo = self.parms.get("subtr_tropo")
                         
                         # Convert to string and normalize
                         if isinstance(checkpoint_subtr_tropo, np.ndarray):
@@ -4412,7 +4412,7 @@ class StaMPSStep:
                 
                 # Save checkpoint after computing K and coh
                 try:
-                    current_subtr_tropo = options.get("subtr_tropo", 'n')
+                    current_subtr_tropo = self.parms.get("subtr_tropo")
                     sio.savemat(checkpoint_file, {
                         'K': K,
                         'coh': coh,
