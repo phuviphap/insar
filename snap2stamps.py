@@ -100,6 +100,106 @@ class Manager:
         print(f"Using configuration for project: {self.project_name}")
 
         self.failed_scripts = {}
+    
+    def _organize_products_by_direction(self, search_results):
+        """
+        Organize downloaded products by direction (ASC/DESC) into direction-specific folders.
+        This is needed when direction is not specified - products are downloaded together
+        but need to be organized for separate processing.
+        """
+        if not search_results:
+            return
+        
+        # Create a mapping from fileID prefix to direction
+        fileid_to_direction = {}
+        for result in search_results:
+            try:
+                file_id = str(result.properties.get('fileID', ''))
+                if file_id:
+                    fileid_prefix = file_id.split("-")[0]
+                    direction = result.properties.get('flightDirection', '')
+                    if direction:
+                        fileid_to_direction[fileid_prefix] = direction.upper()
+            except:
+                continue
+        
+        if not fileid_to_direction:
+            print("Warning: Could not extract direction information from search results")
+            return
+        
+        # Get base project folder
+        project_folder = os.path.dirname(self.config["project_definition"]["master_folder"].replace("/master", "").replace("_DESC", "").replace("_ASC", ""))
+        base_master_folder = os.path.join(project_folder, "data", "master")
+        base_slaves_folder = os.path.join(project_folder, "data", "slaves")
+        
+        # Create direction-specific folders
+        desc_master_folder = os.path.join(project_folder, "data", "master_DESC")
+        desc_slaves_folder = os.path.join(project_folder, "data", "slaves_DESC")
+        asc_master_folder = os.path.join(project_folder, "data", "master_ASC")
+        asc_slaves_folder = os.path.join(project_folder, "data", "slaves_ASC")
+        
+        for folder in [desc_master_folder, desc_slaves_folder, asc_master_folder, asc_slaves_folder]:
+            os.makedirs(folder, exist_ok=True)
+        
+        # Organize products by direction
+        # Check each date folder in master and slaves
+        for base_folder, desc_folder, asc_folder in [
+            (base_master_folder, desc_master_folder, asc_master_folder),
+            (base_slaves_folder, desc_slaves_folder, asc_slaves_folder)
+        ]:
+            if not os.path.exists(base_folder):
+                continue
+            
+            for date_folder in os.listdir(base_folder):
+                date_path = os.path.join(base_folder, date_folder)
+                if not os.path.isdir(date_path):
+                    continue
+                
+                # Check products in this date folder to determine direction
+                products = [f for f in os.listdir(date_path) if f.endswith('.zip')]
+                if not products:
+                    continue
+                
+                # Determine direction from first product
+                product_direction = None
+                for product in products:
+                    # Extract fileID prefix from product name (first part before .zip)
+                    product_prefix = product.replace('.zip', '').split('_')[0] if '_' in product else product.replace('.zip', '')
+                    # Try to match with fileid_to_direction
+                    for fileid_prefix, direction in fileid_to_direction.items():
+                        if fileid_prefix in product or product_prefix in fileid_prefix:
+                            product_direction = direction
+                            break
+                    if product_direction:
+                        break
+                
+                if not product_direction:
+                    print(f"Warning: Could not determine direction for {date_folder}, skipping organization")
+                    continue
+                
+                # Move products to appropriate direction folder
+                target_folder = desc_folder if 'DESC' in product_direction else asc_folder
+                target_date_path = os.path.join(target_folder, date_folder)
+                
+                if not os.path.exists(target_date_path):
+                    os.makedirs(target_date_path, exist_ok=True)
+                
+                # Move all files from base folder to direction-specific folder
+                for item in os.listdir(date_path):
+                    source_item = os.path.join(date_path, item)
+                    target_item = os.path.join(target_date_path, item)
+                    if not os.path.exists(target_item):
+                        shutil.move(source_item, target_item)
+                    elif os.path.isfile(source_item):
+                        # If target exists and is a file, remove source to avoid duplicates
+                        os.remove(source_item)
+                
+                # Remove empty date folder
+                try:
+                    if not os.listdir(date_path):
+                        os.rmdir(date_path)
+                except:
+                    pass
 
     def run_stages(self):
         # Auto-detect mix mode/split processing if direction is not specified
