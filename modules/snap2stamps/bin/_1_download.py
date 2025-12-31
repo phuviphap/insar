@@ -62,9 +62,32 @@ class Download:
         self.monthly_data = {}
         self.download_status = {}  # Track download status for each file
         
-        # Initialize monthly data from existing processed data
+        self.print_lock = threading.Lock()  # Ensure thread-safe printing
+        
+        # Get base data folder path
+        data_folder = self.config["project_definition"]["data_folder"]
+        
+        # Create direction-specific folders (master_DESC, master_ASC, slaves_DESC, slaves_ASC)
+        self.master_desc_folder = os.path.join(data_folder, "master_DESC")
+        self.master_asc_folder = os.path.join(data_folder, "master_ASC")
+        self.slaves_desc_folder = os.path.join(data_folder, "slaves_DESC")
+        self.slaves_asc_folder = os.path.join(data_folder, "slaves_ASC")
+        
+        # Create all direction-specific folders
+        os.makedirs(self.config["project_definition"]["data_folder"], exist_ok=True)
+        for folder in [self.master_desc_folder, self.master_asc_folder, 
+                       self.slaves_desc_folder, self.slaves_asc_folder]:
+            os.makedirs(folder, exist_ok=True)
+        
+        # Initialize monthly data from existing processed data (after folders are set up)
         self._initialize_monthly_data()
         
+        # Get processed files from all direction-specific folders
+        self.processed_files = []
+        for folder in [self.master_desc_folder, self.master_asc_folder, 
+                       self.slaves_desc_folder, self.slaves_asc_folder]:
+            if os.path.exists(folder):
+                self.processed_files.extend(os.listdir(folder))
         
         # Handle date filtering based on download_on parameter
         if self.download_on[0] is not None or self.download_on[1] is not None:
@@ -84,31 +107,6 @@ class Download:
                 if end_idx:
                     end_idx = end_idx[-1] + 1
                     self.search_result = self.search_result[:end_idx]
-        
-        self.print_lock = threading.Lock()  # Ensure thread-safe printing
-        
-        # Get base data folder path
-        data_folder = self.config["project_definition"]["data_folder"]
-        
-        # Create direction-specific folders (master_DESC, master_ASC, slaves_DESC, slaves_ASC)
-        self.master_desc_folder = os.path.join(data_folder, "master_DESC")
-        self.master_asc_folder = os.path.join(data_folder, "master_ASC")
-        self.slaves_desc_folder = os.path.join(data_folder, "slaves_DESC")
-        self.slaves_asc_folder = os.path.join(data_folder, "slaves_ASC")
-        
-        # Create all direction-specific folders
-        for folder in [self.master_desc_folder, self.master_asc_folder, 
-                       self.slaves_desc_folder, self.slaves_asc_folder]:
-            os.makedirs(folder, exist_ok=True)
-        
-        os.makedirs(self.config["project_definition"]["data_folder"], exist_ok=True)
-        
-        # Get processed files from all direction-specific folders
-        self.processed_files = []
-        for folder in [self.master_desc_folder, self.master_asc_folder, 
-                       self.slaves_desc_folder, self.slaves_asc_folder]:
-            if os.path.exists(folder):
-                self.processed_files.extend(os.listdir(folder))
 
     def _get_direction_folders(self, direction):
         """Get master and slaves folder paths for a given direction."""
