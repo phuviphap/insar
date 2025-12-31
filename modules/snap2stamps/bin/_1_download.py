@@ -203,6 +203,10 @@ class Download:
             elif self.project_name.endswith("_ASC"):
                 direction = "ASCENDING"
         
+        # If direction is None, we're downloading all products - organize by month AND direction
+        if not direction:
+            return self._organize_by_months_and_direction(search_results)
+        
         monthly_products = {}
         
         # First, organize all products by month (all products in search_results are for this direction)
@@ -253,6 +257,118 @@ class Download:
         
         direction_str = direction if direction else "this direction"
         self.logger.info(f"Monthly filtering ({direction_str}): {total_before} → {total_after} products ({len(filtered_monthly_products)} months)")
+        self.logger.info(f"Note: MAX_DATE={self.max_date} applies per direction, so both directions combined can have up to {self.max_date * 2} products per month")
+        
+        return filtered_monthly_products
+    
+    def _organize_by_months_and_direction(self, search_results):
+        """Organize search results by months AND directions, applying MAX_DATE per direction per month."""
+        # Load datalake to get direction info for existing products
+        import json
+        fileid_to_direction = {}
+        datalake_path = self.config["search_parameters"].get("datalake")
+        if datalake_path and os.path.exists(datalake_path):
+            try:
+                with open(datalake_path, "r") as f:
+                    datalake_data = json.load(f)
+                    for entry in datalake_data:
+                        if isinstance(entry, dict) and "properties" in entry:
+                            props = entry["properties"]
+                            file_id = props.get("fileID", "")
+                            direction = props.get("flightDirection", "").upper()
+                            if file_id and direction:
+                                fileid_to_direction[file_id] = direction
+            except Exception as e:
+                self.logger.warning(f"Could not read datalake for direction info: {e}")
+        
+        # Track existing products by direction
+        existing_by_direction = {}  # {month_key: {'ASCENDING': count, 'DESCENDING': count}}
+        for month_key in self.monthly_data:
+            existing_by_direction[month_key] = {'ASCENDING': 0, 'DESCENDING': 0}
+            # Try to determine direction of existing products from datalake
+            for date in self.monthly_data[month_key]['processed'] + self.monthly_data[month_key]['incomplete']:
+                # Try to find direction for this date's products
+                # We'll check if any fileID in datalake matches this date
+                for file_id, direction in fileid_to_direction.items():
+                    if date in file_id:  # Date is YYYYMMDD, fileID contains it
+                        if direction in ['ASCENDING', 'ASC']:
+                            existing_by_direction[month_key]['ASCENDING'] += 1
+                        elif direction in ['DESCENDING', 'DESC']:
+                            existing_by_direction[month_key]['DESCENDING'] += 1
+                        break
+        
+        # Organize by month and direction
+        monthly_directional_products = {}  # {month_key: {'ASCENDING': [], 'DESCENDING': []}}
+        
+        for result in search_results:
+            file_id = result.properties['fileID']
+            date_str = file_id[17:25]  # Extract date YYYYMMDD
+            month_key = date_str[:6]  # Extract YYYYMM
+            product_direction = result.properties.get('flightDirection', '').upper()
+            
+            if not product_direction:
+                # Try to get from datalake
+                product_direction = fileid_to_direction.get(file_id, '').upper()
+            
+            if not product_direction:
+                # Skip products without direction info
+                self.logger.warning(f"Product {file_id} has no flightDirection, skipping")
+                continue
+            
+            if month_key not in monthly_directional_products:
+                monthly_directional_products[month_key] = {'ASCENDING': [], 'DESCENDING': []}
+            
+            if product_direction in ['ASCENDING', 'ASC']:
+                monthly_directional_products[month_key]['ASCENDING'].append(result)
+            elif product_direction in ['DESCENDING', 'DESC']:
+                monthly_directional_products[month_key]['DESCENDING'].append(result)
+        
+        # Sort each month's products by date for each direction
+        for month_key in monthly_directional_products:
+            for direction_key in ['ASCENDING', 'DESCENDING']:
+                monthly_directional_products[month_key][direction_key] = sorted(
+                    monthly_directional_products[month_key][direction_key],
+                    key=lambda x: x.properties['fileID'][17:25]
+                )
+        
+        # Apply monthly limits per direction
+        filtered_monthly_products = {}
+        total_before = sum(
+            len(monthly_directional_products[m]['ASCENDING']) + len(monthly_directional_products[m]['DESCENDING'])
+            for m in monthly_directional_products
+        )
+        total_after = 0
+        
+        for month_key in monthly_directional_products:
+            selected_products = []
+            
+            for direction_key in ['ASCENDING', 'DESCENDING']:
+                products = monthly_directional_products[month_key][direction_key]
+                if not products:
+                    continue
+                
+                # Get existing count for this direction
+                existing_count = existing_by_direction.get(month_key, {}).get(direction_key, 0)
+                
+                # Calculate available slots for THIS direction
+                available_slots = max(0, self.max_date - existing_count)
+                
+                if available_slots > 0:
+                    selected = products[:available_slots]
+                    selected_products.extend(selected)
+                    total_after += len(selected)
+                    
+                    if len(products) > available_slots:
+                        self.logger.info(f"Month {month_key} ({direction_key}): Limited to {available_slots} products (had {len(products)}, monthly limit per direction: {self.max_date}, existing: {existing_count})")
+                    else:
+                        self.logger.info(f"Month {month_key} ({direction_key}): {len(products)} products (within limit, existing: {existing_count})")
+                else:
+                    self.logger.info(f"Month {month_key} ({direction_key}): Skipped (monthly limit reached: {existing_count}/{self.max_date} per direction)")
+            
+            if selected_products:
+                filtered_monthly_products[month_key] = selected_products
+        
+        self.logger.info(f"Monthly filtering (all directions): {total_before} → {total_after} products ({len(filtered_monthly_products)} months)")
         self.logger.info(f"Note: MAX_DATE={self.max_date} applies per direction, so both directions combined can have up to {self.max_date * 2} products per month")
         
         return filtered_monthly_products

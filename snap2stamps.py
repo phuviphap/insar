@@ -101,34 +101,18 @@ class Manager:
 
         self.failed_scripts = {}
     
-    def _organize_products_by_direction(self, search_results):
+    def _organize_products_by_direction(self):
         """
         Organize downloaded products by direction (ASC/DESC) into direction-specific folders.
-        This is needed when direction is not specified - products are downloaded together
-        but need to be organized for separate processing.
+        This is called after all products are downloaded when direction is not specified.
+        Products are moved from base folders (master, slaves) to direction-specific folders.
         """
-        if not search_results:
-            return
+        import json
         
-        # Create a mapping from fileID prefix to direction
-        fileid_to_direction = {}
-        for result in search_results:
-            try:
-                file_id = str(result.properties.get('fileID', ''))
-                if file_id:
-                    fileid_prefix = file_id.split("-")[0]
-                    direction = result.properties.get('flightDirection', '')
-                    if direction:
-                        fileid_to_direction[fileid_prefix] = direction.upper()
-            except:
-                continue
+        # Get base project folder (without direction suffix)
+        base_config = self.config_parser.get_project_config(self.project_name)
+        project_folder = os.path.dirname(base_config["project_definition"]["master_folder"].replace("/master", "").replace("_DESC", "").replace("_ASC", ""))
         
-        if not fileid_to_direction:
-            print("Warning: Could not extract direction information from search results")
-            return
-        
-        # Get base project folder
-        project_folder = os.path.dirname(self.config["project_definition"]["master_folder"].replace("/master", "").replace("_DESC", "").replace("_ASC", ""))
         base_master_folder = os.path.join(project_folder, "data", "master")
         base_slaves_folder = os.path.join(project_folder, "data", "slaves")
         
@@ -141,11 +125,36 @@ class Manager:
         for folder in [desc_master_folder, desc_slaves_folder, asc_master_folder, asc_slaves_folder]:
             os.makedirs(folder, exist_ok=True)
         
+        # Load datalake to get direction information for products
+        fileid_to_direction = {}
+        datalake_path = base_config["search_parameters"].get("datalake")
+        if datalake_path and os.path.exists(datalake_path):
+            try:
+                with open(datalake_path, "r") as f:
+                    datalake_data = json.load(f)
+                    for entry in datalake_data:
+                        if isinstance(entry, dict) and "properties" in entry:
+                            props = entry["properties"]
+                            file_id = props.get("fileID", "")
+                            direction = props.get("flightDirection", "").upper()
+                            if file_id and direction:
+                                fileid_to_direction[file_id] = direction
+            except Exception as e:
+                print(f"Warning: Could not read datalake for direction info: {e}")
+        
+        if not fileid_to_direction:
+            print("Warning: Could not load direction information from datalake. Attempting to infer from file structure...")
+        
+        moved_count = {"DESCENDING": 0, "ASCENDING": 0}
+        
+        # Also check raw_data_folder for any products that need organization
+        base_raw_folder = os.path.join(project_folder, "data", "raw")
+        
         # Organize products by direction
-        # Check each date folder in master and slaves
-        for base_folder, desc_folder, asc_folder in [
-            (base_master_folder, desc_master_folder, asc_master_folder),
-            (base_slaves_folder, desc_slaves_folder, asc_slaves_folder)
+        # Check each date folder in master and slaves folders
+        for base_folder, desc_folder, asc_folder, folder_type in [
+            (base_master_folder, desc_master_folder, asc_master_folder, "master"),
+            (base_slaves_folder, desc_slaves_folder, asc_slaves_folder, "slaves")
         ]:
             if not os.path.exists(base_folder):
                 continue
@@ -160,25 +169,39 @@ class Manager:
                 if not products:
                     continue
                 
-                # Determine direction from first product
+                # Determine direction from products
                 product_direction = None
                 for product in products:
-                    # Extract fileID prefix from product name (first part before .zip)
-                    product_prefix = product.replace('.zip', '').split('_')[0] if '_' in product else product.replace('.zip', '')
-                    # Try to match with fileid_to_direction
-                    for fileid_prefix, direction in fileid_to_direction.items():
-                        if fileid_prefix in product or product_prefix in fileid_prefix:
+                    # Try to get direction from datalake using fileID
+                    # FileID is typically the product name without .zip extension
+                    file_id = product.replace('.zip', '')
+                    
+                    # Try exact match first
+                    if file_id in fileid_to_direction:
+                        product_direction = fileid_to_direction[file_id]
+                        break
+                    
+                    # Try partial match (fileID prefix)
+                    for stored_file_id, direction in fileid_to_direction.items():
+                        if file_id in stored_file_id or stored_file_id.startswith(file_id.split('-')[0]):
                             product_direction = direction
                             break
+                    
                     if product_direction:
                         break
                 
                 if not product_direction:
-                    print(f"Warning: Could not determine direction for {date_folder}, skipping organization")
+                    print(f"Warning: Could not determine direction for {date_folder} in {folder_type} folder, skipping organization")
                     continue
                 
                 # Move products to appropriate direction folder
-                target_folder = desc_folder if 'DESC' in product_direction else asc_folder
+                if 'DESCENDING' in product_direction or 'DESC' in product_direction:
+                    target_folder = desc_folder
+                    moved_count["DESCENDING"] += len(products)
+                else:
+                    target_folder = asc_folder
+                    moved_count["ASCENDING"] += len(products)
+                
                 target_date_path = os.path.join(target_folder, date_folder)
                 
                 if not os.path.exists(target_date_path):
@@ -200,15 +223,99 @@ class Manager:
                         os.rmdir(date_path)
                 except:
                     pass
+        
+        # Also organize products in raw_data_folder (if any) - move them to direction-specific slaves folders
+        if os.path.exists(base_raw_folder):
+            for item in os.listdir(base_raw_folder):
+                if not item.endswith('.zip'):
+                    continue
+                
+                source_item = os.path.join(base_raw_folder, item)
+                file_id = item.replace('.zip', '')
+                
+                # Determine direction
+                product_direction = None
+                if file_id in fileid_to_direction:
+                    product_direction = fileid_to_direction[file_id]
+                else:
+                    # Try partial match
+                    for stored_file_id, direction in fileid_to_direction.items():
+                        if file_id in stored_file_id or stored_file_id.startswith(file_id.split('-')[0]):
+                            product_direction = direction
+                            break
+                
+                if not product_direction:
+                    print(f"Warning: Could not determine direction for {item} in raw folder, skipping")
+                    continue
+                
+                # Extract date from fileID (positions 17-25)
+                if len(file_id) >= 25:
+                    date_str = file_id[17:25]
+                    date_folder = date_str
+                    
+                    # Move to appropriate direction-specific slaves folder
+                    if 'DESCENDING' in product_direction or 'DESC' in product_direction:
+                        target_folder = desc_slaves_folder
+                        moved_count["DESCENDING"] += 1
+                    else:
+                        target_folder = asc_slaves_folder
+                        moved_count["ASCENDING"] += 1
+                    
+                    target_date_path = os.path.join(target_folder, date_folder)
+                    os.makedirs(target_date_path, exist_ok=True)
+                    
+                    target_item = os.path.join(target_date_path, item)
+                    if not os.path.exists(target_item):
+                        shutil.move(source_item, target_item)
+                    else:
+                        os.remove(source_item)
+        
+        print(f"-> Organized products by direction: {moved_count['DESCENDING']} DESCENDING, {moved_count['ASCENDING']} ASCENDING")
 
     def run_stages(self):
         # Auto-detect mix mode/split processing if direction is not specified
         if not self.direction:
             print("Direction not specified. Automatically processing both ASCENDING and DESCENDING orbits separately.")
-            print("-> Each orbit direction will be processed independently with separate project folders.")
+            print("-> Step 1: Download all products (both directions)")
+            print("-> Step 2: Organize products by direction")
+            print("-> Step 3: Process each direction independently")
+            
+            # Initialize base project configuration (without direction suffix)
+            with open("control.json", "r") as control_file:
+                control = json.load(control_file)
+            if control["initialize_run"]:
+                print(f"############## Running: Step 1: Gather project structure ##############")
+                Initialize(self.bbox, None, self.frame, self.sub_swath, self.max_perp, self.ptype, 
+                        self.stack_size, self.uni, self.project_name)
+                print("\n")
+                time.sleep(2)
+            
+            # Download all products (both directions) to base folders
+            if control["download_run"]:
+                print(f"############## Running: Step 2: Download SLC Images (All Directions) ##############")
+                print("-> Searching for new products (both ASCENDING and DESCENDING)...")
+                # Search without direction filter to get all products
+                results = SLC_Search(self.max_date, self.download_on, self.project_name).search()
+                time.sleep(2)
+                downloader = Download(results, self.download_on, self.project_name)
+                if results:
+                    print(f"-> Found {len(results)} products. Downloading all...")
+                    print("-> Note: Products will be organized by direction after download")
+                    download_success = downloader.download(self.config['project_definition']['raw_data_folder'])
+                    if not download_success:
+                        print("WARNING: Some downloads failed, but continuing with available data...")
+                    time.sleep(2)
+                    
+                    # Organize downloaded products by direction
+                    print(f"############## Organizing products by direction ##############")
+                    self._organize_products_by_direction()
+                    print("\n")
+                    time.sleep(2)
+                else:
+                    print("-> No new products. Skip downloading and processing!")
+                    return True
             
             # Ensure sub-project configs have correct direction set
-            # This ensures searches are filtered by direction
             desc_config = self.config_parser.get_project_config(f"{self.project_name}_DESC")
             desc_config['search_parameters']['direction'] = 'DESCENDING'
             self.config_parser.update_project_config(f"{self.project_name}_DESC", desc_config)
@@ -225,7 +332,18 @@ class Manager:
                                self.result_folder, self.renew_flag, self.process_range, 
                                self.stamps_flag, self.ptype, self.stack_size, 
                                self.uni, project_name=f"{self.project_name}_DESC")
+            # Skip download step for sub-projects since products are already downloaded and organized
+            with open("control.json", "r") as control_file:
+                control = json.load(control_file)
+            original_download_run = control.get("download_run", False)
+            control["download_run"] = False  # Skip download for sub-projects
+            with open("control.json", "w") as control_file:
+                json.dump(control, control_file, indent=2)
             man_desc.run_stages()
+            # Restore original download_run setting
+            control["download_run"] = original_download_run
+            with open("control.json", "w") as control_file:
+                json.dump(control, control_file, indent=2)
             
             # ASCENDING
             print("\n>>> Launching ASCENDING chain <<<")
@@ -235,7 +353,15 @@ class Manager:
                                self.result_folder, self.renew_flag, self.process_range, 
                                self.stamps_flag, self.ptype, self.stack_size, 
                                self.uni, project_name=f"{self.project_name}_ASC")
+            # Skip download step for sub-projects
+            control["download_run"] = False
+            with open("control.json", "w") as control_file:
+                json.dump(control, control_file, indent=2)
             man_asc.run_stages()
+            # Restore original download_run setting
+            control["download_run"] = original_download_run
+            with open("control.json", "w") as control_file:
+                json.dump(control, control_file, indent=2)
              
             return True
 
