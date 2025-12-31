@@ -87,55 +87,66 @@ class Download:
         
         self.print_lock = threading.Lock()  # Ensure thread-safe printing
         
-        # Create necessary directories if they don't exist
-        os.makedirs(self.config["project_definition"]["raw_data_folder"], exist_ok=True)
-        os.makedirs(self.config["project_definition"]["master_folder"], exist_ok=True)
-        os.makedirs(self.config["project_definition"]["slaves_folder"], exist_ok=True)
+        # Get base data folder path
+        data_folder = self.config["project_definition"]["data_folder"]
+        
+        # Create direction-specific folders (master_DESC, master_ASC, slaves_DESC, slaves_ASC)
+        self.master_desc_folder = os.path.join(data_folder, "master_DESC")
+        self.master_asc_folder = os.path.join(data_folder, "master_ASC")
+        self.slaves_desc_folder = os.path.join(data_folder, "slaves_DESC")
+        self.slaves_asc_folder = os.path.join(data_folder, "slaves_ASC")
+        
+        # Create all direction-specific folders
+        for folder in [self.master_desc_folder, self.master_asc_folder, 
+                       self.slaves_desc_folder, self.slaves_asc_folder]:
+            os.makedirs(folder, exist_ok=True)
+        
         os.makedirs(self.config["project_definition"]["data_folder"], exist_ok=True)
         
-        self.processed_files = os.listdir(self.config["project_definition"]["master_folder"]) + os.listdir(self.config["project_definition"]["slaves_folder"])
+        # Get processed files from all direction-specific folders
+        self.processed_files = []
+        for folder in [self.master_desc_folder, self.master_asc_folder, 
+                       self.slaves_desc_folder, self.slaves_asc_folder]:
+            if os.path.exists(folder):
+                self.processed_files.extend(os.listdir(folder))
 
+    def _get_direction_folders(self, direction):
+        """Get master and slaves folder paths for a given direction."""
+        direction = direction.upper() if direction else ""
+        if 'DESCENDING' in direction or 'DESC' in direction:
+            return self.master_desc_folder, self.slaves_desc_folder
+        elif 'ASCENDING' in direction or 'ASC' in direction:
+            return self.master_asc_folder, self.slaves_asc_folder
+        else:
+            # Default to DESC if direction is unclear
+            return self.master_desc_folder, self.slaves_desc_folder
+    
     def _initialize_monthly_data(self):
         """Initialize monthly data tracking from existing processed data, organized by direction."""
-        # Get direction from config or project name
-        direction = self.config["search_parameters"].get("direction")
-        direction = direction.upper() if direction else ""
-        if not direction:
-            # Try to infer from project name
-            if self.project_name.endswith("_DESC"):
-                direction = "DESCENDING"
-            elif self.project_name.endswith("_ASC"):
-                direction = "ASCENDING"
-        
-        # Get list of already processed images (direction-specific since folders are direction-specific)
-        if os.path.exists(self.config["project_definition"]["master_folder"]):
-            for folder in os.listdir(self.config["project_definition"]["master_folder"]):
-                date = self._extract_date_from_name(folder)
-                if date:
-                    month_key = date[0:6]  # YYYYMM
-                    if month_key not in self.monthly_data:
-                        self.monthly_data[month_key] = {'processed': [], 'incomplete': []}
-                    self.monthly_data[month_key]['processed'].append(date)
-                
-        if os.path.exists(self.config["project_definition"]["slaves_folder"]):
-            for folder in os.listdir(self.config["project_definition"]["slaves_folder"]):
-                date = self._extract_date_from_name(folder)
-                if date:
-                    month_key = date[0:6]  # YYYYMM
-                    if month_key not in self.monthly_data:
-                        self.monthly_data[month_key] = {'processed': [], 'incomplete': []}
-                    self.monthly_data[month_key]['processed'].append(date)
-        
-        # Track incomplete downloads (direction-specific)
-        if os.path.exists(self.config["project_definition"]["raw_data_folder"]):
-            for file in os.listdir(self.config["project_definition"]["raw_data_folder"]):
-                if file.endswith('.zip'):
-                    date = self._extract_date_from_name(file)
+        # Get list of already processed images from all direction-specific folders
+        for master_folder, slaves_folder in [
+            (self.master_desc_folder, self.slaves_desc_folder),
+            (self.master_asc_folder, self.slaves_asc_folder)
+        ]:
+            if os.path.exists(master_folder):
+                for folder in os.listdir(master_folder):
+                    date = self._extract_date_from_name(folder)
                     if date:
                         month_key = date[0:6]  # YYYYMM
                         if month_key not in self.monthly_data:
                             self.monthly_data[month_key] = {'processed': [], 'incomplete': []}
-                        self.monthly_data[month_key]['incomplete'].append(date)
+                        if date not in self.monthly_data[month_key]['processed']:
+                            self.monthly_data[month_key]['processed'].append(date)
+                
+            if os.path.exists(slaves_folder):
+                for folder in os.listdir(slaves_folder):
+                    date = self._extract_date_from_name(folder)
+                    if date:
+                        month_key = date[0:6]  # YYYYMM
+                        if month_key not in self.monthly_data:
+                            self.monthly_data[month_key] = {'processed': [], 'incomplete': []}
+                        if date not in self.monthly_data[month_key]['processed']:
+                            self.monthly_data[month_key]['processed'].append(date)
 
     def _extract_date_from_name(self, name):
         """Extract date from folder or file name. Returns None if no valid date found."""
@@ -428,7 +439,7 @@ class Download:
             self.logger.info(message)
 
     def _download_products(self, product_results):
-        """Download products to slaves folder (master selection handled later by _2_master_sel.py)."""
+        """Download products to direction-specific slaves folders (master selection handled later by _2_master_sel.py)."""
         if not product_results:
             return []
             
@@ -439,8 +450,17 @@ class Download:
             file_name = file_id.split("-")[0] + ".zip"
             date_str = file_id[17:25]
             
+            # Determine direction from search result
+            product_direction = result.properties.get('flightDirection', '').upper()
+            if not product_direction:
+                # Try to infer from fileID or use default
+                product_direction = "DESCENDING"  # Default fallback
+            
+            # Get direction-specific folders
+            _, slaves_folder = self._get_direction_folders(product_direction)
+            
             # Create slave folder for this date (master will be moved later by _2_master_sel.py)
-            slave_folder = os.path.join(self.config["project_definition"]["slaves_folder"], date_str)
+            slave_folder = os.path.join(slaves_folder, date_str)
             os.makedirs(slave_folder, exist_ok=True)
             
             file_path = os.path.join(slave_folder, file_name)
@@ -520,38 +540,37 @@ class Download:
             return file_name
         # Check if file is already processed (only skip if it's actually complete)
         date_str = file_id[17:25]
-        if date_str in self.processed_files:
-            # Check if the file actually exists and is complete in the processed folders
-            master_folder = os.path.join(self.config["project_definition"]["master_folder"], date_str)
-            slave_folder = os.path.join(self.config["project_definition"]["slaves_folder"], date_str)
-            
-            # Check if file exists in master folder
-            master_file_path = os.path.join(master_folder, file_name)
-            if os.path.exists(master_file_path) and os.path.getsize(master_file_path) == expected_size:
-                self._log_status("-> Master file already processed. Skipping this product...")
-                with self.progress_lock:
-                    self.downloaded_bytes += expected_size
-                    if self.progress_bar:
-                        self.progress_bar.update(expected_size)
-                        self.download_status[file_name] = "Skipped (Already Processed)"
-                        self.progress_bar.set_description(f"Downloaded: {len([s for s in self.download_status.values() if s == 'Complete'])}/{len(self.search_result)}")
-                return file_name
-            
-            # Check if file exists in slave folder
-            slave_file_path = os.path.join(slave_folder, file_name)
-            if os.path.exists(slave_file_path) and os.path.getsize(slave_file_path) == expected_size:
-                self._log_status("-> Slave file already processed. Skipping this product...")
-                with self.progress_lock:
-                    self.downloaded_bytes += expected_size
-                    if self.progress_bar:
-                        self.progress_bar.update(expected_size)
-                        self.download_status[file_name] = "Skipped (Already Processed)"
-                        self.progress_bar.set_description(f"Downloaded: {len([s for s in self.download_status.values() if s == 'Complete'])}/{len(self.search_result)}")
-                return file_name
-            
-            # If we reach here, the date is in processed_files but the file is not actually complete
-            # This means it's a partial download that needs to be resumed
-            self._log_status(f"-> Partial download detected for {file_name}. Resuming...")
+        # Determine direction from search result
+        product_direction = result.properties.get('flightDirection', '').upper()
+        if not product_direction:
+            product_direction = "DESCENDING"  # Default fallback
+        
+        # Get direction-specific folders
+        master_folder_dir, slave_folder_dir = self._get_direction_folders(product_direction)
+        
+        # Check if file exists in direction-specific master folder
+        master_folder = os.path.join(master_folder_dir, date_str)
+        master_file_path = os.path.join(master_folder, file_name)
+        if os.path.exists(master_file_path) and os.path.getsize(master_file_path) == expected_size:
+            self._log_status("-> Master file already processed. Skipping this product...")
+            with self.progress_lock:
+                self.downloaded_bytes += expected_size
+                if self.progress_bar:
+                    self.progress_bar.update(expected_size)
+                    self.download_status[file_name] = "Skipped (Already Processed)"
+                    self.progress_bar.set_description(f"Downloaded: {len([s for s in self.download_status.values() if s == 'Complete'])}/{len(self.search_result)}")
+            return file_name
+        
+        # Check if file exists in direction-specific slave folder (savepath is already the correct folder)
+        if os.path.exists(file_path) and os.path.getsize(file_path) == expected_size:
+            self._log_status("-> Slave file already processed. Skipping this product...")
+            with self.progress_lock:
+                self.downloaded_bytes += expected_size
+                if self.progress_bar:
+                    self.progress_bar.update(expected_size)
+                    self.download_status[file_name] = "Skipped (Already Processed)"
+                    self.progress_bar.set_description(f"Downloaded: {len([s for s in self.download_status.values() if s == 'Complete'])}/{len(self.search_result)}")
+            return file_name
         url = result.properties["url"]
         headers = {"Range": f"bytes={current_size}-"} if current_size > 0 else {}
         
@@ -652,9 +671,10 @@ class Download:
             return percentage
 
 
-    def download(self, savepath):
-        """Download files using monthly scheduling strategy. All products downloaded to slaves folder; master selection handled by _2_master_sel.py."""
-        os.makedirs(savepath, exist_ok=True)
+    def download(self, savepath=None):
+        """Download files using monthly scheduling strategy. All products downloaded to direction-specific slaves folders; master selection handled by _2_master_sel.py."""
+        # savepath parameter is kept for compatibility but not used anymore
+        # Products are downloaded directly to direction-specific folders (slaves_DESC, slaves_ASC)
         
         if not self.search_result:
             self._log_status("No products found to download")

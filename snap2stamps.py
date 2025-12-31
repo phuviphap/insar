@@ -299,17 +299,11 @@ class Manager:
                 time.sleep(2)
                 downloader = Download(results, self.download_on, self.project_name)
                 if results:
-                    print(f"-> Found {len(results)} products. Downloading all...")
-                    print("-> Note: Products will be organized by direction after download")
-                    download_success = downloader.download(self.config['project_definition']['raw_data_folder'])
+                    print(f"-> Found {len(results)} products. Downloading directly to direction-specific folders...")
+                    print("-> Products will be saved to master_DESC, master_ASC, slaves_DESC, slaves_ASC folders")
+                    download_success = downloader.download()  # No savepath needed - downloads directly to direction-specific folders
                     if not download_success:
                         print("WARNING: Some downloads failed, but continuing with available data...")
-                    time.sleep(2)
-                    
-                    # Organize downloaded products by direction
-                    print(f"############## Organizing products by direction ##############")
-                    self._organize_products_by_direction()
-                    print("\n")
                     time.sleep(2)
                 else:
                     print("-> No new products. Skip downloading and processing!")
@@ -387,7 +381,8 @@ class Manager:
             if results:
                 print(f"-> Found {len(results)} products. Downloading...")
                 print("-> Note: This step also includes burst finding and splitting for all products")
-                download_success = downloader.download(self.config['project_definition']['raw_data_folder'])
+                print("-> Products will be saved to direction-specific folders (master_DESC, master_ASC, slaves_DESC, slaves_ASC)")
+                download_success = downloader.download()  # Downloads directly to direction-specific folders
                 if not download_success:
                     print("WARNING: Some downloads failed, but continuing with available data...")
                     print("-> The workflow will proceed with whatever data was successfully downloaded")
