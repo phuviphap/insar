@@ -205,7 +205,18 @@ class Manager:
         # Auto-detect mix mode/split processing if direction is not specified
         if not self.direction:
             print("Direction not specified. Automatically processing both ASCENDING and DESCENDING orbits separately.")
-             
+            print("-> Each orbit direction will be processed independently with separate project folders.")
+            
+            # Ensure sub-project configs have correct direction set
+            # This ensures searches are filtered by direction
+            desc_config = self.config_parser.get_project_config(f"{self.project_name}_DESC")
+            desc_config['search_parameters']['direction'] = 'DESCENDING'
+            self.config_parser.update_project_config(f"{self.project_name}_DESC", desc_config)
+            
+            asc_config = self.config_parser.get_project_config(f"{self.project_name}_ASC")
+            asc_config['search_parameters']['direction'] = 'ASCENDING'
+            self.config_parser.update_project_config(f"{self.project_name}_ASC", asc_config)
+            
             # DESCENDING
             print("\n>>> Launching DESCENDING chain <<<")
             man_desc = Manager(self.bbox, "DESCENDING", self.frame, self.sub_swath, 

@@ -99,9 +99,16 @@ class ConfigParser:
         })
 
         # Search parameters
+        # Set direction based on project name suffix, or None if base project
+        direction = None
+        if project_name.endswith("_ASC"):
+            direction = "ASCENDING"
+        elif project_name.endswith("_DESC"):
+            direction = "DESCENDING"
+        
         ensure_section('search_parameters', {
             'datalake': normalize(f"{base_dir}/data/lake.json"),
-            'direction': None,  # None means search both ASCENDING and DESCENDING
+            'direction': direction,  # Set based on project name suffix, or None for base project
             'frame': None
         })
 
@@ -289,7 +296,12 @@ class Initialize:
             },
             'search_parameters': {
                 'datalake': cache_files['datalake'],
-                'direction': self.direction if self.direction and self.direction.strip() else None,
+                # Set direction: use provided direction, or infer from project name suffix, or None
+                'direction': self.direction if self.direction and self.direction.strip() else (
+                    "ASCENDING" if self.project_name.endswith("_ASC") else (
+                        "DESCENDING" if self.project_name.endswith("_DESC") else None
+                    )
+                ),
                 'frame': self.frame
             },
             'processing_parameters': {

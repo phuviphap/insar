@@ -96,8 +96,17 @@ class Download:
         self.processed_files = os.listdir(self.config["project_definition"]["master_folder"]) + os.listdir(self.config["project_definition"]["slaves_folder"])
 
     def _initialize_monthly_data(self):
-        """Initialize monthly data tracking from existing processed data."""
-        # Get list of already processed images
+        """Initialize monthly data tracking from existing processed data, organized by direction."""
+        # Get direction from config or project name
+        direction = self.config["search_parameters"].get("direction", "").upper()
+        if not direction:
+            # Try to infer from project name
+            if self.project_name.endswith("_DESC"):
+                direction = "DESCENDING"
+            elif self.project_name.endswith("_ASC"):
+                direction = "ASCENDING"
+        
+        # Get list of already processed images (direction-specific since folders are direction-specific)
         if os.path.exists(self.config["project_definition"]["master_folder"]):
             for folder in os.listdir(self.config["project_definition"]["master_folder"]):
                 date = self._extract_date_from_name(folder)
@@ -116,7 +125,7 @@ class Download:
                         self.monthly_data[month_key] = {'processed': [], 'incomplete': []}
                     self.monthly_data[month_key]['processed'].append(date)
         
-        # Track incomplete downloads
+        # Track incomplete downloads (direction-specific)
         if os.path.exists(self.config["project_definition"]["raw_data_folder"]):
             for file in os.listdir(self.config["project_definition"]["raw_data_folder"]):
                 if file.endswith('.zip'):
@@ -184,10 +193,19 @@ class Download:
             return False, f"Verification error: {str(e)}"
 
     def _organize_by_months(self, search_results):
-        """Organize search results by months and apply monthly limits."""
+        """Organize search results by months and apply monthly limits per direction."""
+        # Get direction from config or project name
+        direction = self.config["search_parameters"].get("direction", "").upper()
+        if not direction:
+            # Try to infer from project name
+            if self.project_name.endswith("_DESC"):
+                direction = "DESCENDING"
+            elif self.project_name.endswith("_ASC"):
+                direction = "ASCENDING"
+        
         monthly_products = {}
         
-        # First, organize all products by month
+        # First, organize all products by month (all products in search_results are for this direction)
         for result in search_results:
             file_id = result.properties['fileID']
             date_str = file_id[17:25]  # Extract date YYYYMMDD
@@ -202,18 +220,20 @@ class Download:
             monthly_products[month_key] = sorted(monthly_products[month_key], 
                                                key=lambda x: x.properties['fileID'][17:25])
         
-        # Apply monthly limits
+        # Apply monthly limits per direction
+        # Since each project processes only one direction, existing_count is already direction-specific
         filtered_monthly_products = {}
         total_before = sum(len(products) for products in monthly_products.values())
         total_after = 0
         
         for month_key, products in monthly_products.items():
-            # Check existing data for this month
+            # Check existing data for this month (already direction-specific since folders are direction-specific)
             existing_count = 0
             if month_key in self.monthly_data:
                 existing_count = len(self.monthly_data[month_key]['processed']) + len(self.monthly_data[month_key]['incomplete'])
             
-            # Calculate how many new products we can add
+            # Calculate how many new products we can add for THIS direction
+            # MAX_DATE applies per direction, so each direction can have up to MAX_DATE products per month
             available_slots = max(0, self.max_date - existing_count)
             
             if available_slots > 0:
@@ -222,14 +242,18 @@ class Download:
                 filtered_monthly_products[month_key] = selected_products
                 total_after += len(selected_products)
                 
+                direction_str = direction if direction else "this direction"
                 if len(products) > available_slots:
-                    self.logger.info(f"Month {month_key}: Limited to {available_slots} products (had {len(products)}, monthly limit: {self.max_date}, existing: {existing_count})")
+                    self.logger.info(f"Month {month_key} ({direction_str}): Limited to {available_slots} products (had {len(products)}, monthly limit per direction: {self.max_date}, existing: {existing_count})")
                 else:
-                    self.logger.info(f"Month {month_key}: {len(products)} products (within limit)")
+                    self.logger.info(f"Month {month_key} ({direction_str}): {len(products)} products (within limit)")
             else:
-                self.logger.info(f"Month {month_key}: Skipped (monthly limit reached: {existing_count}/{self.max_date})")
+                direction_str = direction if direction else "this direction"
+                self.logger.info(f"Month {month_key} ({direction_str}): Skipped (monthly limit reached: {existing_count}/{self.max_date} per direction)")
         
-        self.logger.info(f"Monthly filtering: {total_before} → {total_after} products ({len(filtered_monthly_products)} months)")
+        direction_str = direction if direction else "this direction"
+        self.logger.info(f"Monthly filtering ({direction_str}): {total_before} → {total_after} products ({len(filtered_monthly_products)} months)")
+        self.logger.info(f"Note: MAX_DATE={self.max_date} applies per direction, so both directions combined can have up to {self.max_date * 2} products per month")
         
         return filtered_monthly_products
 
@@ -302,18 +326,42 @@ class Download:
             os.makedirs(slave_folder, exist_ok=True)
             
             file_path = os.path.join(slave_folder, file_name)
-            
-            # Check if already exists and complete
             expected_size = self._get_expected_size(file_id)
-            if os.path.exists(file_path) and expected_size and os.path.getsize(file_path) == expected_size:
-                self._log_status(f"Product {file_name} already exists and is complete")
-                successful_downloads.append(file_name)
-                continue
+            
+            # Check if already exists and verify it's complete
+            if os.path.exists(file_path) and expected_size:
+                # Verify file is complete and valid
+                is_complete, verification_msg = self._verify_download_completeness(file_path, expected_size)
+                if is_complete:
+                    self._log_status(f"Product {file_name} already exists and is complete ({verification_msg})")
+                    successful_downloads.append(file_name)
+                    continue
+                else:
+                    # File exists but is incomplete or corrupted, remove it and re-download
+                    self._log_status(f"Product {file_name} exists but is incomplete ({verification_msg}). Re-downloading...")
+                    try:
+                        os.remove(file_path)
+                    except Exception as e:
+                        self._log_status(f"Warning: Could not remove incomplete file {file_name}: {e}")
                 
             self._log_status(f"Downloading product: {file_name}")
             downloaded_file = self._resume_download(result, slave_folder)
+            
+            # Verify the download actually completed successfully
             if downloaded_file:
-                successful_downloads.append(downloaded_file)
+                # Double-check the file is complete after download
+                final_file_path = os.path.join(slave_folder, downloaded_file)
+                if os.path.exists(final_file_path) and expected_size:
+                    is_complete, verification_msg = self._verify_download_completeness(final_file_path, expected_size)
+                    if is_complete:
+                        successful_downloads.append(downloaded_file)
+                        self._log_status(f"Verified: {downloaded_file} is complete ({verification_msg})")
+                    else:
+                        self._log_status(f"Warning: {downloaded_file} download completed but verification failed ({verification_msg})")
+                else:
+                    self._log_status(f"Warning: {downloaded_file} reported as downloaded but file not found or size mismatch")
+            else:
+                self._log_status(f"Failed to download: {file_name}")
                 
         return successful_downloads
 
@@ -512,8 +560,8 @@ class Download:
         # Calculate total items to download
         total_items = len(all_filtered_products)
         
-        download_success = True
         successful_downloads = 0
+        failed_downloads = []
         
         try:
             # Calculate total download size for progress tracking
@@ -538,38 +586,75 @@ class Download:
                     if month_products:
                         self._log_status(f"Processing month {month_key}: {len(month_products)} products")
                         month_successful = self._download_products(month_products)
-                        successful_downloads += len(month_successful)
+                        month_successful_count = len(month_successful)
+                        successful_downloads += month_successful_count
+                        
+                        # Track failed downloads for this month
+                        month_failed = len(month_products) - month_successful_count
+                        if month_failed > 0:
+                            # Find which products failed
+                            successful_file_names = set(month_successful)
+                            for result in month_products:
+                                file_id = str(result.properties['fileID'])
+                                file_name = file_id.split("-")[0] + ".zip"
+                                if file_name not in successful_file_names:
+                                    failed_downloads.append(file_name)
                         
                         # Update download progress
                         percent = (successful_downloads / total_items * 100) if total_items > 0 else 0
                         print(f"PROGRESS:download:{successful_downloads}/{total_items}:{percent:.1f}")
                         
-                        if month_successful:
-                            self._log_status(f"Month {month_key}: {len(month_successful)} products downloaded successfully")
+                        if month_successful_count == len(month_products):
+                            self._log_status(f"Month {month_key}: All {month_successful_count}/{len(month_products)} products downloaded successfully")
+                        elif month_successful_count > 0:
+                            self._log_status(f"Month {month_key}: {month_successful_count}/{len(month_products)} products downloaded successfully ({month_failed} failed)")
                         else:
-                            self._log_status(f"Month {month_key}: No products downloaded successfully")
+                            self._log_status(f"Month {month_key}: No products downloaded successfully ({len(month_products)} failed)")
                     else:
                         self._log_status(f"Month {month_key}: No products to download")
-                
-                if successful_downloads > 0:
-                    self._log_status(f"Downloaded {successful_downloads}/{total_items} products successfully")
-                    download_success = True
-                else:
-                    self._log_status("No products downloaded successfully")
-                    download_success = False
             
             print("\n")  # Add a newline after progress bar completes
             
         finally:
             # Clean up any remaining resources
             pass
+        
+        # Verify all downloads are actually complete before reporting success
+        self._log_status("=== Verifying all downloads are complete ===")
+        verified_count = 0
+        for result in all_filtered_products:
+            file_id = str(result.properties['fileID'])
+            file_name = file_id.split("-")[0] + ".zip"
+            date_str = file_id[17:25]
+            expected_size = self._get_expected_size(file_id)
             
-        # Final status report
+            if expected_size:
+                file_path = os.path.join(self.config["project_definition"]["slaves_folder"], date_str, file_name)
+                if os.path.exists(file_path):
+                    is_complete, verification_msg = self._verify_download_completeness(file_path, expected_size)
+                    if is_complete:
+                        verified_count += 1
+                    else:
+                        if file_name not in failed_downloads:
+                            failed_downloads.append(file_name)
+                            self._log_status(f"Verification failed for {file_name}: {verification_msg}")
+                else:
+                    if file_name not in failed_downloads:
+                        failed_downloads.append(file_name)
+                        self._log_status(f"File not found: {file_name}")
+        
+        # Final status report - only success if ALL downloads completed
+        download_success = (verified_count == total_items)
+        
         if download_success:
-            self._log_status("All downloads completed successfully!")
+            self._log_status(f"✓ All downloads completed successfully! ({verified_count}/{total_items} products verified)")
             return True
         else:
-            self._log_status("Some downloads failed")
+            failed_count = total_items - verified_count
+            self._log_status(f"✗ Download incomplete: {verified_count}/{total_items} products downloaded successfully ({failed_count} failed)")
+            if failed_downloads:
+                self._log_status(f"Failed products: {', '.join(failed_downloads[:10])}" + 
+                               (f" ... and {len(failed_downloads) - 10} more" if len(failed_downloads) > 10 else ""))
             return False
 
     def _is_file_incomplete(self, file_path):
