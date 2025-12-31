@@ -98,7 +98,8 @@ class Download:
     def _initialize_monthly_data(self):
         """Initialize monthly data tracking from existing processed data, organized by direction."""
         # Get direction from config or project name
-        direction = self.config["search_parameters"].get("direction", "").upper()
+        direction = self.config["search_parameters"].get("direction")
+        direction = direction.upper() if direction else ""
         if not direction:
             # Try to infer from project name
             if self.project_name.endswith("_DESC"):
@@ -195,7 +196,8 @@ class Download:
     def _organize_by_months(self, search_results):
         """Organize search results by months and apply monthly limits per direction."""
         # Get direction from config or project name
-        direction = self.config["search_parameters"].get("direction", "").upper()
+        direction = self.config["search_parameters"].get("direction")
+        direction = direction.upper() if direction else ""
         if not direction:
             # Try to infer from project name
             if self.project_name.endswith("_DESC"):
