@@ -75,21 +75,43 @@ class ConfigParser:
         suffix = ""
         if project_name.endswith("_ASC") or project_name.endswith("_DESC"):
             suffix = "_" + project_name.split("_")[-1]
+        
+        # Always use direction-specific folders
+        # When direction is specified (suffix exists), use that specific direction folder
+        # When direction is not specified, default to DESCENDING but all direction folders will be created
+        if suffix:
+            # Direction-specific project: use the specific direction folder
+            master_folder = normalize(f"{base_dir}/data/master{suffix}/")
+            slaves_folder = normalize(f"{base_dir}/data/slaves{suffix}/")
+        else:
+            # Base project (no direction): use DESCENDING as default
+            master_folder = normalize(f"{base_dir}/data/master_DESC/")
+            slaves_folder = normalize(f"{base_dir}/data/slaves_DESC/")
 
-        # Project definition & paths
+        # Project definition & paths - always use direction-specific folders
         ensure_section('project_definition', {
             'project_folder': base_dir,
             'graphs_folder': normalize(f"{base_dir}/modules/snap2stamps/graphs/"),
             'log_folder': normalize(f"{base_dir}/logs{suffix}/"),
             'data_folder': normalize(f"{base_dir}/data/"),
-            'master_folder': normalize(f"{base_dir}/data/master{suffix}/"),
-            'slaves_folder': normalize(f"{base_dir}/data/slaves{suffix}/"),
-            'raw_data_folder': normalize(f"{base_dir}/data/raw/"),
+            'master_folder': master_folder,
+            'slaves_folder': slaves_folder,
+            'raw_data_folder': normalize(f"{base_dir}/data/raw/"),  # Kept for backward compatibility but not used
             'coreg_folder': normalize(f"{base_dir}/process/coreg{suffix}/"),
             'ifg_folder': normalize(f"{base_dir}/process/ifg{suffix}/"),
             'stamp_folder': normalize(f"{base_dir}/results{suffix}/"),
             'config_path': normalize(f"{base_dir}/modules/snap2stamps/bin/project.conf")
         })
+        
+        # Always create all direction-specific folders
+        direction_folders = [
+            normalize(f"{base_dir}/data/master_DESC/"),
+            normalize(f"{base_dir}/data/master_ASC/"),
+            normalize(f"{base_dir}/data/slaves_DESC/"),
+            normalize(f"{base_dir}/data/slaves_ASC/")
+        ]
+        for folder in direction_folders:
+            os.makedirs(folder, exist_ok=True)
 
         # Cache files
         ensure_section('cache_files', {
@@ -206,21 +228,43 @@ class Initialize:
         suffix = ""
         if project_name.endswith("_ASC") or project_name.endswith("_DESC"):
             suffix = "_" + project_name.split("_")[-1]
+        
+        # Always use direction-specific folders
+        # When direction is specified (suffix exists), use that specific direction folder
+        # When direction is not specified, default to DESCENDING but all direction folders will be created
+        if suffix:
+            # Direction-specific project: use the specific direction folder
+            master_folder_path = project_folder + f'/data/master{suffix}/'
+            slaves_folder_path = project_folder + f'/data/slaves{suffix}/'
+        else:
+            # Base project (no direction): use DESCENDING as default
+            master_folder_path = project_folder + '/data/master_DESC/'
+            slaves_folder_path = project_folder + '/data/slaves_DESC/'
 
-        # Define folder structure
+        # Always create all direction-specific folders first
+        direction_folders = [
+            project_folder + '/data/master_DESC/',
+            project_folder + '/data/master_ASC/',
+            project_folder + '/data/slaves_DESC/',
+            project_folder + '/data/slaves_ASC/'
+        ]
+        for folder in direction_folders:
+            os.makedirs(folder, exist_ok=True)
+
+        # Define folder structure - always use direction-specific folders
         folders = {
             'log_folder': project_folder + f'/logs{suffix}/',
             'data_folder': project_folder + '/data/',
-            'master_folder': project_folder + f'/data/master{suffix}/',
-            'slaves_folder': project_folder + f'/data/slaves{suffix}/',
-            'rawdata_folder': project_folder + '/data/raw/',
+            'master_folder': master_folder_path,
+            'slaves_folder': slaves_folder_path,
+            'rawdata_folder': project_folder + '/data/raw/',  # Kept for backward compatibility but not used
             'coreg_folder': project_folder + f'/process/coreg{suffix}/',
             'ifg_folder': project_folder + f'/process/ifg{suffix}/',
             'stamp_folder': project_folder + f'/results{suffix}/',
             'process_folder': project_folder + '/process/'
         }
         
-        # Create folders
+        # Create remaining folders
         for folder in folders.values():
             os.makedirs(folder, exist_ok=True)
         
