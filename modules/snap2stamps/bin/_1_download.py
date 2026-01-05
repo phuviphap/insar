@@ -880,26 +880,6 @@ class SLC_Search:
                             self.monthly_data[month_key] = {'processed': [], 'incomplete': []}
                         if date not in self.monthly_data[month_key]['processed']:
                             self.monthly_data[month_key]['processed'].append(date)
-        
-        # Track incomplete downloads
-        if os.path.exists(self.config["project_definition"]["raw_data_folder"]):
-            for file in os.listdir(self.config["project_definition"]["raw_data_folder"]):
-                if file.endswith('.zip'):
-                    date = self._extract_date_from_name(file)
-                    if date:
-                        month_key = date[0:6]  # YYYYMM
-                        if month_key not in self.monthly_data:
-                            self.monthly_data[month_key] = {'processed': [], 'incomplete': []}
-                        self.monthly_data[month_key]['incomplete'].append(date)
-        
-        # Debug logging
-        # print(f"-> Monthly data tracking initialized:")
-        # for month, data in self.monthly_data.items():
-        #     print(f"  {month}: processed={len(data['processed'])}, incomplete={len(data['incomplete'])}")
-        #     if data['processed']:
-        #         print(f"    processed: {sorted(data['processed'])}")
-        #     if data['incomplete']:
-        #         print(f"    incomplete: {sorted(data['incomplete'])}")
 
     def _setup_logger(self):
         """Set up logging."""
@@ -1042,67 +1022,12 @@ class SLC_Search:
         """Check if a file is incomplete based on size."""
         return float(os.path.getsize(file_path)) / 1024**3 <= 3.8
 
-    def _handle_existing_raw_data(self):
-        """Handle existing data in raw folder, process complete ones and return incomplete ones."""
-        if not os.path.exists(self.config["project_definition"]["raw_data_folder"]):
-            return []
-
-        complete_downloads = []
-        incomplete_downloads = []
-        processed_dates = set()  # Track processed dates to avoid duplicates
-
-        # First, get all processed dates from master and slaves folders
-        if os.path.exists(self.config["project_definition"]["master_folder"]):
-            for folder in os.listdir(self.config["project_definition"]["master_folder"]):
-                date = self._extract_date_from_name(folder)
-                if date:
-                    processed_dates.add(date)
-        if os.path.exists(self.config["project_definition"]["slaves_folder"]):
-            for folder in os.listdir(self.config["project_definition"]["slaves_folder"]):
-                date = self._extract_date_from_name(folder)
-                if date:
-                    processed_dates.add(date)
-
-        # Categorize existing raw data
-        for file in os.listdir(self.config["project_definition"]["raw_data_folder"]):
-            if file.endswith('.zip'):
-                file_path = os.path.join(self.config["project_definition"]["raw_data_folder"], file)
-                file_date = self._extract_date_from_name(file)
-
-                # Skip if already processed
-                if file_date and file_date in processed_dates:
-                    continue
-
-                if not self._is_file_incomplete(file_path):
-                    complete_downloads.append(file)
-                else:
-                    incomplete_downloads.append(file)
-
-        # Process complete downloads if any
-        if complete_downloads:
-            self.logger.info(f"Found {len(complete_downloads)} complete downloads to process")
-            self._process_downloaded_products()
-
-        # Return file IDs of incomplete downloads for resuming
-        return [f[0:32] for f in incomplete_downloads]  # Assuming standard Sentinel-1 file ID length
-
     def _filter_monthly_results(self, results):
         """Filter results based on existing data and max_date per month."""
         filtered_results = []
         monthly_counts = {month: self._get_monthly_count(month) for month in self.monthly_data.keys()}
         max_date = self.max_date if self.max_date and self.max_date > 0 and self.max_date != None else 1
-        # First, handle incomplete downloads
-        for month_key, data in self.monthly_data.items():
-            for file in data['incomplete']:
-                file_path = os.path.join(self.config["project_definition"]["raw_data_folder"], file)
-                if self._is_file_incomplete(file_path):
-                    # Find matching result in results
-                    for result in results:
-                        if result.properties['fileID'].split("-")[0] == file.split("-")[0]:
-                            filtered_results.append(result)
-                            monthly_counts[month_key] += 1
-                            break
-        # Then handle new downloads, respecting max_date
+        # Handle new downloads, respecting max_date
         for result in results:
             month_key = result.properties['fileID'][17:23]
             if month_key not in monthly_counts:
@@ -1121,26 +1046,8 @@ class SLC_Search:
         return filtered_results
 
     def _get_incomplete_products(self):
-        """Get list of incomplete products from raw data folder, master folder, and slaves folder."""
+        """Get list of incomplete products from master and slaves folders (.tmp files)."""
         incomplete_products = []
-        
-        # Scan raw data folder for incomplete .zip files
-        if os.path.exists(self.config["project_definition"]["raw_data_folder"]):
-            for file in os.listdir(self.config["project_definition"]["raw_data_folder"]):
-                if not file.endswith('.zip'):
-                    continue
-                    
-                file_path = os.path.join(self.config["project_definition"]["raw_data_folder"], file)
-                if self._is_file_incomplete(file_path):
-                    # Get the full file ID from filename
-                    file_id = file.split('.')[0]  # Remove .zip extension
-                    date = self._extract_date_from_name(file_id)
-                    incomplete_products.append({
-                        'file_id': file_id,
-                        'date': date,
-                        'path': file_path,
-                        'type': 'raw'
-                    })
         
         # Scan direction-specific master folders for .tmp files
         data_folder = self.config["project_definition"]["data_folder"]
@@ -1183,7 +1090,7 @@ class SLC_Search:
                                     'type': 'slave'
                                 })
         
-        self.logger.info(f"Found {len(incomplete_products)} incomplete products across all folders (raw, master, slaves)")
+        self.logger.info(f"Found {len(incomplete_products)} incomplete products across master and slaves folders")
         return incomplete_products
 
     def _scan_for_tmp_files(self):
@@ -1293,19 +1200,6 @@ class SLC_Search:
                 print(f"    ... and {len(contents) - 10} more items")
         else:
             print(f"  Slaves folder does not exist: {slaves_folder}")
-        
-        # Check raw folder
-        raw_folder = self.config["project_definition"]["raw_data_folder"]
-        if os.path.exists(raw_folder):
-            contents = [f for f in os.listdir(raw_folder) if f.endswith('.zip')]
-            print(f"  Raw folder ({raw_folder}): {len(contents)} zip files")
-            for item in contents[:5]:  # Show first 5 items
-                date = self._extract_date_from_name(item)
-                print(f"    {item} -> date: {date}")
-            if len(contents) > 5:
-                print(f"    ... and {len(contents) - 5} more files")
-        else:
-            print(f"  Raw folder does not exist: {raw_folder}")
 
     def _get_processed_products(self):
         """Get list of already processed products from master and slaves folders (excluding .tmp files)."""
@@ -1491,14 +1385,14 @@ class SLC_Search:
         
         self.logger.info(f"Found {len(tmp_results)} matching products for .tmp files")
         
-        # Step 3: Get incomplete products from raw folder (legacy support)
+        # Step 3: Get incomplete products from master and slaves folders (.tmp files)
         incomplete_products = self._get_incomplete_products()
         incomplete_dates = set(p['date'] for p in incomplete_products if p['date'])
         
         # Step 4: Get already processed products
         processed_dates = self._get_processed_products()
         
-        # Step 5: Search for incomplete products from raw folder (legacy support)
+        # Step 5: Search for incomplete products (.tmp files) that need to be resumed
         incomplete_results = []
         for product in incomplete_products:
             if not product['date']:
@@ -1577,7 +1471,7 @@ class SLC_Search:
                 final_results.append(result)
                 scheduled_fileids.add(fileid)
         
-        # Then add incomplete products that need to be resumed (legacy support)
+        # Then add incomplete products (.tmp files) that need to be resumed
         for result in incomplete_results:
             fileid = result.properties['fileID']
             if fileid not in scheduled_fileids:
@@ -1658,6 +1552,3 @@ if __name__ == "__main__":
     search = SLC_Search(2, ["20240101", None], "maychai")
     results = search.search()
     print(results)
-    #if results[0:1]:
-    #    downloader = Download(results[0:1])
-    #    downloader.download(search.RAWDATAFOLDER)
