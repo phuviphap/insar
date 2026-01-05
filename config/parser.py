@@ -71,22 +71,30 @@ class ConfigParser:
         def normalize(path: str) -> str:
             return path.replace('//', '/')
 
-        # Determine suffix for specific folders if using split processing
+        # Determine direction from project name suffix
+        direction = None
+        if project_name.endswith("_ASC"):
+            direction = "ASCENDING"
+        elif project_name.endswith("_DESC"):
+            direction = "DESCENDING"
+        
+        # Always use direction-specific folders following snap2stamps.py structure:
+        # data/master/DESCENDING, data/master/ASCENDING, data/slaves/DESCENDING, data/slaves/ASCENDING
+        # When direction is specified, use that specific direction folder
+        # When direction is not specified, default to DESCENDING but all direction folders will be created
+        if direction:
+            # Direction-specific project: use the specific direction folder
+            master_folder = normalize(f"{base_dir}/data/master/{direction}/")
+            slaves_folder = normalize(f"{base_dir}/data/slaves/{direction}/")
+        else:
+            # Base project (no direction): use DESCENDING as default
+            master_folder = normalize(f"{base_dir}/data/master/DESCENDING/")
+            slaves_folder = normalize(f"{base_dir}/data/slaves/DESCENDING/")
+
+        # Determine suffix for other folders (logs, coreg, ifg, results) if using split processing
         suffix = ""
         if project_name.endswith("_ASC") or project_name.endswith("_DESC"):
             suffix = "_" + project_name.split("_")[-1]
-        
-        # Always use direction-specific folders
-        # When direction is specified (suffix exists), use that specific direction folder
-        # When direction is not specified, default to DESCENDING but all direction folders will be created
-        if suffix:
-            # Direction-specific project: use the specific direction folder
-            master_folder = normalize(f"{base_dir}/data/master{suffix}/")
-            slaves_folder = normalize(f"{base_dir}/data/slaves{suffix}/")
-        else:
-            # Base project (no direction): use DESCENDING as default
-            master_folder = normalize(f"{base_dir}/data/master_DESC/")
-            slaves_folder = normalize(f"{base_dir}/data/slaves_DESC/")
 
         # Project definition & paths - always use direction-specific folders
         ensure_section('project_definition', {
@@ -96,7 +104,6 @@ class ConfigParser:
             'data_folder': normalize(f"{base_dir}/data/"),
             'master_folder': master_folder,
             'slaves_folder': slaves_folder,
-            'raw_data_folder': normalize(f"{base_dir}/data/raw/"),  # Kept for backward compatibility but not used
             'coreg_folder': normalize(f"{base_dir}/process/coreg{suffix}/"),
             'ifg_folder': normalize(f"{base_dir}/process/ifg{suffix}/"),
             'stamp_folder': normalize(f"{base_dir}/results{suffix}/"),
@@ -105,10 +112,10 @@ class ConfigParser:
         
         # Always create all direction-specific folders
         direction_folders = [
-            normalize(f"{base_dir}/data/master_DESC/"),
-            normalize(f"{base_dir}/data/master_ASC/"),
-            normalize(f"{base_dir}/data/slaves_DESC/"),
-            normalize(f"{base_dir}/data/slaves_ASC/")
+            normalize(f"{base_dir}/data/master/DESCENDING/"),
+            normalize(f"{base_dir}/data/master/ASCENDING/"),
+            normalize(f"{base_dir}/data/slaves/DESCENDING/"),
+            normalize(f"{base_dir}/data/slaves/ASCENDING/")
         ]
         for folder in direction_folders:
             os.makedirs(folder, exist_ok=True)
@@ -121,13 +128,7 @@ class ConfigParser:
         })
 
         # Search parameters
-        # Set direction based on project name suffix, or None if base project
-        direction = None
-        if project_name.endswith("_ASC"):
-            direction = "ASCENDING"
-        elif project_name.endswith("_DESC"):
-            direction = "DESCENDING"
-        
+        # Direction is already determined above
         ensure_section('search_parameters', {
             'datalake': normalize(f"{base_dir}/data/lake.json"),
             'direction': direction,  # Set based on project name suffix, or None for base project
@@ -224,29 +225,37 @@ class Initialize:
             project_in_disk = project_folder[0].upper()
             project_folder = f"{project_in_disk}:{project_folder.split(':')[1]}"
         
-        # Determine suffix for specific folders if using split processing
+        # Determine direction from project name suffix
+        direction = None
+        if project_name.endswith("_ASC"):
+            direction = "ASCENDING"
+        elif project_name.endswith("_DESC"):
+            direction = "DESCENDING"
+        
+        # Always use direction-specific folders following snap2stamps.py structure:
+        # data/master/DESCENDING, data/master/ASCENDING, data/slaves/DESCENDING, data/slaves/ASCENDING
+        # When direction is specified, use that specific direction folder
+        # When direction is not specified, default to DESCENDING but all direction folders will be created
+        if direction:
+            # Direction-specific project: use the specific direction folder
+            master_folder_path = project_folder + f'/data/master/{direction}/'
+            slaves_folder_path = project_folder + f'/data/slaves/{direction}/'
+        else:
+            # Base project (no direction): use DESCENDING as default
+            master_folder_path = project_folder + '/data/master/DESCENDING/'
+            slaves_folder_path = project_folder + '/data/slaves/DESCENDING/'
+        
+        # Determine suffix for other folders (logs, coreg, ifg, results) if using split processing
         suffix = ""
         if project_name.endswith("_ASC") or project_name.endswith("_DESC"):
             suffix = "_" + project_name.split("_")[-1]
-        
-        # Always use direction-specific folders
-        # When direction is specified (suffix exists), use that specific direction folder
-        # When direction is not specified, default to DESCENDING but all direction folders will be created
-        if suffix:
-            # Direction-specific project: use the specific direction folder
-            master_folder_path = project_folder + f'/data/master{suffix}/'
-            slaves_folder_path = project_folder + f'/data/slaves{suffix}/'
-        else:
-            # Base project (no direction): use DESCENDING as default
-            master_folder_path = project_folder + '/data/master_DESC/'
-            slaves_folder_path = project_folder + '/data/slaves_DESC/'
 
         # Always create all direction-specific folders first
         direction_folders = [
-            project_folder + '/data/master_DESC/',
-            project_folder + '/data/master_ASC/',
-            project_folder + '/data/slaves_DESC/',
-            project_folder + '/data/slaves_ASC/'
+            project_folder + '/data/master/DESCENDING/',
+            project_folder + '/data/master/ASCENDING/',
+            project_folder + '/data/slaves/DESCENDING/',
+            project_folder + '/data/slaves/ASCENDING/'
         ]
         for folder in direction_folders:
             os.makedirs(folder, exist_ok=True)
@@ -257,7 +266,6 @@ class Initialize:
             'data_folder': project_folder + '/data/',
             'master_folder': master_folder_path,
             'slaves_folder': slaves_folder_path,
-            'rawdata_folder': project_folder + '/data/raw/',  # Kept for backward compatibility but not used
             'coreg_folder': project_folder + f'/process/coreg{suffix}/',
             'ifg_folder': project_folder + f'/process/ifg{suffix}/',
             'stamp_folder': project_folder + f'/results{suffix}/',
@@ -327,7 +335,6 @@ class Initialize:
                 'master_folder': folders['master_folder'],
                 'master': folders['master_folder'] + os.listdir(folders['master_folder'])[0] + f"/{os.listdir(folders['master_folder'])[0]}_M.dim" if os.listdir(folders['master_folder']) else "",
                 'slaves_folder': folders['slaves_folder'],
-                'raw_data_folder': folders['rawdata_folder'],
                 'coreg_folder': folders['coreg_folder'],
                 'ifg_folder': folders['ifg_folder'],
                 'stamp_folder': folders['stamp_folder'],
