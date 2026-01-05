@@ -100,13 +100,13 @@ class ConfigParser:
         ensure_section('project_definition', {
             'project_folder': base_dir,
             'graphs_folder': normalize(f"{base_dir}/modules/snap2stamps/graphs/"),
-            'log_folder': normalize(f"{base_dir}/logs{suffix}/"),
+            'log_folder': normalize(f"{base_dir}/logs/"),
             'data_folder': normalize(f"{base_dir}/data/"),
             'master_folder': master_folder,
             'slaves_folder': slaves_folder,
-            'coreg_folder': normalize(f"{base_dir}/process/coreg{suffix}/"),
-            'ifg_folder': normalize(f"{base_dir}/process/ifg{suffix}/"),
-            'stamp_folder': normalize(f"{base_dir}/results{suffix}/"),
+            'coreg_folder': normalize(f"{base_dir}/process/coreg/"),
+            'ifg_folder': normalize(f"{base_dir}/process/ifg/"),
+            'stamp_folder': normalize(f"{base_dir}/results/"),
             'config_path': normalize(f"{base_dir}/modules/snap2stamps/bin/project.conf")
         })
         
@@ -124,7 +124,7 @@ class ConfigParser:
         ensure_section('cache_files', {
             'download_cache': normalize(f"{base_dir}/data/download_cache.txt"),
             'broken_cache': normalize(f"{base_dir}/data/broken_cache.txt"),
-            'baseline_cache': normalize(f"{base_dir}/data/baseline_cache{suffix}.txt")
+            'baseline_cache': normalize(f"{base_dir}/data/baseline_cache.txt")
         })
 
         # Search parameters
