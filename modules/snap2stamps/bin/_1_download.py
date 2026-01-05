@@ -1331,17 +1331,36 @@ class SLC_Search:
         """Search for a specific product by date."""
         try:
             search_date = datetime.strptime(date, "%Y%m%d")
+            
+            # Get direction and appropriate frame
+            direction = self.config["search_parameters"].get("direction")
+            frame_to_use = None
+            
+            if direction and direction.strip():
+                direction_upper = direction.strip().upper()
+                if direction_upper == "DESCENDING":
+                    frame_to_use = self.config["search_parameters"].get("frame_desc")
+                elif direction_upper == "ASCENDING":
+                    frame_to_use = self.config["search_parameters"].get("frame_asc")
+            
+            # Fallback to regular frame if direction-specific frames not set
+            if frame_to_use is None:
+                frame_to_use = self.config["search_parameters"].get("frame")
+            
+            if frame_to_use is None:
+                self.logger.error(f"No frame number available for search")
+                return []
+            
             # Build search parameters
             search_params = {
                 "platform": ["Sentinel-1A", "Sentinel-1C"],
                 "processingLevel": "SLC",
                 "intersectsWith": self.AOI,
-                "frame": int(self.config["search_parameters"]["frame"]),
+                "frame": int(frame_to_use),
                 "start": search_date - timedelta(days=1),
                 "end": search_date + timedelta(days=1)
             }
             # Only add flightDirection if direction is specified
-            direction = self.config["search_parameters"].get("direction")
             if direction and direction.strip():
                 search_params["flightDirection"] = direction
             results = self._safe_search(**search_params)
@@ -1431,12 +1450,31 @@ class SLC_Search:
         for direction in directions_to_search:
             try:
                 self.logger.info(f"Searching for {direction} products in date range: {self.start_date.strftime('%d/%m/%Y')} to {self.end_date.strftime('%d/%m/%Y')}")
+                
+                # Get the appropriate frame number for this direction
+                # Check if frame_desc and frame_asc are specified (for dual-frame mode)
+                frame_to_use = None
+                if direction.upper() == "DESCENDING":
+                    frame_to_use = self.config["search_parameters"].get("frame_desc")
+                elif direction.upper() == "ASCENDING":
+                    frame_to_use = self.config["search_parameters"].get("frame_asc")
+                
+                # Fallback to regular frame if direction-specific frames not set
+                if frame_to_use is None:
+                    frame_to_use = self.config["search_parameters"].get("frame")
+                
+                if frame_to_use is None:
+                    self.logger.error(f"No frame number specified for {direction} direction")
+                    continue
+                
+                self.logger.info(f"Using frame {frame_to_use} for {direction} direction")
+                
                 # Build search parameters
                 search_params = {
                     "platform": ["Sentinel-1A", "Sentinel-1C"],
                     "processingLevel": "SLC",
                     "intersectsWith": self.AOI,
-                    "frame": int(self.config["search_parameters"]["frame"]),
+                    "frame": int(frame_to_use),
                     "start": self.start_date,
                     "end": self.end_date,
                     "flightDirection": direction

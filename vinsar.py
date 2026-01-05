@@ -26,7 +26,12 @@ if __name__ == "__main__":
     bbox = list(config["BBOX"])
     # DIRECTION is optional - if not specified or empty, search both directions
     direction = str(config.get("DIRECTION", "")) if config.get("DIRECTION") else None
-    frame_no = int(config["FRAME"])
+    # FRAME can be a single number or a list [DESCENDING_frame, ASCENDING_frame]
+    frame_input = config["FRAME"]
+    if isinstance(frame_input, list):
+        frame_no = frame_input  # [desc_frame, asc_frame]
+    else:
+        frame_no = int(frame_input)  # Single frame number
     sub_swath = str(config["IW1"])
     max_date = int(config["MAX_DATE"])
     download_range = list(config["DOWNLOAD_RANGE"])

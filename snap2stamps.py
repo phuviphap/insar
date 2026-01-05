@@ -240,11 +240,49 @@ class Manager:
                         self.stack_size, self.uni, self.project_name)
                 print("\n")
                 time.sleep(2)
+                
+                # After Initialize, ensure config direction is explicitly set to None
+                # This is critical to ensure both directions are searched
+                base_config = self.config_parser.get_project_config(self.project_name)
+                base_config['search_parameters']['direction'] = None
+                self.config_parser.update_project_config(self.project_name, base_config)
+                print("-> Config updated: direction set to None to search both ASCENDING and DESCENDING")
+                time.sleep(0.5)  # Brief delay to ensure file is written
             
             # Download all products (both directions) to base folders
             if control["download_run"]:
                 print(f"############## Running: Step 2: Download SLC Images (All Directions) ##############")
                 print("-> Searching for new products (both ASCENDING and DESCENDING)...")
+                
+                # Handle frame: can be a single number or list [desc_frame, asc_frame]
+                frame_desc = None
+                frame_asc = None
+                if isinstance(self.frame, list):
+                    frame_desc = self.frame[0] if len(self.frame) > 0 else None
+                    frame_asc = self.frame[1] if len(self.frame) > 1 else None
+                    print(f"-> Frame configuration: DESCENDING={frame_desc}, ASCENDING={frame_asc}")
+                else:
+                    frame_desc = self.frame
+                    frame_asc = self.frame
+                    print(f"-> Using single frame number {self.frame} for both directions")
+                
+                # Verify config direction is None before searching
+                verify_config = self.config_parser.get_project_config(self.project_name)
+                config_direction = verify_config.get('search_parameters', {}).get('direction')
+                if config_direction:
+                    print(f"-> WARNING: Config direction is set to '{config_direction}'. Clearing it to search both directions...")
+                    verify_config['search_parameters']['direction'] = None
+                    self.config_parser.update_project_config(self.project_name, verify_config)
+                    time.sleep(0.5)
+                else:
+                    print(f"-> Config verified: direction is None - will search both ASCENDING and DESCENDING")
+                
+                # Store frame information in config for search to use
+                verify_config['search_parameters']['frame_desc'] = frame_desc
+                verify_config['search_parameters']['frame_asc'] = frame_asc
+                self.config_parser.update_project_config(self.project_name, verify_config)
+                time.sleep(0.5)
+                
                 # Search without direction filter to get all products
                 results = SLC_Search(self.max_date, self.download_on, self.project_name).search()
                 time.sleep(2)
@@ -271,7 +309,9 @@ class Manager:
             
             # DESCENDING
             print("\n>>> Launching DESCENDING chain <<<")
-            man_desc = Manager(self.bbox, "DESCENDING", self.frame, self.sub_swath, 
+            # Use appropriate frame for DESCENDING
+            frame_desc = self.frame[0] if isinstance(self.frame, list) else self.frame
+            man_desc = Manager(self.bbox, "DESCENDING", frame_desc, self.sub_swath, 
                                self.download_on, self.max_date, self.reest_flag, 
                                self.identity_master, self.max_perp, self.da_threshold, 
                                self.result_folder, self.renew_flag, self.process_range, 
@@ -292,7 +332,9 @@ class Manager:
             
             # ASCENDING
             print("\n>>> Launching ASCENDING chain <<<")
-            man_asc = Manager(self.bbox, "ASCENDING", self.frame, self.sub_swath, 
+            # Use appropriate frame for ASCENDING
+            frame_asc = self.frame[1] if isinstance(self.frame, list) else self.frame
+            man_asc = Manager(self.bbox, "ASCENDING", frame_asc, self.sub_swath, 
                                self.download_on, self.max_date, self.reest_flag, 
                                self.identity_master, self.max_perp, self.da_threshold, 
                                self.result_folder, self.renew_flag, self.process_range, 

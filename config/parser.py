@@ -196,7 +196,7 @@ class ConfigParser:
         return new_project
 
 class Initialize:
-    def __init__(self, bbox: List[float], direction: str, frame: int, sub_swath: Optional[str] = None, 
+    def __init__(self, bbox: List[float], direction: str, frame, sub_swath: Optional[str] = None, 
                  max_perp: Optional[float] = None, ptype: Optional[str] = None, 
                  stack_size: Optional[int] = None, unified_flag: Optional[int] = None,
                  project_name: str = "default", config_path: Optional[str] = None):
@@ -245,11 +245,6 @@ class Initialize:
             master_folder_path = project_folder + '/data/master/DESCENDING/'
             slaves_folder_path = project_folder + '/data/slaves/DESCENDING/'
         
-        # Determine suffix for other folders (logs, coreg, ifg, results) if using split processing
-        suffix = ""
-        if project_name.endswith("_ASC") or project_name.endswith("_DESC"):
-            suffix = "_" + project_name.split("_")[-1]
-
         # Always create all direction-specific folders first
         direction_folders = [
             project_folder + '/data/master/DESCENDING/',
@@ -262,13 +257,13 @@ class Initialize:
 
         # Define folder structure - always use direction-specific folders
         folders = {
-            'log_folder': project_folder + f'/logs{suffix}/',
+            'log_folder': project_folder + f'/logs/',
             'data_folder': project_folder + '/data/',
             'master_folder': master_folder_path,
             'slaves_folder': slaves_folder_path,
-            'coreg_folder': project_folder + f'/process/coreg{suffix}/',
-            'ifg_folder': project_folder + f'/process/ifg{suffix}/',
-            'stamp_folder': project_folder + f'/results{suffix}/',
+            'coreg_folder': project_folder + f'/process/coreg/',
+            'ifg_folder': project_folder + f'/process/ifg/',
+            'stamp_folder': project_folder + f'/results/',
             'process_folder': project_folder + '/process/'
         }
         
@@ -283,7 +278,7 @@ class Initialize:
         cache_files = {
             'download_cache': project_folder + '/data/download_cache.txt',
             'broken_cache': project_folder + '/data/broken_cache.txt',
-            'baseline_cache': project_folder + f'/data/baseline_cache{suffix}.txt',
+            'baseline_cache': project_folder + f'/data/baseline_cache.txt',
             'datalake': project_folder + '/data/lake.json'
         }
         
@@ -353,7 +348,10 @@ class Initialize:
                         "DESCENDING" if self.project_name.endswith("_DESC") else None
                     )
                 ),
-                'frame': self.frame
+                # Handle frame: can be a single number or list [desc_frame, asc_frame]
+                'frame': self.frame if not isinstance(self.frame, list) else self.frame[0] if len(self.frame) > 0 else None,
+                'frame_desc': self.frame[0] if isinstance(self.frame, list) and len(self.frame) > 0 else self.frame,
+                'frame_asc': self.frame[1] if isinstance(self.frame, list) and len(self.frame) > 1 else self.frame
             },
             'processing_parameters': {
                 'iw1': self.sub_swath if self.sub_swath != None else '',  # Will be auto-detected from BBOX during burst detection
