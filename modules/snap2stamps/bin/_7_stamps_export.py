@@ -28,9 +28,9 @@ class StaMPSExporter:
         if not os.path.exists(os.path.join(self.config["project_definition"]["stamp_folder"], self.project_result)):
             os.makedirs(os.path.join(self.config["project_definition"]["stamp_folder"], self.project_result), exist_ok=True)
 
-        with open(os.path.join(project_path, "in.json"), "r") as definition:
-            defi = json.load(definition)
-            self.IW = defi["IW1"]  
+        # Use detected subswath from config (set by burst detection based on BBOX)
+        # No longer depend on IW1 from in.json - it's auto-detected from BBOX
+        self.IW = self.config["processing_parameters"].get("iw1", "IW1")  # Fallback to IW1 if not set  
             
         # Remove old runs with provided to_remove
         if to_remove:
@@ -255,6 +255,14 @@ class StaMPSExporter:
         return []
     
     def export(self):
+        # Ensure burst detection has been performed (auto-detect from BBOX if not set)
+        from modules.snap2stamps.bin._3_find_bursts import Burst
+        burst_detector = Burst(self.project_name)
+        if not burst_detector.ensure_burst_detected():
+            print("-> Warning: Could not auto-detect subswath. Attempting to continue with existing config...")
+        # Update IW from config (may have been auto-detected)
+        self.IW = self.config["processing_parameters"].get("iw1", "IW1")
+        
         self.out_file.write(self.bar_message)
         message = '## StaMPS PSI export started:\n'
         print(message)

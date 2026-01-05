@@ -66,8 +66,43 @@ class MasterSplitter:
                 
                 _, tail = os.path.split(files[0])
                 outputname = tail[17:25] + '_M.dim'
+                
+                # Check if master is already processed
                 if tail[17:25] in os.listdir(self.config["project_definition"]["master_folder"]) and len(os.listdir(folder_path)) > 1:
                     print("Master image is already processed")
+                    # If config doesn't have iw1 set, try to detect it from existing .dim file or detect bursts
+                    if not self.config["processing_parameters"].get("iw1") or self.config["processing_parameters"]["iw1"] == "":
+                        print("-> Config missing subswath info. Detecting from existing master or bursts...")
+                        # Try to find existing .dim file to extract subswath
+                        dim_files = glob.glob(os.path.join(folder_path, '*_M.dim'))
+                        if dim_files:
+                            # Extract subswath from filename pattern (e.g., 20250110_IW1_M.dim)
+                            import re
+                            dim_filename = os.path.basename(dim_files[0])
+                            match = re.search(r'_IW([123])_', dim_filename)
+                            if match:
+                                detected_subswath = f"IW{match.group(1)}"
+                                self.config["processing_parameters"]["iw1"] = detected_subswath
+                                self.config_parser.update_project_config(self.project_name, self.config)
+                                print(f"-> Extracted subswath {detected_subswath} from existing master file")
+                            else:
+                                # Fallback: detect bursts from zip file
+                                found_burst, subswath, first_burst, last_burst = Burst(self.project_name).find_burst(folder_path, return_burst_info=True)
+                                if found_burst:
+                                    self.config["processing_parameters"]["iw1"] = subswath
+                                    self.config["processing_parameters"]["first_burst"] = first_burst
+                                    self.config["processing_parameters"]["last_burst"] = last_burst
+                                    self.config_parser.update_project_config(self.project_name, self.config)
+                                    print(f"-> Detected subswath {subswath} from burst analysis")
+                        else:
+                            # No .dim file found, detect bursts from zip
+                            found_burst, subswath, first_burst, last_burst = Burst(self.project_name).find_burst(folder_path, return_burst_info=True)
+                            if found_burst:
+                                self.config["processing_parameters"]["iw1"] = subswath
+                                self.config["processing_parameters"]["first_burst"] = first_burst
+                                self.config["processing_parameters"]["last_burst"] = last_burst
+                                self.config_parser.update_project_config(self.project_name, self.config)
+                                print(f"-> Detected subswath {subswath} from burst analysis")
                     if tail in os.listdir(folder_path):
                         print("Raw data detected. Deleting...")
                         os.remove(files[0])
@@ -77,6 +112,7 @@ class MasterSplitter:
                     continue
                 
                 if len(files) == 1:
+                    # Always detect bursts based on BBOX - no dependency on IW1 config
                     found_burst, subswath, first_burst, last_burst = Burst(self.project_name).find_burst(folder_path, return_burst_info=True)
                     if not found_burst:
                         print("No valid bursts found for master")
@@ -84,10 +120,12 @@ class MasterSplitter:
                         percent = (k / total_folders * 100) if total_folders > 0 else 100
                         print(f"PROGRESS:master_split:{k}/{total_folders}:{percent:.1f}")
                         continue
+                    # Update config with detected subswath (auto-detected from BBOX)
                     self.config["processing_parameters"]["iw1"] = subswath
                     self.config["processing_parameters"]["first_burst"] = first_burst
                     self.config["processing_parameters"]["last_burst"] = last_burst
                     self.config_parser.update_project_config(self.project_name, self.config)
+                    print(f"-> Auto-detected subswath {subswath} from BBOX overlap (bursts {first_burst}-{last_burst})")
                     graphxml = os.path.join(self.config["project_definition"]["graphs_folder"], 'slave_split_applyorbit.xml')
                     with open(graphxml, 'r') as file:
                         filedata = file.read()

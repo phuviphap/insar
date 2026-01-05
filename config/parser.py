@@ -349,7 +349,7 @@ class Initialize:
                 'frame': self.frame
             },
             'processing_parameters': {
-                'iw1': self.sub_swath if self.sub_swath != None else 'IW1',  # Default value from conf files
+                'iw1': self.sub_swath if self.sub_swath != None else '',  # Will be auto-detected from BBOX during burst detection
                 'first_burst': 5,  # Default value from conf files
                 'last_burst': 5,  # Default value from conf files
                 'old_master': os.listdir(folders['master_folder'])[0] if os.listdir(folders['master_folder']) else '',  # Will be set when master is selected

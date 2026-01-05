@@ -67,11 +67,12 @@ class Download:
         # Get base data folder path
         data_folder = self.config["project_definition"]["data_folder"]
         
-        # Create direction-specific folders (master_DESC, master_ASC, slaves_DESC, slaves_ASC)
-        self.master_desc_folder = os.path.join(data_folder, "master_DESC")
-        self.master_asc_folder = os.path.join(data_folder, "master_ASC")
-        self.slaves_desc_folder = os.path.join(data_folder, "slaves_DESC")
-        self.slaves_asc_folder = os.path.join(data_folder, "slaves_ASC")
+        # Create direction-specific folders following snap2stamps.py structure:
+        # data/master/DESCENDING, data/master/ASCENDING, data/slaves/DESCENDING, data/slaves/ASCENDING
+        self.master_desc_folder = os.path.join(data_folder, "master", "DESCENDING")
+        self.master_asc_folder = os.path.join(data_folder, "master", "ASCENDING")
+        self.slaves_desc_folder = os.path.join(data_folder, "slaves", "DESCENDING")
+        self.slaves_asc_folder = os.path.join(data_folder, "slaves", "ASCENDING")
         
         # Create all direction-specific folders
         os.makedirs(self.config["project_definition"]["data_folder"], exist_ok=True)
@@ -765,7 +766,14 @@ class Download:
             expected_size = self._get_expected_size(file_id)
             
             if expected_size:
-                file_path = os.path.join(self.config["project_definition"]["slaves_folder"], date_str, file_name)
+                # Determine direction from search result
+                product_direction = result.properties.get('flightDirection', '').upper()
+                if not product_direction:
+                    product_direction = "DESCENDING"  # Default fallback
+                
+                # Get direction-specific slaves folder
+                _, slaves_folder = self._get_direction_folders(product_direction)
+                file_path = os.path.join(slaves_folder, date_str, file_name)
                 if os.path.exists(file_path):
                     is_complete, verification_msg = self._verify_download_completeness(file_path, expected_size)
                     if is_complete:
@@ -841,24 +849,37 @@ class SLC_Search:
         # Track existing data by month
         self.monthly_data = {}
         
-        # Get list of already processed images
-        if os.path.exists(self.config["project_definition"]["master_folder"]):
-            for folder in os.listdir(self.config["project_definition"]["master_folder"]):
-                date = self._extract_date_from_name(folder)
-                if date:
-                    month_key = date[0:6]  # YYYYMM
-                    if month_key not in self.monthly_data:
-                        self.monthly_data[month_key] = {'processed': [], 'incomplete': []}
-                    self.monthly_data[month_key]['processed'].append(date)
+        # Get base data folder path
+        data_folder = self.config["project_definition"]["data_folder"]
+        
+        # Check new folder structure: data/master/DESCENDING, data/master/ASCENDING, data/slaves/DESCENDING, data/slaves/ASCENDING
+        master_desc_folder = os.path.join(data_folder, "master", "DESCENDING")
+        master_asc_folder = os.path.join(data_folder, "master", "ASCENDING")
+        slaves_desc_folder = os.path.join(data_folder, "slaves", "DESCENDING")
+        slaves_asc_folder = os.path.join(data_folder, "slaves", "ASCENDING")
+        
+        # Get list of already processed images from direction-specific folders
+        for master_folder in [master_desc_folder, master_asc_folder]:
+            if os.path.exists(master_folder):
+                for folder in os.listdir(master_folder):
+                    date = self._extract_date_from_name(folder)
+                    if date:
+                        month_key = date[0:6]  # YYYYMM
+                        if month_key not in self.monthly_data:
+                            self.monthly_data[month_key] = {'processed': [], 'incomplete': []}
+                        if date not in self.monthly_data[month_key]['processed']:
+                            self.monthly_data[month_key]['processed'].append(date)
                 
-        if os.path.exists(self.config["project_definition"]["slaves_folder"]):
-            for folder in os.listdir(self.config["project_definition"]["slaves_folder"]):
-                date = self._extract_date_from_name(folder)
-                if date:
-                    month_key = date[0:6]  # YYYYMM
-                    if month_key not in self.monthly_data:
-                        self.monthly_data[month_key] = {'processed': [], 'incomplete': []}
-                    self.monthly_data[month_key]['processed'].append(date)
+        for slaves_folder in [slaves_desc_folder, slaves_asc_folder]:
+            if os.path.exists(slaves_folder):
+                for folder in os.listdir(slaves_folder):
+                    date = self._extract_date_from_name(folder)
+                    if date:
+                        month_key = date[0:6]  # YYYYMM
+                        if month_key not in self.monthly_data:
+                            self.monthly_data[month_key] = {'processed': [], 'incomplete': []}
+                        if date not in self.monthly_data[month_key]['processed']:
+                            self.monthly_data[month_key]['processed'].append(date)
         
         # Track incomplete downloads
         if os.path.exists(self.config["project_definition"]["raw_data_folder"]):
@@ -1121,39 +1142,46 @@ class SLC_Search:
                         'type': 'raw'
                     })
         
-        # Scan master folder for .tmp files
-        master_folder = self.config["project_definition"]["master_folder"]
-        if os.path.exists(master_folder):
-            for date_folder in os.listdir(master_folder):
-                date_path = os.path.join(master_folder, date_folder)
-                if os.path.isdir(date_path):
-                    for file in os.listdir(date_path):
-                        if file.endswith('.tmp'):
-                            file_id = file.replace('.tmp', '')
-                            date = self._extract_date_from_name(date_folder)
-                            incomplete_products.append({
-                                'file_id': file_id,
-                                'date': date,
-                                'path': os.path.join(date_path, file),
-                                'type': 'master'
-                            })
+        # Scan direction-specific master folders for .tmp files
+        data_folder = self.config["project_definition"]["data_folder"]
+        master_desc_folder = os.path.join(data_folder, "master", "DESCENDING")
+        master_asc_folder = os.path.join(data_folder, "master", "ASCENDING")
         
-        # Scan slaves folder for .tmp files
-        slaves_folder = self.config["project_definition"]["slaves_folder"]
-        if os.path.exists(slaves_folder):
-            for date_folder in os.listdir(slaves_folder):
-                date_path = os.path.join(slaves_folder, date_folder)
-                if os.path.isdir(date_path):
-                    for file in os.listdir(date_path):
-                        if file.endswith('.tmp'):
-                            file_id = file.replace('.tmp', '')
-                            date = self._extract_date_from_name(date_folder)
-                            incomplete_products.append({
-                                'file_id': file_id,
-                                'date': date,
-                                'path': os.path.join(date_path, file),
-                                'type': 'slave'
-                            })
+        for master_folder in [master_desc_folder, master_asc_folder]:
+            if os.path.exists(master_folder):
+                for date_folder in os.listdir(master_folder):
+                    date_path = os.path.join(master_folder, date_folder)
+                    if os.path.isdir(date_path):
+                        for file in os.listdir(date_path):
+                            if file.endswith('.tmp'):
+                                file_id = file.replace('.tmp', '')
+                                date = self._extract_date_from_name(date_folder)
+                                incomplete_products.append({
+                                    'file_id': file_id,
+                                    'date': date,
+                                    'path': os.path.join(date_path, file),
+                                    'type': 'master'
+                                })
+        
+        # Scan direction-specific slaves folders for .tmp files
+        slaves_desc_folder = os.path.join(data_folder, "slaves", "DESCENDING")
+        slaves_asc_folder = os.path.join(data_folder, "slaves", "ASCENDING")
+        
+        for slaves_folder in [slaves_desc_folder, slaves_asc_folder]:
+            if os.path.exists(slaves_folder):
+                for date_folder in os.listdir(slaves_folder):
+                    date_path = os.path.join(slaves_folder, date_folder)
+                    if os.path.isdir(date_path):
+                        for file in os.listdir(date_path):
+                            if file.endswith('.tmp'):
+                                file_id = file.replace('.tmp', '')
+                                date = self._extract_date_from_name(date_folder)
+                                incomplete_products.append({
+                                    'file_id': file_id,
+                                    'date': date,
+                                    'path': os.path.join(date_path, file),
+                                    'type': 'slave'
+                                })
         
         self.logger.info(f"Found {len(incomplete_products)} incomplete products across all folders (raw, master, slaves)")
         return incomplete_products
@@ -1162,39 +1190,48 @@ class SLC_Search:
         """Scan master and slaves folders for .tmp files that need to be resumed."""
         tmp_products = []
         
-        # Scan master folder for .tmp files
-        master_folder = self.config["project_definition"]["master_folder"]
-        if os.path.exists(master_folder):
-            for date_folder in os.listdir(master_folder):
-                date_path = os.path.join(master_folder, date_folder)
-                if os.path.isdir(date_path):
-                    for file in os.listdir(date_path):
-                        if file.endswith('.tmp'):
-                            file_id = file.replace('.tmp', '')
-                            tmp_products.append({
-                                'file_id': file_id,
-                                'date': date_folder,
-                                'path': os.path.join(date_path, file),
-                                'type': 'master'
-                            })
-                            self.logger.info(f"Found .tmp file in master folder: {file}")
+        # Get base data folder path
+        data_folder = self.config["project_definition"]["data_folder"]
         
-        # Scan slaves folder for .tmp files
-        slaves_folder = self.config["project_definition"]["slaves_folder"]
-        if os.path.exists(slaves_folder):
-            for date_folder in os.listdir(slaves_folder):
-                date_path = os.path.join(slaves_folder, date_folder)
-                if os.path.isdir(date_path):
-                    for file in os.listdir(date_path):
-                        if file.endswith('.tmp'):
-                            file_id = file.replace('.tmp', '')
-                            tmp_products.append({
-                                'file_id': file_id,
-                                'date': date_folder,
-                                'path': os.path.join(date_path, file),
-                                'type': 'slave'
-                            })
-                            self.logger.info(f"Found .tmp file in slaves folder: {file}")
+        # Scan direction-specific master folders for .tmp files
+        master_desc_folder = os.path.join(data_folder, "master", "DESCENDING")
+        master_asc_folder = os.path.join(data_folder, "master", "ASCENDING")
+        
+        for master_folder in [master_desc_folder, master_asc_folder]:
+            if os.path.exists(master_folder):
+                for date_folder in os.listdir(master_folder):
+                    date_path = os.path.join(master_folder, date_folder)
+                    if os.path.isdir(date_path):
+                        for file in os.listdir(date_path):
+                            if file.endswith('.tmp'):
+                                file_id = file.replace('.tmp', '')
+                                tmp_products.append({
+                                    'file_id': file_id,
+                                    'date': date_folder,
+                                    'path': os.path.join(date_path, file),
+                                    'type': 'master'
+                                })
+                                self.logger.info(f"Found .tmp file in master folder: {file}")
+        
+        # Scan direction-specific slaves folders for .tmp files
+        slaves_desc_folder = os.path.join(data_folder, "slaves", "DESCENDING")
+        slaves_asc_folder = os.path.join(data_folder, "slaves", "ASCENDING")
+        
+        for slaves_folder in [slaves_desc_folder, slaves_asc_folder]:
+            if os.path.exists(slaves_folder):
+                for date_folder in os.listdir(slaves_folder):
+                    date_path = os.path.join(slaves_folder, date_folder)
+                    if os.path.isdir(date_path):
+                        for file in os.listdir(date_path):
+                            if file.endswith('.tmp'):
+                                file_id = file.replace('.tmp', '')
+                                tmp_products.append({
+                                    'file_id': file_id,
+                                    'date': date_folder,
+                                    'path': os.path.join(date_path, file),
+                                    'type': 'slave'
+                                })
+                                self.logger.info(f"Found .tmp file in slaves folder: {file}")
         
         self.logger.info(f"Found {len(tmp_products)} .tmp files to resume")
         return tmp_products
@@ -1276,31 +1313,42 @@ class SLC_Search:
         master_products = set()
         slave_products = set()
         
-        # Check master folder (only include dates without .tmp files)
-        if os.path.exists(self.config["project_definition"]["master_folder"]):
-            for folder in os.listdir(self.config["project_definition"]["master_folder"]):
-                date = self._extract_date_from_name(folder)
-                if date:
-                    # Check if this date folder has any .tmp files
-                    date_path = os.path.join(self.config["project_definition"]["master_folder"], folder)
-                    if os.path.isdir(date_path):
-                        has_tmp_files = any(f.endswith('.tmp') for f in os.listdir(date_path))
-                        if not has_tmp_files:
-                            processed_products.add(date)
-                            master_products.add(date)
+        # Get base data folder path
+        data_folder = self.config["project_definition"]["data_folder"]
+        
+        # Check direction-specific master folders (only include dates without .tmp files)
+        master_desc_folder = os.path.join(data_folder, "master", "DESCENDING")
+        master_asc_folder = os.path.join(data_folder, "master", "ASCENDING")
+        
+        for master_folder in [master_desc_folder, master_asc_folder]:
+            if os.path.exists(master_folder):
+                for folder in os.listdir(master_folder):
+                    date = self._extract_date_from_name(folder)
+                    if date:
+                        # Check if this date folder has any .tmp files
+                        date_path = os.path.join(master_folder, folder)
+                        if os.path.isdir(date_path):
+                            has_tmp_files = any(f.endswith('.tmp') for f in os.listdir(date_path))
+                            if not has_tmp_files:
+                                processed_products.add(date)
+                                master_products.add(date)
             
-        # Check slaves folder (only include dates without .tmp files)
-        if os.path.exists(self.config["project_definition"]["slaves_folder"]):
-            for folder in os.listdir(self.config["project_definition"]["slaves_folder"]):
-                date = self._extract_date_from_name(folder)
-                if date:
-                    # Check if this date folder has any .tmp files
-                    date_path = os.path.join(self.config["project_definition"]["slaves_folder"], folder)
-                    if os.path.isdir(date_path):
-                        has_tmp_files = any(f.endswith('.tmp') for f in os.listdir(date_path))
-                        if not has_tmp_files:
-                            processed_products.add(date)
-                            slave_products.add(date)
+        # Check direction-specific slaves folders (only include dates without .tmp files)
+        slaves_desc_folder = os.path.join(data_folder, "slaves", "DESCENDING")
+        slaves_asc_folder = os.path.join(data_folder, "slaves", "ASCENDING")
+        
+        for slaves_folder in [slaves_desc_folder, slaves_asc_folder]:
+            if os.path.exists(slaves_folder):
+                for folder in os.listdir(slaves_folder):
+                    date = self._extract_date_from_name(folder)
+                    if date:
+                        # Check if this date folder has any .tmp files
+                        date_path = os.path.join(slaves_folder, folder)
+                        if os.path.isdir(date_path):
+                            has_tmp_files = any(f.endswith('.tmp') for f in os.listdir(date_path))
+                            if not has_tmp_files:
+                                processed_products.add(date)
+                                slave_products.add(date)
         
         # Show detailed breakdown
         # print(f"-> Product inventory:")
@@ -1335,36 +1383,42 @@ class SLC_Search:
         
         # Check if existing dates are actually complete
         incomplete_existing = set()
+        data_folder = self.config["project_definition"]["data_folder"]
+        master_desc_folder = os.path.join(data_folder, "master", "DESCENDING")
+        master_asc_folder = os.path.join(data_folder, "master", "ASCENDING")
+        slaves_desc_folder = os.path.join(data_folder, "slaves", "DESCENDING")
+        slaves_asc_folder = os.path.join(data_folder, "slaves", "ASCENDING")
+        
         for date in existing_dates:
             # Check if the date exists and is complete (no .tmp files)
             master_complete = False
             slave_complete = False
             
-            # Check master folder for complete files (no .tmp files)
-            master_folder = self.config["project_definition"]["master_folder"]
-            if os.path.exists(master_folder):
-                for folder in os.listdir(master_folder):
-                    if self._extract_date_from_name(folder) == date:
-                        date_path = os.path.join(master_folder, folder)
-                        if os.path.isdir(date_path):
-                            # Check if there are any .tmp files in this date folder
-                            has_tmp_files = any(f.endswith('.tmp') for f in os.listdir(date_path))
-                            if not has_tmp_files:
-                                master_complete = True
-                        break
+            # Check direction-specific master folders for complete files (no .tmp files)
+            for master_folder in [master_desc_folder, master_asc_folder]:
+                if os.path.exists(master_folder):
+                    for folder in os.listdir(master_folder):
+                        if self._extract_date_from_name(folder) == date:
+                            date_path = os.path.join(master_folder, folder)
+                            if os.path.isdir(date_path):
+                                # Check if there are any .tmp files in this date folder
+                                has_tmp_files = any(f.endswith('.tmp') for f in os.listdir(date_path))
+                                if not has_tmp_files:
+                                    master_complete = True
+                            break
             
-            # Check slaves folder for complete files (no .tmp files)
-            slaves_folder = self.config["project_definition"]["slaves_folder"]
-            if os.path.exists(slaves_folder):
-                for folder in os.listdir(slaves_folder):
-                    if self._extract_date_from_name(folder) == date:
-                        date_path = os.path.join(slaves_folder, folder)
-                        if os.path.isdir(date_path):
-                            # Check if there are any .tmp files in this date folder
-                            has_tmp_files = any(f.endswith('.tmp') for f in os.listdir(date_path))
-                            if not has_tmp_files:
-                                slave_complete = True
-                        break
+            # Check direction-specific slaves folders for complete files (no .tmp files)
+            for slaves_folder in [slaves_desc_folder, slaves_asc_folder]:
+                if os.path.exists(slaves_folder):
+                    for folder in os.listdir(slaves_folder):
+                        if self._extract_date_from_name(folder) == date:
+                            date_path = os.path.join(slaves_folder, folder)
+                            if os.path.isdir(date_path):
+                                # Check if there are any .tmp files in this date folder
+                                has_tmp_files = any(f.endswith('.tmp') for f in os.listdir(date_path))
+                                if not has_tmp_files:
+                                    slave_complete = True
+                            break
             
             # If it's not complete in both folders, it's actually missing/incomplete
             if not master_complete and not slave_complete:
@@ -1462,34 +1516,46 @@ class SLC_Search:
         
         self.logger.info(f"Found {len(incomplete_results)} matching products for incomplete downloads")
         
-        # Step 4: Search for all products in time range (single search)
+        # Step 4: Search for all products in time range (search DESCENDING first, then ASCENDING)
         all_results = []
         print(f"-> Searching for products from {self.start_date.strftime('%d/%m/%Y')} to {self.end_date.strftime('%d/%m/%Y')}")
         
-        try:
-            self.logger.info(f"Performing single search for entire date range: {self.start_date.strftime('%d/%m/%Y')} to {self.end_date.strftime('%d/%m/%Y')}")
-            # Build search parameters
-            search_params = {
-                "platform": ["Sentinel-1A", "Sentinel-1C"],
-                "processingLevel": "SLC",
-                "intersectsWith": self.AOI,
-                "frame": int(self.config["search_parameters"]["frame"]),
-                "start": self.start_date,
-                "end": self.end_date
-            }
-            # Only add flightDirection if direction is specified
-            direction = self.config["search_parameters"].get("direction")
-            if direction and direction.strip():
-                search_params["flightDirection"] = direction
-                self.logger.info(f"Searching for {direction} direction only")
-            else:
-                self.logger.info("Searching for both ASCENDING and DESCENDING directions")
-            results = self._safe_search(**search_params)
-            all_results = self._determine_best_overlap(results)
-            self.logger.info(f"Found total {len(all_results)} products in date range")
-        except Exception as e:
-            self.logger.error(f"Error during search: {str(e)}")
-            all_results = []
+        # Check if direction is specified in config
+        config_direction = self.config["search_parameters"].get("direction")
+        
+        # Search directions separately: DESCENDING first, then ASCENDING
+        directions_to_search = []
+        if config_direction and config_direction.strip():
+            # If direction is specified, only search that direction
+            directions_to_search = [config_direction.strip().upper()]
+            self.logger.info(f"Searching for {config_direction} direction only")
+        else:
+            # Search both directions separately
+            directions_to_search = ["DESCENDING", "ASCENDING"]
+            self.logger.info("Searching for both ASCENDING and DESCENDING directions separately")
+        
+        for direction in directions_to_search:
+            try:
+                self.logger.info(f"Searching for {direction} products in date range: {self.start_date.strftime('%d/%m/%Y')} to {self.end_date.strftime('%d/%m/%Y')}")
+                # Build search parameters
+                search_params = {
+                    "platform": ["Sentinel-1A", "Sentinel-1C"],
+                    "processingLevel": "SLC",
+                    "intersectsWith": self.AOI,
+                    "frame": int(self.config["search_parameters"]["frame"]),
+                    "start": self.start_date,
+                    "end": self.end_date,
+                    "flightDirection": direction
+                }
+                results = self._safe_search(**search_params)
+                direction_results = self._determine_best_overlap(results)
+                all_results.extend(direction_results)
+                self.logger.info(f"Found {len(direction_results)} {direction} products in date range")
+            except Exception as e:
+                self.logger.error(f"Error during search for {direction}: {str(e)}")
+                continue
+        
+        self.logger.info(f"Found total {len(all_results)} products in date range")
         
         # Step 4.5: Filter by perpendicular baseline (before monthly filtering)
         if all_results:

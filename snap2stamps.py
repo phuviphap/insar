@@ -117,10 +117,10 @@ class Manager:
         base_slaves_folder = os.path.join(project_folder, "data", "slaves")
         
         # Create direction-specific folders
-        desc_master_folder = os.path.join(project_folder, "data", "master_DESC")
-        desc_slaves_folder = os.path.join(project_folder, "data", "slaves_DESC")
-        asc_master_folder = os.path.join(project_folder, "data", "master_ASC")
-        asc_slaves_folder = os.path.join(project_folder, "data", "slaves_ASC")
+        desc_master_folder = os.path.join(project_folder, "data", "master", "DESCENDING")
+        desc_slaves_folder = os.path.join(project_folder, "data", "slaves", "DESCENDING")
+        asc_master_folder = os.path.join(project_folder, "data", "master", "ASCENDING")
+        asc_slaves_folder = os.path.join(project_folder, "data", "slaves", "ASCENDING")
         
         for folder in [desc_master_folder, desc_slaves_folder, asc_master_folder, asc_slaves_folder]:
             os.makedirs(folder, exist_ok=True)
@@ -146,9 +146,6 @@ class Manager:
             print("Warning: Could not load direction information from datalake. Attempting to infer from file structure...")
         
         moved_count = {"DESCENDING": 0, "ASCENDING": 0}
-        
-        # Also check raw_data_folder for any products that need organization
-        base_raw_folder = os.path.join(project_folder, "data", "raw")
         
         # Organize products by direction
         # Check each date folder in master and slaves folders
@@ -223,52 +220,6 @@ class Manager:
                         os.rmdir(date_path)
                 except:
                     pass
-        
-        # Also organize products in raw_data_folder (if any) - move them to direction-specific slaves folders
-        if os.path.exists(base_raw_folder):
-            for item in os.listdir(base_raw_folder):
-                if not item.endswith('.zip'):
-                    continue
-                
-                source_item = os.path.join(base_raw_folder, item)
-                file_id = item.replace('.zip', '')
-                
-                # Determine direction
-                product_direction = None
-                if file_id in fileid_to_direction:
-                    product_direction = fileid_to_direction[file_id]
-                else:
-                    # Try partial match
-                    for stored_file_id, direction in fileid_to_direction.items():
-                        if file_id in stored_file_id or stored_file_id.startswith(file_id.split('-')[0]):
-                            product_direction = direction
-                            break
-                
-                if not product_direction:
-                    print(f"Warning: Could not determine direction for {item} in raw folder, skipping")
-                    continue
-                
-                # Extract date from fileID (positions 17-25)
-                if len(file_id) >= 25:
-                    date_str = file_id[17:25]
-                    date_folder = date_str
-                    
-                    # Move to appropriate direction-specific slaves folder
-                    if 'DESCENDING' in product_direction or 'DESC' in product_direction:
-                        target_folder = desc_slaves_folder
-                        moved_count["DESCENDING"] += 1
-                    else:
-                        target_folder = asc_slaves_folder
-                        moved_count["ASCENDING"] += 1
-                    
-                    target_date_path = os.path.join(target_folder, date_folder)
-                    os.makedirs(target_date_path, exist_ok=True)
-                    
-                    target_item = os.path.join(target_date_path, item)
-                    if not os.path.exists(target_item):
-                        shutil.move(source_item, target_item)
-                    else:
-                        os.remove(source_item)
         
         print(f"-> Organized products by direction: {moved_count['DESCENDING']} DESCENDING, {moved_count['ASCENDING']} ASCENDING")
 

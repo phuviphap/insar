@@ -28,6 +28,26 @@ class Burst:
         self.config["processing_parameters"]["first_burst"] = output[1]
         self.config["processing_parameters"]["last_burst"] = output[2]
         self.config_parser.update_project_config(self.project_name, self.config)
+    
+    def ensure_burst_detected(self, folder=None):
+        """
+        Ensure burst detection has been performed based on BBOX.
+        Auto-detects subswath if not already set in config.
+        Returns True if detection successful or already set, False otherwise.
+        """
+        # Check if iw1 is already set and valid
+        if self.config["processing_parameters"].get("iw1") and self.config["processing_parameters"]["iw1"] != "":
+            return True
+        
+        # Auto-detect from BBOX
+        print("-> Subswath not detected. Auto-detecting from BBOX overlap...")
+        found_burst = self.find_burst(folder)
+        if found_burst:
+            print(f"-> Auto-detected subswath: {self.config['processing_parameters']['iw1']}")
+            return True
+        else:
+            print("-> Warning: Could not auto-detect subswath from BBOX")
+            return False
             
     def find_burst(self, folder=None, return_burst_info=False):
         # Find burst footprints

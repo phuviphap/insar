@@ -152,6 +152,15 @@ class SlavesSplitter:
                 files = glob.glob(folder_path + '/*.zip')
                 if files:
                     head, tail = os.path.split(files[0])
+                    # Always ensure burst detection based on BBOX (auto-detect if not set)
+                    burst_detector = Burst(self.project_name)
+                    if not burst_detector.ensure_burst_detected(folder_path):
+                        print(f"-> Could not detect bursts for slave {tail[17:25]}. Skipping...")
+                        successful_splits += 1
+                        percent = (successful_splits / total_folders * 100) if total_folders > 0 else 100
+                        print(f"PROGRESS:slaves_split:{successful_splits}/{total_folders}:{percent:.1f}")
+                        continue
+                    # Config should now have iw1 set by ensure_burst_detected
                     outputname = head + '/' + tail[17:25] + '_' + self.config['processing_parameters']['iw1'] + '.dim'
                 
                     if os.path.exists(outputname):
@@ -179,8 +188,9 @@ class SlavesSplitter:
                                 downloader._resume_download(results[0], folder_path)
                                     
                             time.sleep(1)
-                            found_burst = Burst(self.project_name).find_burst(folder_path)
-                            if found_burst == False:
+                            burst_detector = Burst(self.project_name)
+                            found_burst = burst_detector.ensure_burst_detected(folder_path)
+                            if not found_burst:
                                 shutil.rmtree(folder_path)
                                 with open(self.config["cache_files"]["download_cache"], "r") as cache:
                                     lines = cache.readlines()
@@ -212,7 +222,7 @@ class SlavesSplitter:
                                 if results:
                                     instance.download(results, folder_path)
                                 time.sleep(1)
-                                Burst(self.project_name).find_burst(folder_path)
+                                Burst(self.project_name).ensure_burst_detected(folder_path)
                             except:
                                 time.sleep(1)
                                 shutil.rmtree(folder_path)

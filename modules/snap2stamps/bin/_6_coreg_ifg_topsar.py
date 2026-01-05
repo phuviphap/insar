@@ -239,6 +239,12 @@ class CoregIFG:
         # Fallback: If not found, return 0
         return 0
     def process(self):
+        # Ensure burst detection has been performed (auto-detect from BBOX if not set)
+        from modules.snap2stamps.bin._3_find_bursts import Burst
+        burst_detector = Burst(self.project_name)
+        if not burst_detector.ensure_burst_detected():
+            print("-> Warning: Could not auto-detect subswath. Attempting to continue with existing config...")
+        
         k = 0
         sorted_slavesplittedfolder = []
         for folder in os.listdir(self.config["project_definition"]["slaves_folder"]):
