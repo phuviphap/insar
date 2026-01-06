@@ -34,19 +34,12 @@ class MasterSelect:
         
         self.completed = open(self.config["cache_files"]["download_cache"], "r").readlines()
 
-        self.raw_files = self.get_files_in_directory(self.config["project_definition"]["raw_data_folder"], ".zip")
-        if subprocess:
-            self.raw_files = [f for f in self.raw_files if f.replace(".zip", "-SLC")+"\n" in self.completed]
+        # raw_data_folder is no longer used - files are directly in slaves_folder
+        self.raw_files = []
         self.master_files = self.get_files_in_directory(self.config["project_definition"]["master_folder"])
         self.slave_files = self.get_files_in_directory(self.config["project_definition"]["slaves_folder"])
         
         self.all_files = sorted(set(self.raw_files + self.master_files + self.slave_files))
-        duplicates = []
-        if self.raw_files:
-            for file in self.raw_files:
-                if (not file[17:25] in self.master_files or not file[17:25] in self.slave_files):
-                    duplicates.append(file)
-        self.raw_files = duplicates
         
         self.no_initial_master = False
 
@@ -1053,14 +1046,8 @@ class MasterSelect:
         ))
 
     def move_slaves(self, exclude=None):
-        if len(self.raw_files) > 0:
-            self.raw_files = os.listdir(self.config["project_definition"]["raw_data_folder"])
-            for item in self.raw_files:
-                src_path = os.path.join(self.config["project_definition"]["raw_data_folder"], item)
-                dest_path = os.path.join(self.config["project_definition"]["slaves_folder"], item[17:25])
-                if not os.path.exists(dest_path):
-                    os.makedirs(dest_path, exist_ok=True)
-                shutil.move(src_path, dest_path)
+        # raw_data_folder is no longer used - files are already in slaves_folder
+        # No need to move files from raw_data_folder
         if len(os.listdir(self.config["project_definition"]["master_folder"])) >= 2:
             exclude = os.path.split(exclude)[1][17:25] if ".zip" in exclude else exclude.replace("\\", "/").split("/")[-1]
             for item in os.listdir(self.config["project_definition"]["master_folder"]):
@@ -1263,8 +1250,9 @@ class MasterSelect:
                 else:
                     self.move_master(os.path.join(self.config["project_definition"]["slaves_folder"], selected_master))
             elif master_in == "r":
-                print("-> New MASTER found in /raw/")
-                self.move_master(os.path.join(self.config["project_definition"]["raw_data_folder"], selected_master))
+                # raw_data_folder is no longer used - masters should be in slaves_folder
+                print("-> New MASTER found in slaves folder")
+                self.move_master(os.path.join(self.config["project_definition"]["slaves_folder"], selected_master))
             time.sleep(1)
             
             # Move slaves
@@ -1381,8 +1369,9 @@ class MasterSelect:
                     else:
                         self.move_master(os.path.join(self.config["project_definition"]["slaves_folder"], selected_master))
                 elif master_in == "r":
-                    print("-> New MASTER found in /raw/")
-                    self.move_master(os.path.join(self.config["project_definition"]["raw_data_folder"], selected_master))
+                    # raw_data_folder is no longer used - masters should be in slaves_folder
+                    print("-> New MASTER found in slaves folder")
+                    self.move_master(os.path.join(self.config["project_definition"]["slaves_folder"], selected_master))
                 time.sleep(1)
                 
                 # Move slaves
@@ -1413,7 +1402,7 @@ class MasterSelect:
                 if empty_master_subfolder:
                     try:
                         print(f"Detected empty master folder: {empty_master_subfolder}, searching for {selected_master}...")
-                        possible_locations = [self.config["project_definition"]["slaves_folder"], self.config["project_definition"]["raw_data_folder"]]
+                        possible_locations = [self.config["project_definition"]["slaves_folder"]]
                         for loc in possible_locations:
                             if selected_master in os.listdir(loc):
                                 print(f"Moving {selected_master} from {loc} to master folder {empty_master_subfolder}")

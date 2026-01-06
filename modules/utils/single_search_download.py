@@ -6,6 +6,7 @@ import os
 import sys
 import threading
 import time
+from datetime import timedelta
 
 import asf_search as asf
 
@@ -131,34 +132,149 @@ class Search_Download:
 
         self.AOI = f"POLYGON (({self.config['aoi_bbox']['lon_min']} {self.config['aoi_bbox']['lat_min']},{self.config['aoi_bbox']['lon_max']} {self.config['aoi_bbox']['lat_min']},{self.config['aoi_bbox']['lon_max']} {self.config['aoi_bbox']['lat_max']},{self.config['aoi_bbox']['lon_min']} {self.config['aoi_bbox']['lat_max']},{self.config['aoi_bbox']['lon_min']} {self.config['aoi_bbox']['lat_min']}))"
     
-    def search(self, start=None, end=None):
+    def search(self, start=None, end=None, direction=None):
         # Search around the incomplete file's date
         # Build search parameters
+        
+        # Get the appropriate frame number for this direction
+        # Check if frame_desc and frame_asc are specified (for dual-frame mode)
+        frame_to_use = self.config['search_parameters'].get('frame')
+        
+        # Log the search parameters being used
+        print(f"-> Single Search: Using project '{self.project_name}', direction='{direction}', frame={frame_to_use}")
+        
+        # Convert datetime objects to ISO format strings if needed
+        start_str = start
+        end_str = end
+        if start and hasattr(start, 'strftime'):
+            # Convert datetime to ISO format: 'YYYY-MM-DDTHH:MM:SSZ'
+            start_str = start.strftime('%Y-%m-%dT%H:%M:%SZ')
+        if end and hasattr(end, 'strftime'):
+            # For end date, set to end of day: 'YYYY-MM-DDTHH:MM:SSZ'
+            end_str = end.strftime('%Y-%m-%dT23:59:59Z')
+        
         search_params = {
             "platform": ["Sentinel-1A", "Sentinel-1C"],
             "processingLevel": "SLC",
             "intersectsWith": self.AOI,
-            "frame": int(self.config['search_parameters']['frame']),
-            "start": start,
-            "end": end
+            "frame": int(frame_to_use),
+            "start": start_str,
+            "end": end_str,
+            "flightDirection": direction
         }
-        # Only add flightDirection if direction is specified
-        direction = self.config['search_parameters'].get('direction')
-        if direction and direction.strip():
-            search_params["flightDirection"] = direction
-        results = asf.search(**search_params)
-        return results
+        
+        try:
+            results = asf.search(**search_params)
+            return results
+        except Exception as e:
+            print(f"-> Error during ASF search: {str(e)}")
+            import traceback
+            traceback.print_exc()
+            raise
+
     def download(self, results, savepath):
-        if results:
-            if savepath:
-                results[0].download(savepath, session=self.session)
+        """Download products, automatically detecting and re-downloading missing or incomplete files."""
+        if not results:
+            print("-> No results to download")
+            return
+        
+        if not savepath:
+            raise ValueError("savepath must be provided - raw_data_folder is no longer used")
+        
+        os.makedirs(savepath, exist_ok=True)
+        
+        downloaded_count = 0
+        skipped_count = 0
+        failed_count = 0
+        
+        for result in results:
+            try:
+                file_id = str(result.properties['fileID'])
+                file_name = file_id.split("-")[0] + ".zip"
+                file_path = os.path.join(savepath, file_name)
+                expected_size = result.properties.get("bytes")
+                
+                # Check for incomplete downloads (.tmp files)
+                temp_file_path = file_path + ".tmp"
+                if os.path.exists(temp_file_path):
+                    print(f"-> Found incomplete download (.tmp file) for {file_name}. Removing and re-downloading...")
+                    try:
+                        os.remove(temp_file_path)
+                    except Exception as e:
+                        print(f"-> Warning: Could not remove .tmp file: {e}")
+                
+                # Check if file already exists and is complete
+                if os.path.exists(file_path):
+                    if expected_size:
+                        current_size = os.path.getsize(file_path)
+                        if current_size == expected_size:
+                            print(f"-> Product {file_name} already exists and is complete ({current_size} bytes). Skipping.")
+                            skipped_count += 1
+                            # Still add to cache if not already there
+                            self._update_download_cache(file_id)
+                            continue
+                        else:
+                            print(f"-> Product {file_name} exists but is incomplete ({current_size}/{expected_size} bytes). Re-downloading...")
+                            try:
+                                os.remove(file_path)
+                            except Exception as e:
+                                print(f"-> Warning: Could not remove incomplete file {file_name}: {e}")
+                    else:
+                        # No expected size info, check if file seems reasonable (at least 1GB for Sentinel-1)
+                        current_size = os.path.getsize(file_path)
+                        if current_size > 4 * 1024 * 1024 * 1024:  # At least 1GB
+                            print(f"-> Product {file_name} exists ({current_size} bytes). Skipping (no size info available).")
+                            skipped_count += 1
+                            self._update_download_cache(file_id)
+                            continue
+                        else:
+                            print(f"-> Product {file_name} exists but seems too small ({current_size} bytes). Re-downloading...")
+                            try:
+                                os.remove(file_path)
+                            except Exception as e:
+                                print(f"-> Warning: Could not remove small file {file_name}: {e}")
+                
+                # Download the product
+                print(f"-> Downloading {file_name}...")
+                result.download(savepath, session=self.session)
+                
+                # Verify download completed
+                if os.path.exists(file_path):
+                    actual_size = os.path.getsize(file_path)
+                    if expected_size and actual_size != expected_size:
+                        print(f"-> WARNING: Download completed but size mismatch: {actual_size}/{expected_size} bytes")
+                        failed_count += 1
+                    else:
+                        print(f"-> Successfully downloaded {file_name} ({actual_size} bytes)")
+                        downloaded_count += 1
+                        self._update_download_cache(file_id)
+                else:
+                    print(f"-> ERROR: Download completed but file not found: {file_path}")
+                    failed_count += 1
+                    
+            except Exception as e:
+                print(f"-> Error downloading {result.properties.get('fileID', 'unknown')}: {str(e)}")
+                import traceback
+                traceback.print_exc()
+                failed_count += 1
+        
+        print(f"-> Download summary: {downloaded_count} downloaded, {skipped_count} skipped, {failed_count} failed")
+    
+    def _update_download_cache(self, file_id):
+        """Update download cache with file ID."""
+        try:
+            cache_path = self.config['cache_files']['download_cache']
+            if os.path.exists(cache_path):
+                with open(cache_path, "r") as cache:
+                    lines = cache.readlines()
             else:
-                results[0].download(self.config['project_definition']['raw_data_folder'], session=self.session)
-            with open(self.config['cache_files']['download_cache'], "r") as cache:
-                lines = cache.readlines()
-                lines.append(results[0].properties["fileID"]+"\n")
-                lines = list(sorted(set(lines)))
-            with open(self.config['cache_files']['download_cache'], "w") as write_cache:
-                write_cache.writelines(lines)
-            cache.close()
-            write_cache.close()
+                lines = []
+            
+            file_id_line = file_id + "\n"
+            if file_id_line not in lines:
+                lines.append(file_id_line)
+                lines = sorted(set(lines))
+                with open(cache_path, "w") as write_cache:
+                    write_cache.writelines(lines)
+        except Exception as e:
+            print(f"-> Warning: Could not update download cache: {e}")

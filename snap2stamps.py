@@ -101,6 +101,243 @@ class Manager:
 
         self.failed_scripts = {}
     
+    def _verify_and_redownload_missing_products(self, frame_desc, frame_asc):
+        """
+        After downloads complete, verify all products across all direction-specific folders.
+        Re-download any missing products before proceeding to splitting and master selection.
+        """
+        import json
+        from datetime import datetime, timedelta
+        from modules.utils.single_search_download import Search_Download
+        
+        print("\n-> Verifying all downloads are complete...")
+        print("-> Checking for missing products across all direction-specific folders...")
+        
+        # Get base project folder from config
+        base_config = self.config_parser.get_project_config(self.project_name)
+        project_folder = os.path.dirname(base_config["project_definition"]["master_folder"].rstrip('/'))
+        project_folder = os.path.dirname(project_folder)  # Go up from master/DESCENDING or master/ASCENDING
+        project_folder = os.path.dirname(project_folder)  # Go up from master/ to data/
+        
+        # Determine which directions to check
+        # If direction is specified, only check that direction
+        # Otherwise, check both directions
+        directions_to_check = []
+        if self.direction:
+            directions_to_check = [self.direction.upper()]
+        else:
+            directions_to_check = ['DESCENDING', 'ASCENDING']
+        
+        # Define all direction-specific folders using actual config paths
+        folders_to_check = {}
+        for direction in directions_to_check:
+            # Try to get config for direction-specific project
+            dir_project_name = f"{self.project_name}_{direction[:4]}" if not self.project_name.endswith(('_DESC', '_ASC')) else self.project_name
+            try:
+                dir_config = self.config_parser.get_project_config(dir_project_name)
+                folders_to_check[direction] = {
+                    'master': dir_config["project_definition"]["master_folder"],
+                    'slaves': dir_config["project_definition"]["slaves_folder"]
+                }
+            except:
+                # Fallback: construct paths manually
+                folders_to_check[direction] = {
+                    'master': os.path.join(project_folder, "data", "master", direction),
+                    'slaves': os.path.join(project_folder, "data", "slaves", direction)
+                }
+        
+        # Load datalake to get list of expected products
+        datalake_path = base_config["search_parameters"].get("datalake")
+        expected_products = {}  # {direction: {date: file_id}}
+        
+        # Also check download_cache to see what was supposed to be downloaded
+        download_cache_path = base_config["cache_files"].get("download_cache")
+        downloaded_file_ids = set()
+        if download_cache_path and os.path.exists(download_cache_path):
+            try:
+                with open(download_cache_path, "r") as f:
+                    for line in f:
+                        line = line.strip()
+                        if line:
+                            downloaded_file_ids.add(line)
+            except Exception as e:
+                print(f"-> Warning: Could not read download cache: {e}")
+        
+        if datalake_path and os.path.exists(datalake_path):
+            try:
+                with open(datalake_path, "r") as f:
+                    datalake_data = json.load(f)
+                    for entry in datalake_data:
+                        if isinstance(entry, dict) and "properties" in entry:
+                            props = entry["properties"]
+                            file_id = props.get("fileID", "")
+                            direction = props.get("flightDirection", "").upper()
+                            if file_id and direction:
+                                date_str = file_id[17:25] if len(file_id) > 25 else ""
+                                if date_str and direction in directions_to_check:
+                                    if direction not in expected_products:
+                                        expected_products[direction] = {}
+                                    expected_products[direction][date_str] = file_id
+            except Exception as e:
+                print(f"-> Warning: Could not read datalake for verification: {e}")
+        
+        # Check each direction folder for missing products
+        missing_products = []  # List of (direction, date, file_id) tuples
+        
+        # Only check directions we're interested in
+        for direction in directions_to_check:
+            if direction not in folders_to_check:
+                continue
+            folders = folders_to_check[direction]
+            direction_upper = direction.upper()
+            print(f"\n-> Checking {direction_upper} folders...")
+            
+            # Get expected dates for this direction
+            expected_dates = set()
+            if direction_upper in expected_products:
+                expected_dates = set(expected_products[direction_upper].keys())
+            else:
+                # If no datalake, check what dates exist in folders
+                for folder_type, folder_path in folders.items():
+                    if os.path.exists(folder_path):
+                        for item in os.listdir(folder_path):
+                            if os.path.isdir(os.path.join(folder_path, item)) and len(item) == 8 and item.isdigit():
+                                expected_dates.add(item)
+            
+            # Check each expected date
+            for date_str in expected_dates:
+                file_id = expected_products.get(direction_upper, {}).get(date_str, "")
+                
+                # Check if date folder exists in master or slaves
+                found_in_master = False
+                found_in_slaves = False
+                
+                master_folder = os.path.join(folders['master'], date_str)
+                slaves_folder = os.path.join(folders['slaves'], date_str)
+                
+                has_incomplete_file = False
+                
+                if os.path.exists(master_folder):
+                    master_files = [f for f in os.listdir(master_folder) if f.endswith('.zip')]
+                    # Check for incomplete files (too small - less than 1GB)
+                    for mf in master_files:
+                        mf_path = os.path.join(master_folder, mf)
+                        if os.path.getsize(mf_path) < 1024 * 1024 * 1024:  # Less than 1GB
+                            print(f"-> Incomplete file detected: {direction_upper} {date_str} {mf} (too small)")
+                            has_incomplete_file = True
+                            break
+                    if master_files and not has_incomplete_file:
+                        found_in_master = True
+                
+                if not has_incomplete_file and os.path.exists(slaves_folder):
+                    slave_files = [f for f in os.listdir(slaves_folder) if f.endswith('.zip')]
+                    # Check for incomplete files (too small - less than 1GB)
+                    for sf in slave_files:
+                        sf_path = os.path.join(slaves_folder, sf)
+                        if os.path.getsize(sf_path) < 1024 * 1024 * 1024:  # Less than 1GB
+                            print(f"-> Incomplete file detected: {direction_upper} {date_str} {sf} (too small)")
+                            has_incomplete_file = True
+                            break
+                    if slave_files and not has_incomplete_file:
+                        found_in_slaves = True
+                
+                # Check for .tmp files (incomplete downloads)
+                has_tmp = False
+                if os.path.exists(master_folder):
+                    has_tmp = any(f.endswith('.tmp') for f in os.listdir(master_folder))
+                if not has_tmp and os.path.exists(slaves_folder):
+                    has_tmp = any(f.endswith('.tmp') for f in os.listdir(slaves_folder))
+                
+                # If not found in either folder, has .tmp files, or has incomplete files, mark as missing
+                if has_incomplete_file or has_tmp:
+                    if has_tmp:
+                        print(f"-> Incomplete download detected: {direction_upper} {date_str} (has .tmp files)")
+                    missing_products.append((direction_upper, date_str, file_id))
+                elif not found_in_master and not found_in_slaves:
+                    print(f"-> Missing product: {direction_upper} {date_str}")
+                    missing_products.append((direction_upper, date_str, file_id))
+        
+        # Re-download missing products
+        if missing_products:
+            print(f"\n-> Found {len(missing_products)} missing/incomplete products. Re-downloading...")
+            
+            # Group by direction for efficient downloading
+            by_direction = {'DESCENDING': [], 'ASCENDING': []}
+            for direction, date_str, file_id in missing_products:
+                by_direction[direction].append((date_str, file_id))
+            
+            for direction, products in by_direction.items():
+                if not products:
+                    continue
+                
+                print(f"\n-> Re-downloading {len(products)} {direction} products...")
+                
+                # Get appropriate project name and frame
+                # If project_name already has direction suffix, use it; otherwise add it
+                if self.project_name.endswith(('_DESC', '_ASC')):
+                    project_name = self.project_name
+                else:
+                    project_name = f"{self.project_name}_{direction[:4]}"  # maychai_DESC or maychai_ASC
+                frame_to_use = frame_desc if direction == 'DESCENDING' else frame_asc
+                
+                # Ensure config is set up correctly
+                try:
+                    dir_config = self.config_parser.get_project_config(project_name)
+                    dir_config['search_parameters']['direction'] = direction
+                    dir_config['search_parameters']['frame'] = frame_to_use
+                    self.config_parser.update_project_config(project_name, dir_config)
+                except Exception as e:
+                    print(f"-> Warning: Could not update config for {project_name}: {e}")
+                    # Try to use base project config instead
+                    try:
+                        base_config = self.config_parser.get_project_config(self.project_name)
+                        base_config['search_parameters']['direction'] = direction
+                        base_config['search_parameters']['frame'] = frame_to_use
+                        self.config_parser.update_project_config(self.project_name, base_config)
+                        project_name = self.project_name
+                    except:
+                        print(f"-> Error: Could not set up config for {direction} direction")
+                        continue
+                
+                # Download each missing product
+                for date_str, file_id in products:
+                    try:
+                        product_date = datetime.strptime(date_str, "%Y%m%d")
+                        start = product_date - timedelta(days=2)
+                        end = product_date + timedelta(days=2)
+                        
+                        # Determine target folder (prefer slaves folder)
+                        target_folder = os.path.join(folders_to_check[direction]['slaves'], date_str)
+                        os.makedirs(target_folder, exist_ok=True)
+                        
+                        search_instance = Search_Download(project_name)
+                        results = search_instance.search(start, end, direction)
+                        
+                        if results:
+                            print(f"-> Found {len(results)} product(s) for {date_str}. Downloading...")
+                            search_instance.download(results, target_folder)
+                            
+                            # Verify download succeeded
+                            files_after = glob.glob(os.path.join(target_folder, '*.zip'))
+                            if files_after:
+                                print(f"-> Successfully re-downloaded {date_str}")
+                            else:
+                                print(f"-> WARNING: Re-download completed but no files found for {date_str}")
+                        else:
+                            print(f"-> No products found for {date_str}. May not be available.")
+                        
+                        time.sleep(1)
+                    except Exception as e:
+                        print(f"-> Error re-downloading {date_str}: {str(e)}")
+                        import traceback
+                        traceback.print_exc()
+            
+            print(f"\n-> Re-download verification complete.")
+        else:
+            print("-> All products verified. No missing products found.")
+        
+        return len(missing_products) == 0
+    
     def _organize_products_by_direction(self):
         """
         Organize downloaded products by direction (ASC/DESC) into direction-specific folders.
@@ -231,6 +468,19 @@ class Manager:
             print("-> Step 2: Organize products by direction")
             print("-> Step 3: Process each direction independently")
             
+            # Handle frame: can be a single number or list [desc_frame, asc_frame]
+            # Extract frame information early so it's available for sub-project configs
+            frame_desc = None
+            frame_asc = None
+            if isinstance(self.frame, list):
+                frame_desc = self.frame[0] if len(self.frame) > 0 else None
+                frame_asc = self.frame[1] if len(self.frame) > 1 else None
+                print(f"-> Frame configuration: DESCENDING={frame_desc}, ASCENDING={frame_asc}")
+            else:
+                frame_desc = self.frame
+                frame_asc = self.frame
+                print(f"-> Using single frame number {self.frame} for both directions")
+            
             # Initialize base project configuration (without direction suffix)
             with open("control.json", "r") as control_file:
                 control = json.load(control_file)
@@ -253,18 +503,6 @@ class Manager:
             if control["download_run"]:
                 print(f"############## Running: Step 2: Download SLC Images (All Directions) ##############")
                 print("-> Searching for new products (both ASCENDING and DESCENDING)...")
-                
-                # Handle frame: can be a single number or list [desc_frame, asc_frame]
-                frame_desc = None
-                frame_asc = None
-                if isinstance(self.frame, list):
-                    frame_desc = self.frame[0] if len(self.frame) > 0 else None
-                    frame_asc = self.frame[1] if len(self.frame) > 1 else None
-                    print(f"-> Frame configuration: DESCENDING={frame_desc}, ASCENDING={frame_asc}")
-                else:
-                    frame_desc = self.frame
-                    frame_asc = self.frame
-                    print(f"-> Using single frame number {self.frame} for both directions")
                 
                 # Verify config direction is None before searching
                 verify_config = self.config_parser.get_project_config(self.project_name)
@@ -297,20 +535,32 @@ class Manager:
                 else:
                     print("-> No new products. Skip downloading and processing!")
                     return True
+                
+                # Verify all downloads are complete and re-download any missing products
+                print(f"\n############## Verifying Downloads and Re-downloading Missing Products ##############")
+                verification_success = self._verify_and_redownload_missing_products(frame_desc, frame_asc)
+                if not verification_success:
+                    print("-> WARNING: Some products could not be re-downloaded. Proceeding with available data...")
+                time.sleep(2)
             
-            # Ensure sub-project configs have correct direction set
+            # Ensure sub-project configs have correct direction and frame set
             desc_config = self.config_parser.get_project_config(f"{self.project_name}_DESC")
             desc_config['search_parameters']['direction'] = 'DESCENDING'
+            desc_config['search_parameters']['frame_desc'] = frame_desc
+            desc_config['search_parameters']['frame_asc'] = frame_asc  # Keep both for reference
+            desc_config['search_parameters']['frame'] = frame_desc  # Set main frame for DESC
             self.config_parser.update_project_config(f"{self.project_name}_DESC", desc_config)
             
             asc_config = self.config_parser.get_project_config(f"{self.project_name}_ASC")
             asc_config['search_parameters']['direction'] = 'ASCENDING'
+            asc_config['search_parameters']['frame_desc'] = frame_desc  # Keep both for reference
+            asc_config['search_parameters']['frame_asc'] = frame_asc
+            asc_config['search_parameters']['frame'] = frame_asc  # Set main frame for ASC
             self.config_parser.update_project_config(f"{self.project_name}_ASC", asc_config)
             
             # DESCENDING
             print("\n>>> Launching DESCENDING chain <<<")
-            # Use appropriate frame for DESCENDING
-            frame_desc = self.frame[0] if isinstance(self.frame, list) else self.frame
+            # Use appropriate frame for DESCENDING (already extracted above)
             man_desc = Manager(self.bbox, "DESCENDING", frame_desc, self.sub_swath, 
                                self.download_on, self.max_date, self.reest_flag, 
                                self.identity_master, self.max_perp, self.da_threshold, 
@@ -373,8 +623,6 @@ class Manager:
             downloader = Download(results, self.download_on, self.project_name)
             if results:
                 print(f"-> Found {len(results)} products. Downloading...")
-                print("-> Note: This step also includes burst finding and splitting for all products")
-                print("-> Products will be saved to direction-specific folders (master_DESC, master_ASC, slaves_DESC, slaves_ASC)")
                 download_success = downloader.download()  # Downloads directly to direction-specific folders
                 if not download_success:
                     print("WARNING: Some downloads failed, but continuing with available data...")
@@ -383,6 +631,16 @@ class Manager:
                 time.sleep(2)
             else:
                 print("-> No new products. Skip downloading and processing!")
+            
+            # Verify all downloads are complete and re-download any missing products
+            print(f"\n############## Verifying Downloads and Re-downloading Missing Products ##############")
+            # Extract frame info for verification
+            frame_desc = self.frame[0] if isinstance(self.frame, list) else self.frame
+            frame_asc = self.frame[1] if isinstance(self.frame, list) else self.frame
+            verification_success = self._verify_and_redownload_missing_products(frame_desc, frame_asc)
+            if not verification_success:
+                print("-> WARNING: Some products could not be re-downloaded. Proceeding with available data...")
+            time.sleep(2)
             
         # Split master and slaves first (needed for master selection which requires .dim files)
         if control["master_split_run"]:

@@ -33,6 +33,12 @@ class SlavesSplitter:
         """Split a single slave file."""
         if not os.path.exists(input_file):
             raise FileNotFoundError(f"Input file not found: {input_file}")
+        
+        # Get auto-detected subswath from config (should be set by find_burst call)
+        # Use config values which were auto-detected, not from in.json
+        subswath = self.config['processing_parameters']['iw1']
+        first_burst = self.config['processing_parameters']['first_burst']
+        last_burst = self.config['processing_parameters']['last_burst']
             
         # Run PTA first
         try:
@@ -46,18 +52,19 @@ class SlavesSplitter:
         #         filedata = file.read()
         #         filedata = filedata.replace('INPUTFILE1', self.config["project_definition"]["master"])
         #         filedata = filedata.replace('INPUTFILE2', input_file)
-        #         filedata = filedata.replace('IWs', self.config['processing_parameters']['iw1'])
-        #         filedata = filedata.replace('FIRST_BURST', str(self.config['processing_parameters']['first_burst']))
-        #         filedata = filedata.replace('LAST_BURST', str(self.config['processing_parameters']['last_burst']))
+        #         filedata = filedata.replace('IWs', subswath)
+        #         filedata = filedata.replace('FIRST_BURST', str(first_burst))
+        #         filedata = filedata.replace('LAST_BURST', str(last_burst))
         #         filedata = filedata.replace('OUTPUTFILE', output_name)
         # else:
         graphxml = os.path.join(self.config["project_definition"]["graphs_folder"], 'slave_split_applyorbit.xml')
         with open(graphxml, 'r') as file:
             filedata = file.read()
             filedata = filedata.replace('INPUTFILE', input_file)
-            filedata = filedata.replace('IWs', self.config['processing_parameters']['iw1'])
-            filedata = filedata.replace('FIRST_BURST', str(self.config['processing_parameters']['first_burst']))
-            filedata = filedata.replace('LAST_BURST', str(self.config['processing_parameters']['last_burst']))
+            # Use auto-detected subswath from config (set by find_burst)
+            filedata = filedata.replace('IWs', subswath)
+            filedata = filedata.replace('FIRST_BURST', str(first_burst))
+            filedata = filedata.replace('LAST_BURST', str(last_burst))
             filedata = filedata.replace('OUTPUTFILE', output_name)
 
         with open(self.graph2run, 'w') as file:
@@ -110,6 +117,27 @@ class SlavesSplitter:
                     sys.stdout.flush()  # Ensure immediate output
 
                 folder_path = os.path.join(self.config["project_definition"]["slaves_folder"], acdatefolder)
+                
+                # Check if folder already has .dim file and .data folder (already processed)
+                dim_files = glob.glob(os.path.join(folder_path, '*.dim'))
+                already_processed = False
+                if dim_files:
+                    # Check if corresponding .data folder exists for each .dim file
+                    for dim_file in dim_files:
+                        dim_basename = os.path.splitext(os.path.basename(dim_file))[0]
+                        data_folder = os.path.join(folder_path, dim_basename + '.data')
+                        if os.path.exists(data_folder) and os.path.isdir(data_folder):
+                            print(f"-> Slave folder {acdatefolder} already has .dim file and .data folder. Skipping...")
+                            out_file.write(f"Slave folder {acdatefolder} already processed (has .dim and .data). Skipping.\n")
+                            already_processed = True
+                            break
+                
+                if already_processed:
+                    successful_splits += 1
+                    percent = (successful_splits / total_folders * 100) if total_folders > 0 else 100
+                    print(f"PROGRESS:slaves_split:{successful_splits}/{total_folders}:{percent:.1f}")
+                    continue
+                
                 files = glob.glob(folder_path + '/*.zip')
                 out_file.write(str(files) + '\n')
 
@@ -136,32 +164,72 @@ class SlavesSplitter:
                         print(f"-> Error checking folder date {acdatefolder}")
                         pass
                 
-                if not os.listdir(folder_path):
-                    print(f"-> Found no data. Re-downloading data for {acdatefolder}...")
+                # Check if folder is empty or only has incomplete downloads (.tmp files)
+                folder_contents = os.listdir(folder_path) if os.path.exists(folder_path) else []
+                zip_files = [f for f in folder_contents if f.endswith('.zip')]
+                tmp_files = [f for f in folder_contents if f.endswith('.tmp')]
+                
+                # If no zip files or only tmp files, need to download
+                if not zip_files or (tmp_files and not zip_files):
+                    if tmp_files:
+                        print(f"-> Found incomplete downloads (.tmp files) for {acdatefolder}. Re-downloading...")
+                        # Remove .tmp files
+                        for tmp_file in tmp_files:
+                            try:
+                                os.remove(os.path.join(folder_path, tmp_file))
+                            except Exception as e:
+                                print(f"-> Warning: Could not remove .tmp file {tmp_file}: {e}")
+                    else:
+                        print(f"-> Found no data. Re-downloading data for {acdatefolder}...")
+                    
                     try:
                         product_date = datetime.strptime(acdatefolder, "%Y%m%d")
-                        start = product_date - timedelta(days=1)
-                        end = product_date + timedelta(days=1)
+                        start = product_date - timedelta(days=2)
+                        end = product_date + timedelta(days=2)
                         instance = Search_Download(self.project_name)
-                        results = instance.search(start, end)
+                        # Verify config has correct direction and frame
+                        config_direction = instance.config['search_parameters'].get('direction')
+                        config_frame = instance.config['search_parameters'].get('frame')
+                        print(f"-> Config check - direction: {config_direction}, frame: {config_frame}")
+                        results = instance.search(start, end, config_direction)
                         if results:
+                            print(f"-> Found {len(results)} product(s) for {acdatefolder}. Downloading...")
+                            # download() method will auto-detect missing/incomplete files and re-download them
                             instance.download(results, folder_path)
+                            # Verify download succeeded
+                            files_after = glob.glob(folder_path + '/*.zip')
+                            if files_after:
+                                print(f"-> Successfully downloaded {len(files_after)} file(s) for {acdatefolder}")
+                            else:
+                                print(f"-> WARNING: Download completed but no files found in {folder_path}")
+                        else:
+                            print(f"-> No products found for {acdatefolder} in date range {start.date()} to {end.date()}")
                         time.sleep(1)
-                    except:
-                        print(f"-> Please check {acdatefolder}")
+                    except Exception as e:
+                        print(f"-> Error re-downloading {acdatefolder}: {str(e)}")
+                        import traceback
+                        traceback.print_exc()
                 files = glob.glob(folder_path + '/*.zip')
                 if files:
                     head, tail = os.path.split(files[0])
-                    # Always ensure burst detection based on BBOX (auto-detect if not set)
+                    # Always auto-detect bursts based on BBOX - ignore IW1 from in.json
+                    print(f"-> Auto-detecting subswath from BBOX overlap for {tail[17:25]} (ignoring IW1 from config)...")
                     burst_detector = Burst(self.project_name)
-                    if not burst_detector.ensure_burst_detected(folder_path):
+                    found_burst, subswath, first_burst, last_burst = burst_detector.find_burst(folder_path, return_burst_info=True)
+                    if not found_burst:
                         print(f"-> Could not detect bursts for slave {tail[17:25]}. Skipping...")
                         successful_splits += 1
                         percent = (successful_splits / total_folders * 100) if total_folders > 0 else 100
                         print(f"PROGRESS:slaves_split:{successful_splits}/{total_folders}:{percent:.1f}")
                         continue
-                    # Config should now have iw1 set by ensure_burst_detected
-                    outputname = head + '/' + tail[17:25] + '_' + self.config['processing_parameters']['iw1'] + '.dim'
+                    # Update config with auto-detected subswath
+                    self.config["processing_parameters"]["iw1"] = subswath
+                    self.config["processing_parameters"]["first_burst"] = first_burst
+                    self.config["processing_parameters"]["last_burst"] = last_burst
+                    self.config_parser.update_project_config(self.project_name, self.config)
+                    print(f"-> Auto-detected subswath {subswath} from BBOX overlap (bursts {first_burst}-{last_burst})")
+                    # Use auto-detected subswath for output filename
+                    outputname = head + '/' + tail[17:25] + '_' + subswath + '.dim'
                 
                     if os.path.exists(outputname):
                         print(f"-> Slave image {tail[17:25]} is already processed.")
@@ -177,19 +245,9 @@ class SlavesSplitter:
                     if files[0].endswith(".zip"):
                         print(f"-> Raw data detected. Checking products & Finding {tail} bursts...")
                         try:
-                            product_date = datetime.strptime(acdatefolder, "%Y%m%d")
-                            start = product_date - timedelta(days=1)
-                            end = product_date + timedelta(days=1)
-                            
-                            time.sleep(1)
-                            results = Search_Download(self.project_name).search(start, end)
-                            if results:
-                                downloader = Downloader(results, self.project_name)
-                                downloader._resume_download(results[0], folder_path)
-                                    
-                            time.sleep(1)
+                            # Always auto-detect bursts - ignore IW1 from config
                             burst_detector = Burst(self.project_name)
-                            found_burst = burst_detector.ensure_burst_detected(folder_path)
+                            found_burst, subswath, first_burst, last_burst = burst_detector.find_burst(folder_path, return_burst_info=True)
                             if not found_burst:
                                 shutil.rmtree(folder_path)
                                 with open(self.config["cache_files"]["download_cache"], "r") as cache:
@@ -218,12 +276,35 @@ class SlavesSplitter:
                                 start = product_date - timedelta(days=1)
                                 end = product_date + timedelta(days=1)
                                 instance = Search_Download(self.project_name)
-                                results = instance.search(start, end)
+                                # Get direction from config for search
+                                config_direction = instance.config['search_parameters'].get('direction')
+                                results = instance.search(start, end, config_direction)
                                 if results:
+                                    print(f"-> Found {len(results)} product(s). Downloading...")
+                                    # Use Search_Download's download method which auto-detects missing products
                                     instance.download(results, folder_path)
+                                    # Verify download succeeded
+                                    files_after = glob.glob(folder_path + '/*.zip')
+                                    if files_after:
+                                        print(f"-> Successfully re-downloaded {len(files_after)} file(s)")
+                                    else:
+                                        print(f"-> WARNING: Re-download completed but no files found")
+                                else:
+                                    print(f"-> No products found for {acdatefolder}. Cannot re-download.")
                                 time.sleep(1)
-                                Burst(self.project_name).ensure_burst_detected(folder_path)
-                            except:
+                                # Auto-detect bursts after re-download
+                                burst_detector = Burst(self.project_name)
+                                found_burst, subswath, first_burst, last_burst = burst_detector.find_burst(folder_path, return_burst_info=True)
+                                if found_burst:
+                                    self.config["processing_parameters"]["iw1"] = subswath
+                                    self.config["processing_parameters"]["first_burst"] = first_burst
+                                    self.config["processing_parameters"]["last_burst"] = last_burst
+                                    self.config_parser.update_project_config(self.project_name, self.config)
+                                    print(f"-> Auto-detected subswath {subswath} after re-download")
+                            except Exception as e:
+                                print(f"-> Error re-downloading broken file {tail[17:25]}: {str(e)}")
+                                import traceback
+                                traceback.print_exc()
                                 time.sleep(1)
                                 shutil.rmtree(folder_path)
                                 continue

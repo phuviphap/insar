@@ -463,6 +463,7 @@ class Download:
             os.makedirs(slave_folder, exist_ok=True)
             
             file_path = os.path.join(slave_folder, file_name)
+            temp_file_path = file_path + ".tmp"
             expected_size = self._get_expected_size(file_id)
             
             # Check if already exists and verify it's complete
@@ -474,14 +475,53 @@ class Download:
                     successful_downloads.append(file_name)
                     continue
                 else:
-                    # File exists but is incomplete or corrupted, remove it and re-download
-                    self._log_status(f"Product {file_name} exists but is incomplete ({verification_msg}). Re-downloading...")
+                    # File exists but is incomplete or corrupted
+                    # Check if there's a .tmp file that might have more progress
+                    if os.path.exists(temp_file_path):
+                        tmp_size = os.path.getsize(temp_file_path)
+                        zip_size = os.path.getsize(file_path)
+                        if tmp_size > zip_size:
+                            # .tmp file has more progress, remove incomplete .zip and resume from .tmp
+                            self._log_status(f"Product {file_name} is incomplete. Found .tmp file with more progress ({tmp_size} > {zip_size} bytes). Resuming from .tmp...")
+                            try:
+                                os.remove(file_path)
+                            except Exception as e:
+                                self._log_status(f"Warning: Could not remove incomplete file {file_name}: {e}")
+                        else:
+                            # .zip file exists but incomplete, resume from it
+                            self._log_status(f"Product {file_name} exists but is incomplete ({verification_msg}). Resuming download...")
+                    else:
+                        # No .tmp file, resume from incomplete .zip
+                        self._log_status(f"Product {file_name} exists but is incomplete ({verification_msg}). Resuming download...")
+            elif os.path.exists(temp_file_path) and expected_size:
+                # .tmp file exists, check if it's complete or needs resuming
+                tmp_size = os.path.getsize(temp_file_path)
+                if tmp_size == expected_size:
+                    # .tmp file is complete, rename it
+                    self._log_status(f"Found complete .tmp file for {file_name}. Renaming...")
                     try:
-                        os.remove(file_path)
+                        if os.path.exists(file_path):
+                            os.remove(file_path)
+                        os.rename(temp_file_path, file_path)
+                        # Verify after rename
+                        is_complete, verification_msg = self._verify_download_completeness(file_path, expected_size)
+                        if is_complete:
+                            successful_downloads.append(file_name)
+                            self._log_status(f"Product {file_name} verified complete after rename ({verification_msg})")
+                            continue
+                        else:
+                            self._log_status(f"Product {file_name} renamed but verification failed ({verification_msg}). Re-downloading...")
+                            os.remove(file_path)
                     except Exception as e:
-                        self._log_status(f"Warning: Could not remove incomplete file {file_name}: {e}")
-                
-            self._log_status(f"Downloading product: {file_name}")
+                        self._log_status(f"Warning: Could not rename .tmp file {file_name}: {e}")
+                else:
+                    # .tmp file exists but incomplete, resume from it
+                    self._log_status(f"Found incomplete .tmp file for {file_name} ({tmp_size}/{expected_size} bytes). Resuming download...")
+            else:
+                # No existing file, start new download
+                self._log_status(f"Downloading product: {file_name}")
+            
+            # Resume or start download (handles both .tmp and incomplete .zip files)
             downloaded_file = self._resume_download(result, slave_folder)
             
             # Verify the download actually completed successfully
@@ -517,14 +557,19 @@ class Download:
                     self.progress_bar.set_description(f"Downloaded: {len([s for s in self.download_status.values() if s == 'Complete'])}/{len(self.search_result)}")
             return None
         # Check both the main file and temporary file
+        # Prefer .tmp file if it has more progress than .zip file
         current_size = 0
         download_path = None
-        if os.path.exists(file_path):
-            current_size = os.path.getsize(file_path)
-            download_path = file_path
-        elif os.path.exists(temp_file_path):
-            current_size = os.path.getsize(temp_file_path)
+        zip_size = os.path.getsize(file_path) if os.path.exists(file_path) else 0
+        tmp_size = os.path.getsize(temp_file_path) if os.path.exists(temp_file_path) else 0
+        
+        # Use the file with more progress (prefer .tmp if sizes are equal or .tmp is larger)
+        if tmp_size > 0 and tmp_size >= zip_size:
+            current_size = tmp_size
             download_path = temp_file_path
+        elif zip_size > 0:
+            current_size = zip_size
+            download_path = file_path
         # If file is already complete, do not process here (processing is handled in download())
         if current_size == expected_size:
             # If temp file is complete, rename it
@@ -582,8 +627,11 @@ class Download:
             with self.session.get(url, headers=headers, stream=True) as response:
                 response.raise_for_status()
                 mode = "ab" if current_size > 0 else "wb"
-                # Use the existing temp file if it exists, otherwise create new
-                target_path = temp_file_path if not os.path.exists(file_path) else file_path
+                # Use the file we detected above (download_path), or default to temp_file_path for new downloads
+                if download_path:
+                    target_path = download_path
+                else:
+                    target_path = temp_file_path
                 with open(target_path, mode) as file:
                     downloaded = current_size
                     for chunk in response.iter_content(chunk_size=8192):
@@ -671,7 +719,7 @@ class Download:
 
 
     def download(self, savepath=None):
-        """Download files using monthly scheduling strategy. All products downloaded to direction-specific slaves folders; master selection handled by _2_master_sel.py."""
+        """Download files using monthly scheduling strategy with parallel downloads per month. All products downloaded to direction-specific slaves folders; master selection handled by _2_master_sel.py."""
         # savepath parameter is kept for compatibility but not used anymore
         # Products are downloaded directly to direction-specific folders (slaves_DESC, slaves_ASC)
         
@@ -697,8 +745,11 @@ class Download:
         # Calculate total items to download
         total_items = len(all_filtered_products)
         
-        successful_downloads = 0
-        failed_downloads = []
+        # Thread-safe counters for parallel downloads (use mutable containers for nested function access)
+        successful_downloads_lock = threading.Lock()
+        successful_downloads_counter = {'count': 0}  # Use dict to allow modification in nested function
+        failed_downloads_lock = threading.Lock()
+        failed_downloads_list = []  # Use list that can be modified
         
         try:
             # Calculate total download size for progress tracking
@@ -707,54 +758,91 @@ class Download:
             # Initialize progress bar
             with tqdm(total=self.total_bytes, unit='B', unit_scale=True, ncols=80,
                      bar_format='{desc}: {percentage:3.1f}%|{bar:20}| {n_fmt}/{total_fmt}',
-                     desc="Downloading products by months...", position=0, leave=True) as self.progress_bar:
+                     desc="Downloading products by months (parallel)...", position=0, leave=True) as self.progress_bar:
                 
                 # Initialize download progress
                 if total_items > 0:
                     print(f"PROGRESS:download:0/{total_items}:0")
                 
                 # Download all products by months (all go to slaves folder initially)
-                self._log_status("=== Downloading Products by Month ===")
+                self._log_status("=== Downloading Products by Month (Parallel) ===")
                 
-                # Process each month
-                for month_key in sorted(monthly_products.keys()):
-                    month_products = monthly_products[month_key]
+                # Process months in parallel using ThreadPoolExecutor
+                def download_month(month_key, month_products_list):
+                    """Download products for a single month (thread-safe)."""
+                    if not month_products_list:
+                        with self.print_lock:
+                            self._log_status(f"Month {month_key}: No products to download")
+                        return month_key, [], []
                     
-                    if month_products:
-                        self._log_status(f"Processing month {month_key}: {len(month_products)} products")
-                        month_successful = self._download_products(month_products)
-                        month_successful_count = len(month_successful)
-                        successful_downloads += month_successful_count
+                    with self.print_lock:
+                        self._log_status(f"Processing month {month_key}: {len(month_products_list)} products")
+                    
+                    # Download products for this month
+                    month_successful = self._download_products(month_products_list)
+                    month_successful_count = len(month_successful)
+                    
+                    # Track failed downloads for this month
+                    month_failed_list = []
+                    successful_file_names = set(month_successful)
+                    for result in month_products_list:
+                        file_id = str(result.properties['fileID'])
+                        file_name = file_id.split("-")[0] + ".zip"
+                        if file_name not in successful_file_names:
+                            month_failed_list.append(file_name)
+                    
+                    # Update counters thread-safely
+                    with successful_downloads_lock:
+                        successful_downloads_counter['count'] += month_successful_count
+                        current_successful = successful_downloads_counter['count']
+                    
+                    with failed_downloads_lock:
+                        failed_downloads_list.extend(month_failed_list)
+                    
+                    # Update download progress thread-safely
+                    with self.print_lock:
+                        percent = (current_successful / total_items * 100) if total_items > 0 else 0
+                        print(f"PROGRESS:download:{current_successful}/{total_items}:{percent:.1f}")
                         
-                        # Track failed downloads for this month
-                        month_failed = len(month_products) - month_successful_count
-                        if month_failed > 0:
-                            # Find which products failed
-                            successful_file_names = set(month_successful)
-                            for result in month_products:
-                                file_id = str(result.properties['fileID'])
-                                file_name = file_id.split("-")[0] + ".zip"
-                                if file_name not in successful_file_names:
-                                    failed_downloads.append(file_name)
-                        
-                        # Update download progress
-                        percent = (successful_downloads / total_items * 100) if total_items > 0 else 0
-                        print(f"PROGRESS:download:{successful_downloads}/{total_items}:{percent:.1f}")
-                        
-                        if month_successful_count == len(month_products):
-                            self._log_status(f"Month {month_key}: All {month_successful_count}/{len(month_products)} products downloaded successfully")
+                        if month_successful_count == len(month_products_list):
+                            self._log_status(f"Month {month_key}: All {month_successful_count}/{len(month_products_list)} products downloaded successfully")
                         elif month_successful_count > 0:
-                            self._log_status(f"Month {month_key}: {month_successful_count}/{len(month_products)} products downloaded successfully ({month_failed} failed)")
+                            self._log_status(f"Month {month_key}: {month_successful_count}/{len(month_products_list)} products downloaded successfully ({len(month_failed_list)} failed)")
                         else:
-                            self._log_status(f"Month {month_key}: No products downloaded successfully ({len(month_products)} failed)")
-                    else:
-                        self._log_status(f"Month {month_key}: No products to download")
+                            self._log_status(f"Month {month_key}: No products downloaded successfully ({len(month_products_list)} failed)")
+                    
+                    return month_key, month_successful, month_failed_list
+                
+                # Use ThreadPoolExecutor to download months in parallel
+                # Limit to max 4 concurrent months to avoid overwhelming the API/network
+                max_workers = min(4, len(monthly_products))
+                with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
+                    # Submit all month download tasks
+                    future_to_month = {
+                        executor.submit(download_month, month_key, month_products): month_key
+                        for month_key, month_products in monthly_products.items()
+                    }
+                    
+                    # Wait for all downloads to complete
+                    for future in concurrent.futures.as_completed(future_to_month):
+                        month_key = future_to_month[future]
+                        try:
+                            result_month_key, result_successful, result_failed = future.result()
+                        except Exception as e:
+                            with self.print_lock:
+                                self._log_status(f"Month {month_key}: Exception during download: {str(e)}")
+                                import traceback
+                                traceback.print_exc()
             
             print("\n")  # Add a newline after progress bar completes
             
         finally:
             # Clean up any remaining resources
             pass
+        
+        # Get final counts after all threads complete
+        successful_downloads = successful_downloads_counter['count']
+        failed_downloads = failed_downloads_list
         
         # Verify all downloads are actually complete before reporting success
         self._log_status("=== Verifying all downloads are complete ===")

@@ -58,6 +58,25 @@ class MasterSplitter:
                 files = glob.glob(folder_path + '/*.zip')
                 out_file.write(str(files) + '\n')
                 
+                # Check if folder already has .dim file and .data folder (already processed)
+                dim_files = glob.glob(os.path.join(folder_path, '*.dim'))
+                already_processed = False
+                if dim_files:
+                    # Check if corresponding .data folder exists for each .dim file
+                    for dim_file in dim_files:
+                        dim_basename = os.path.splitext(os.path.basename(dim_file))[0]
+                        data_folder = os.path.join(folder_path, dim_basename + '.data')
+                        if os.path.exists(data_folder) and os.path.isdir(data_folder):
+                            print(f"-> Master folder {acdatefolder} already has .dim file and .data folder. Skipping...")
+                            out_file.write(f"Master folder {acdatefolder} already processed (has .dim and .data). Skipping.\n")
+                            already_processed = True
+                            break
+                
+                if already_processed:
+                    percent = (k / total_folders * 100) if total_folders > 0 else 100
+                    print(f"PROGRESS:master_split:{k}/{total_folders}:{percent:.1f}")
+                    continue
+                
                 if not files:
                     # Still count as processed if folder exists but no zip files (already processed)
                     percent = (k / total_folders * 100) if total_folders > 0 else 100
@@ -112,7 +131,8 @@ class MasterSplitter:
                     continue
                 
                 if len(files) == 1:
-                    # Always detect bursts based on BBOX - no dependency on IW1 config
+                    # Always auto-detect bursts based on BBOX - ignore IW1 from in.json
+                    print("-> Auto-detecting subswath from BBOX overlap (ignoring IW1 from config)...")
                     found_burst, subswath, first_burst, last_burst = Burst(self.project_name).find_burst(folder_path, return_burst_info=True)
                     if not found_burst:
                         print("No valid bursts found for master")
@@ -130,9 +150,10 @@ class MasterSplitter:
                     with open(graphxml, 'r') as file:
                         filedata = file.read()
                         filedata = filedata.replace('INPUTFILE', files[0])
-                        filedata = filedata.replace('IWs', self.config["processing_parameters"]["iw1"])
-                        filedata = filedata.replace('FIRST_BURST', str(self.config["processing_parameters"]["first_burst"]))
-                        filedata = filedata.replace('LAST_BURST', str(self.config["processing_parameters"]["last_burst"]))
+                        # Use auto-detected subswath, not from config
+                        filedata = filedata.replace('IWs', subswath)
+                        filedata = filedata.replace('FIRST_BURST', str(first_burst))
+                        filedata = filedata.replace('LAST_BURST', str(last_burst))
                         filedata = filedata.replace('OUTPUTFILE', os.path.join(folder_path, outputname))
                     
                     with open(self.graph2run, 'w') as file:
