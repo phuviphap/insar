@@ -134,14 +134,7 @@ class Search_Download:
     
     def search(self, start=None, end=None, direction=None):
         # Search around the incomplete file's date
-        # Build search parameters
-        
-        # Get the appropriate frame number for this direction
-        # Check if frame_desc and frame_asc are specified (for dual-frame mode)
-        frame_to_use = self.config['search_parameters'].get('frame')
-        
-        # Log the search parameters being used
-        print(f"-> Single Search: Using project '{self.project_name}', direction='{direction}', frame={frame_to_use}")
+        # If direction is None, search both DESCENDING and ASCENDING
         
         # Convert datetime objects to ISO format strings if needed
         start_str = start
@@ -153,24 +146,56 @@ class Search_Download:
             # For end date, set to end of day: 'YYYY-MM-DDTHH:MM:SSZ'
             end_str = end.strftime('%Y-%m-%dT23:59:59Z')
         
-        search_params = {
-            "platform": ["Sentinel-1A", "Sentinel-1C"],
-            "processingLevel": "SLC",
-            "intersectsWith": self.AOI,
-            "frame": int(frame_to_use),
-            "start": start_str,
-            "end": end_str,
-            "flightDirection": direction
-        }
+        # Determine which directions to search
+        directions_to_search = []
+        if direction:
+            directions_to_search = [direction.upper()]
+        else:
+            # Search both directions if not specified
+            directions_to_search = ["DESCENDING", "ASCENDING"]
         
-        try:
-            results = asf.search(**search_params)
-            return results
-        except Exception as e:
-            print(f"-> Error during ASF search: {str(e)}")
-            import traceback
-            traceback.print_exc()
-            raise
+        all_results = []
+        
+        for search_direction in directions_to_search:
+            # Get the appropriate frame number for this direction
+            frame_to_use = None
+            if search_direction == "DESCENDING":
+                frame_to_use = self.config['search_parameters'].get('frame_desc')
+            elif search_direction == "ASCENDING":
+                frame_to_use = self.config['search_parameters'].get('frame_asc')
+            
+            # Fallback to regular frame if direction-specific frames not set
+            if frame_to_use is None:
+                frame_to_use = self.config['search_parameters'].get('frame')
+            
+            if frame_to_use is None:
+                print(f"-> Warning: No frame number available for {search_direction} search")
+                continue
+            
+            # Log the search parameters being used
+            print(f"-> Single Search: Using project '{self.project_name}', direction='{search_direction}', frame={frame_to_use}")
+            
+            search_params = {
+                "platform": ["Sentinel-1A", "Sentinel-1C"],
+                "processingLevel": "SLC",
+                "intersectsWith": self.AOI,
+                "frame": int(frame_to_use),
+                "start": start_str,
+                "end": end_str,
+                "flightDirection": search_direction
+            }
+            
+            try:
+                results = asf.search(**search_params)
+                all_results.extend(results)
+            except Exception as e:
+                print(f"-> Error during ASF search for {search_direction}: {str(e)}")
+                import traceback
+                traceback.print_exc()
+                # Continue with other direction if one fails
+                continue
+        
+        return all_results
 
     def download(self, results, savepath):
         """Download products, automatically detecting and re-downloading missing or incomplete files."""

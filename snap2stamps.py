@@ -204,6 +204,18 @@ class Manager:
                             if os.path.isdir(os.path.join(folder_path, item)) and len(item) == 8 and item.isdigit():
                                 expected_dates.add(item)
             
+            # Filter expected_dates by download_on range if specified
+            if self.download_on[0] is not None or self.download_on[1] is not None:
+                filtered_expected_dates = set()
+                for date_str in expected_dates:
+                    # Check if date is within download_on range
+                    if self.download_on[0] is not None and date_str < self.download_on[0]:
+                        continue
+                    if self.download_on[1] is not None and date_str > self.download_on[1]:
+                        continue
+                    filtered_expected_dates.add(date_str)
+                expected_dates = filtered_expected_dates
+            
             # Check each expected date
             for date_str in expected_dates:
                 file_id = expected_products.get(direction_upper, {}).get(date_str, "")
@@ -527,7 +539,6 @@ class Manager:
                 downloader = Download(results, self.download_on, self.project_name)
                 if results:
                     print(f"-> Found {len(results)} products. Downloading directly to direction-specific folders...")
-                    print("-> Products will be saved to master_DESC, master_ASC, slaves_DESC, slaves_ASC folders")
                     download_success = downloader.download()  # No savepath needed - downloads directly to direction-specific folders
                     if not download_success:
                         print("WARNING: Some downloads failed, but continuing with available data...")

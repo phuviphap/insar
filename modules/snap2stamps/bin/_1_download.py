@@ -517,9 +517,6 @@ class Download:
                 else:
                     # .tmp file exists but incomplete, resume from it
                     self._log_status(f"Found incomplete .tmp file for {file_name} ({tmp_size}/{expected_size} bytes). Resuming download...")
-            else:
-                # No existing file, start new download
-                self._log_status(f"Downloading product: {file_name}")
             
             # Resume or start download (handles both .tmp and incomplete .zip files)
             downloaded_file = self._resume_download(result, slave_folder)
@@ -617,11 +614,6 @@ class Download:
             return file_name
         url = result.properties["url"]
         headers = {"Range": f"bytes={current_size}-"} if current_size > 0 else {}
-        
-        if current_size > 0:
-            self._log_status(f"Resuming download: {file_name} from byte {current_size}")
-        else:
-            self._log_status(f"Starting new download: {file_name}")
             
         try:
             with self.session.get(url, headers=headers, stream=True) as response:
@@ -760,13 +752,6 @@ class Download:
                      bar_format='{desc}: {percentage:3.1f}%|{bar:20}| {n_fmt}/{total_fmt}',
                      desc="Downloading products by months (parallel)...", position=0, leave=True) as self.progress_bar:
                 
-                # Initialize download progress
-                if total_items > 0:
-                    print(f"PROGRESS:download:0/{total_items}:0")
-                
-                # Download all products by months (all go to slaves folder initially)
-                self._log_status("=== Downloading Products by Month (Parallel) ===")
-                
                 # Process months in parallel using ThreadPoolExecutor
                 def download_month(month_key, month_products_list):
                     """Download products for a single month (thread-safe)."""
@@ -774,9 +759,6 @@ class Download:
                         with self.print_lock:
                             self._log_status(f"Month {month_key}: No products to download")
                         return month_key, [], []
-                    
-                    with self.print_lock:
-                        self._log_status(f"Processing month {month_key}: {len(month_products_list)} products")
                     
                     # Download products for this month
                     month_successful = self._download_products(month_products_list)
@@ -1290,10 +1272,10 @@ class SLC_Search:
             print(f"  Slaves folder does not exist: {slaves_folder}")
 
     def _get_processed_products(self):
-        """Get list of already processed products from master and slaves folders (excluding .tmp files)."""
-        processed_products = set()
-        master_products = set()
-        slave_products = set()
+        """Get list of already processed products from master and slaves folders (excluding .tmp files).
+        Returns a dict mapping (date, direction) tuples to True if processed."""
+        processed_products = {}  # {(date, direction): True}
+        processed_dates_set = set()  # Keep for backward compatibility
         
         # Get base data folder path
         data_folder = self.config["project_definition"]["data_folder"]
@@ -1302,7 +1284,7 @@ class SLC_Search:
         master_desc_folder = os.path.join(data_folder, "master", "DESCENDING")
         master_asc_folder = os.path.join(data_folder, "master", "ASCENDING")
         
-        for master_folder in [master_desc_folder, master_asc_folder]:
+        for master_folder, direction in [(master_desc_folder, "DESCENDING"), (master_asc_folder, "ASCENDING")]:
             if os.path.exists(master_folder):
                 for folder in os.listdir(master_folder):
                     date = self._extract_date_from_name(folder)
@@ -1312,14 +1294,14 @@ class SLC_Search:
                         if os.path.isdir(date_path):
                             has_tmp_files = any(f.endswith('.tmp') for f in os.listdir(date_path))
                             if not has_tmp_files:
-                                processed_products.add(date)
-                                master_products.add(date)
+                                processed_products[(date, direction)] = True
+                                processed_dates_set.add(date)
             
         # Check direction-specific slaves folders (only include dates without .tmp files)
         slaves_desc_folder = os.path.join(data_folder, "slaves", "DESCENDING")
         slaves_asc_folder = os.path.join(data_folder, "slaves", "ASCENDING")
         
-        for slaves_folder in [slaves_desc_folder, slaves_asc_folder]:
+        for slaves_folder, direction in [(slaves_desc_folder, "DESCENDING"), (slaves_asc_folder, "ASCENDING")]:
             if os.path.exists(slaves_folder):
                 for folder in os.listdir(slaves_folder):
                     date = self._extract_date_from_name(folder)
@@ -1329,130 +1311,136 @@ class SLC_Search:
                         if os.path.isdir(date_path):
                             has_tmp_files = any(f.endswith('.tmp') for f in os.listdir(date_path))
                             if not has_tmp_files:
-                                processed_products.add(date)
-                                slave_products.add(date)
+                                processed_products[(date, direction)] = True
+                                processed_dates_set.add(date)
         
-        # Show detailed breakdown
-        # print(f"-> Product inventory:")
-        # print(f"   Master folder: {len(master_products)} products - {sorted(master_products)}")
-        # print(f"   Slaves folder: {len(slave_products)} products - {sorted(slave_products)}")
-        # print(f"   Total unique: {len(processed_products)} products - {sorted(processed_products)}")
-        
-        self.logger.info(f"Found {len(processed_products)} processed products: {sorted(processed_products)}")
-        return processed_products
+        self.logger.info(f"Found {len(processed_dates_set)} processed dates across all directions: {sorted(processed_dates_set)}")
+        # Return both the direction-specific dict and the date set for backward compatibility
+        return processed_products, processed_dates_set
 
-    def _analyze_missing_products(self, search_results, processed_dates):
-        """Analyze what products are missing and what needs to be downloaded."""
+    def _analyze_missing_products(self, search_results, processed_products_dict):
+        """Analyze what products are missing and what needs to be downloaded.
+        processed_products_dict is a dict mapping (date, direction) tuples to True if processed."""
         print(f"-> Analyzing missing products...")
         
-        # Get all dates from search results
-        search_dates = set()
+        # Track missing products by (date, direction) combination
+        missing_date_direction = set()  # Set of (date, direction) tuples
+        
         for result in search_results:
             fileid = result.properties['fileID']
             date = fileid[17:25]
-            search_dates.add(date)
-        
-        # Find missing dates
-        missing_dates = search_dates - processed_dates
-        
-        # Find dates that exist but might be incomplete
-        existing_dates = search_dates & processed_dates
-        
-        # print(f"  Search results: {len(search_dates)} unique dates - {sorted(search_dates)}")
-        # print(f"  Already processed: {len(processed_dates)} dates - {sorted(processed_dates)}")
-        # print(f"  Missing dates: {len(missing_dates)} dates - {sorted(missing_dates)}")
-        # print(f"  Existing dates: {len(existing_dates)} dates - {sorted(existing_dates)}")
-        
-        # Check if existing dates are actually complete
-        incomplete_existing = set()
-        data_folder = self.config["project_definition"]["data_folder"]
-        master_desc_folder = os.path.join(data_folder, "master", "DESCENDING")
-        master_asc_folder = os.path.join(data_folder, "master", "ASCENDING")
-        slaves_desc_folder = os.path.join(data_folder, "slaves", "DESCENDING")
-        slaves_asc_folder = os.path.join(data_folder, "slaves", "ASCENDING")
-        
-        for date in existing_dates:
-            # Check if the date exists and is complete (no .tmp files)
-            master_complete = False
-            slave_complete = False
+            direction = result.properties.get('flightDirection', '').upper()
+            if not direction:
+                direction = "DESCENDING"  # Default fallback
             
-            # Check direction-specific master folders for complete files (no .tmp files)
-            for master_folder in [master_desc_folder, master_asc_folder]:
+            # Check if this specific (date, direction) combination is processed
+            if (date, direction) not in processed_products_dict:
+                missing_date_direction.add((date, direction))
+            else:
+                # Even if marked as processed, check if it's actually complete
+                data_folder = self.config["project_definition"]["data_folder"]
+                if direction == "DESCENDING":
+                    master_folder = os.path.join(data_folder, "master", "DESCENDING")
+                    slaves_folder = os.path.join(data_folder, "slaves", "DESCENDING")
+                else:
+                    master_folder = os.path.join(data_folder, "master", "ASCENDING")
+                    slaves_folder = os.path.join(data_folder, "slaves", "ASCENDING")
+                
+                master_complete = False
+                slave_complete = False
+                
+                # Check master folder
                 if os.path.exists(master_folder):
                     for folder in os.listdir(master_folder):
                         if self._extract_date_from_name(folder) == date:
                             date_path = os.path.join(master_folder, folder)
                             if os.path.isdir(date_path):
-                                # Check if there are any .tmp files in this date folder
                                 has_tmp_files = any(f.endswith('.tmp') for f in os.listdir(date_path))
                                 if not has_tmp_files:
                                     master_complete = True
                             break
-            
-            # Check direction-specific slaves folders for complete files (no .tmp files)
-            for slaves_folder in [slaves_desc_folder, slaves_asc_folder]:
+                
+                # Check slaves folder
                 if os.path.exists(slaves_folder):
                     for folder in os.listdir(slaves_folder):
                         if self._extract_date_from_name(folder) == date:
                             date_path = os.path.join(slaves_folder, folder)
                             if os.path.isdir(date_path):
-                                # Check if there are any .tmp files in this date folder
                                 has_tmp_files = any(f.endswith('.tmp') for f in os.listdir(date_path))
                                 if not has_tmp_files:
                                     slave_complete = True
                             break
-            
-            # If it's not complete in both folders, it's actually missing/incomplete
-            if not master_complete and not slave_complete:
-                incomplete_existing.add(date)
-                print(f"    Warning: Date {date} marked as processed but has .tmp files or is incomplete!")
+                
+                # If not complete, mark as missing
+                if not master_complete and not slave_complete:
+                    missing_date_direction.add((date, direction))
+                    print(f"    Warning: {direction} {date} marked as processed but has .tmp files or is incomplete!")
         
-        if incomplete_existing:
-            print(f"  Incomplete existing: {len(incomplete_existing)} dates - {sorted(incomplete_existing)}")
-            missing_dates.update(incomplete_existing)
+        # Convert to set of dates (for backward compatibility with filtering logic)
+        missing_dates = set(date for date, direction in missing_date_direction)
         
-        # print(f"  Final missing: {len(missing_dates)} dates - {sorted(missing_dates)}")
+        # Debug output
+        missing_by_direction = {}
+        for date, direction in missing_date_direction:
+            if direction not in missing_by_direction:
+                missing_by_direction[direction] = []
+            missing_by_direction[direction].append(date)
+        
+        for direction, dates in missing_by_direction.items():
+            print(f"   Missing {direction} products: {len(dates)} dates - {sorted(dates)}")
         
         return missing_dates
 
     def _search_for_product(self, date):
-        """Search for a specific product by date."""
+        """Search for a specific product by date. If direction is not specified, searches both DESCENDING and ASCENDING."""
         try:
             search_date = datetime.strptime(date, "%Y%m%d")
             
-            # Get direction and appropriate frame
+            # Get direction and determine which directions to search
             direction = self.config["search_parameters"].get("direction")
-            frame_to_use = None
+            directions_to_search = []
             
             if direction and direction.strip():
-                direction_upper = direction.strip().upper()
-                if direction_upper == "DESCENDING":
+                # Search only the specified direction
+                directions_to_search = [direction.strip().upper()]
+            else:
+                # Search both directions if not specified
+                directions_to_search = ["DESCENDING", "ASCENDING"]
+            
+            all_results = []
+            
+            for search_direction in directions_to_search:
+                # Get appropriate frame for this direction
+                frame_to_use = None
+                if search_direction == "DESCENDING":
                     frame_to_use = self.config["search_parameters"].get("frame_desc")
-                elif direction_upper == "ASCENDING":
+                elif search_direction == "ASCENDING":
                     frame_to_use = self.config["search_parameters"].get("frame_asc")
+                
+                # Fallback to regular frame if direction-specific frames not set
+                if frame_to_use is None:
+                    frame_to_use = self.config["search_parameters"].get("frame")
+                
+                if frame_to_use is None:
+                    self.logger.error(f"No frame number available for {search_direction} search")
+                    continue
+                
+                # Build search parameters
+                search_params = {
+                    "platform": ["Sentinel-1A", "Sentinel-1C"],
+                    "processingLevel": "SLC",
+                    "intersectsWith": self.AOI,
+                    "frame": int(frame_to_use),
+                    "start": search_date - timedelta(days=1),
+                    "end": search_date + timedelta(days=1),
+                    "flightDirection": search_direction
+                }
+                
+                results = self._safe_search(**search_params)
+                direction_results = self._determine_best_overlap(results)
+                all_results.extend(direction_results)
             
-            # Fallback to regular frame if direction-specific frames not set
-            if frame_to_use is None:
-                frame_to_use = self.config["search_parameters"].get("frame")
-            
-            if frame_to_use is None:
-                self.logger.error(f"No frame number available for search")
-                return []
-            
-            # Build search parameters
-            search_params = {
-                "platform": ["Sentinel-1A", "Sentinel-1C"],
-                "processingLevel": "SLC",
-                "intersectsWith": self.AOI,
-                "frame": int(frame_to_use),
-                "start": search_date - timedelta(days=1),
-                "end": search_date + timedelta(days=1)
-            }
-            # Only add flightDirection if direction is specified
-            if direction and direction.strip():
-                search_params["flightDirection"] = direction
-            results = self._safe_search(**search_params)
-            return self._determine_best_overlap(results)
+            return all_results
         except Exception as e:
             self.logger.error(f"Error searching for date {date}: {str(e)}")
             return []
@@ -1496,8 +1484,8 @@ class SLC_Search:
         incomplete_products = self._get_incomplete_products()
         incomplete_dates = set(p['date'] for p in incomplete_products if p['date'])
         
-        # Step 4: Get already processed products
-        processed_dates = self._get_processed_products()
+        # Step 4: Get already processed products (returns both dict and set for compatibility)
+        processed_products_dict, processed_dates = self._get_processed_products()
         
         # Step 5: Search for incomplete products (.tmp files) that need to be resumed
         incomplete_results = []
@@ -1583,17 +1571,32 @@ class SLC_Search:
             all_results = self._filter_by_perpendicular_baseline(all_results)
             self.logger.info(f"After baseline filtering: {len(all_results)} products remain")
         
-        # Step 5: Analyze what's actually missing
-        missing_dates = self._analyze_missing_products(all_results, processed_dates)
+        # Step 5: Analyze what's actually missing (using direction-specific tracking)
+        missing_dates = self._analyze_missing_products(all_results, processed_products_dict)
         
         # Step 6: Filter results
         scheduled_fileids = set()
         final_results = []
         
+        # Track monthly counts per direction for limit checking
+        # Format: {month_key: {'DESCENDING': count, 'ASCENDING': count}}
+        monthly_direction_counts = {}
+        
         # First add .tmp file products that need to be resumed
         for result in tmp_results:
             fileid = result.properties['fileID']
             if fileid not in scheduled_fileids:
+                date = fileid[17:25]
+                month_key = date[0:6]
+                product_direction = result.properties.get('flightDirection', '').upper()
+                if not product_direction:
+                    product_direction = "DESCENDING"
+                
+                # Count this product for monthly limit
+                if month_key not in monthly_direction_counts:
+                    monthly_direction_counts[month_key] = {'DESCENDING': 0, 'ASCENDING': 0}
+                monthly_direction_counts[month_key][product_direction] += 1
+                
                 final_results.append(result)
                 scheduled_fileids.add(fileid)
         
@@ -1601,6 +1604,17 @@ class SLC_Search:
         for result in incomplete_results:
             fileid = result.properties['fileID']
             if fileid not in scheduled_fileids:
+                date = fileid[17:25]
+                month_key = date[0:6]
+                product_direction = result.properties.get('flightDirection', '').upper()
+                if not product_direction:
+                    product_direction = "DESCENDING"
+                
+                # Count this product for monthly limit
+                if month_key not in monthly_direction_counts:
+                    monthly_direction_counts[month_key] = {'DESCENDING': 0, 'ASCENDING': 0}
+                monthly_direction_counts[month_key][product_direction] += 1
+                
                 final_results.append(result)
                 scheduled_fileids.add(fileid)
         
@@ -1616,16 +1630,39 @@ class SLC_Search:
             # Only add if the date is actually missing
             if date not in missing_dates:
                 continue
+            
+            # Get direction for this product
+            product_direction = result.properties.get('flightDirection', '').upper()
+            if not product_direction:
+                product_direction = "DESCENDING"  # Default fallback
                 
-            # Apply monthly limit filter
+            # Apply monthly limit filter PER DIRECTION
             month_key = date[0:6]
+            
+            # Initialize monthly direction counts if needed
+            if month_key not in monthly_direction_counts:
+                monthly_direction_counts[month_key] = {'DESCENDING': 0, 'ASCENDING': 0}
+            
+            # Count existing processed products for this direction in this month
+            existing_count = 0
             if month_key in self.monthly_data:
-                if len(self.monthly_data[month_key]['processed']) + len(self.monthly_data[month_key]['incomplete']) >= self.max_date:
-                    print(f"    Skipping {date}: Monthly limit reached ({self.max_date} per month)")
-                    continue
+                for existing_date in self.monthly_data[month_key]['processed']:
+                    if (existing_date, product_direction) in processed_products_dict:
+                        existing_count += 1
+            
+            # Count already scheduled products for this direction in this month
+            scheduled_count = monthly_direction_counts[month_key][product_direction]
+            
+            # Total count = existing + already scheduled
+            total_count = existing_count + scheduled_count
+            
+            if total_count >= self.max_date:
+                continue
             
             final_results.append(result)
             scheduled_fileids.add(fileid)
+            monthly_direction_counts[month_key][product_direction] += 1
+            
             if month_key not in self.monthly_data:
                 self.monthly_data[month_key] = {'processed': [], 'incomplete': []}
             self.monthly_data[month_key]['incomplete'].append(date)
