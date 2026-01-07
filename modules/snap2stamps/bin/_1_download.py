@@ -1147,14 +1147,19 @@ class Download:
                     project_name = f"{self.project_name}_{direction[:4]}"  # e.g., hnmetro_DESC or hnmetro_ASC
                 
                 # Use provided frames or get from config
-                if frame_desc is None or frame_asc is None:
-                    try:
-                        dir_config = self.config_parser.get_project_config(project_name)
-                        frame_to_use = dir_config['search_parameters'].get('frame')
-                    except:
+                # Get frame from direction-specific project config
+                frame_to_use = None
+                try:
+                    dir_config = self.config_parser.get_project_config(project_name)
+                    frame_to_use = dir_config['search_parameters'].get('frame')
+                except:
+                    # Fallback: try to get from base project or use provided frame_desc/frame_asc
+                    if frame_desc is not None and direction == 'DESCENDING':
+                        frame_to_use = frame_desc
+                    elif frame_asc is not None and direction == 'ASCENDING':
+                        frame_to_use = frame_asc
+                    else:
                         frame_to_use = self.config['search_parameters'].get('frame')
-                else:
-                    frame_to_use = frame_desc if direction == 'DESCENDING' else frame_asc
                 
                 # Ensure config is set up correctly
                 try:
@@ -1232,8 +1237,29 @@ class SLC_Search:
             else:
                 self.token = in_config["TOKEN"]
 
-        # Define AOI
-        self.AOI = f"POLYGON (({self.config['aoi_bbox']['lon_min']} {self.config['aoi_bbox']['lat_min']},{self.config['aoi_bbox']['lon_max']} {self.config['aoi_bbox']['lat_min']},{self.config['aoi_bbox']['lon_max']} {self.config['aoi_bbox']['lat_max']},{self.config['aoi_bbox']['lon_min']} {self.config['aoi_bbox']['lat_max']},{self.config['aoi_bbox']['lon_min']} {self.config['aoi_bbox']['lat_min']}))"
+        # Define AOI - prioritize BBOX from in.json if available
+        bbox = None
+        try:
+            with open(os.path.join(project_path, "in.json"), "r") as config_file:
+                in_config = json.load(config_file)
+                if 'BBOX' in in_config and in_config['BBOX']:
+                    bbox_from_json = in_config['BBOX']
+                    if isinstance(bbox_from_json, list) and len(bbox_from_json) == 4:
+                        if all(x is not None for x in bbox_from_json):
+                            bbox = bbox_from_json
+        except (FileNotFoundError, json.JSONDecodeError, KeyError):
+            pass
+        
+        # Fall back to config BBOX if in.json BBOX not available
+        if not bbox:
+            bbox = [
+                self.config['aoi_bbox']['lon_min'],
+                self.config['aoi_bbox']['lat_min'],
+                self.config['aoi_bbox']['lon_max'],
+                self.config['aoi_bbox']['lat_max']
+            ]
+        
+        self.AOI = f"POLYGON (({bbox[0]} {bbox[1]},{bbox[2]} {bbox[1]},{bbox[2]} {bbox[3]},{bbox[0]} {bbox[3]},{bbox[0]} {bbox[1]}))"
         
         self.logger = self._setup_logger()
         self.download_on = download_on
@@ -1798,14 +1824,22 @@ class SLC_Search:
             
             for search_direction in directions_to_search:
                 # Get appropriate frame for this direction
+                # Get direction-specific project config to get the correct frame
                 frame_to_use = None
-                if search_direction == "DESCENDING":
-                    frame_to_use = self.config["search_parameters"].get("frame_desc")
-                elif search_direction == "ASCENDING":
-                    frame_to_use = self.config["search_parameters"].get("frame_asc")
-                
-                # Fallback to regular frame if direction-specific frames not set
-                if frame_to_use is None:
+                try:
+                    # Determine project name based on direction
+                    if search_direction.upper() == "DESCENDING":
+                        dir_project_name = f"{self.project_name}_DESC" if not self.project_name.endswith("_DESC") else self.project_name
+                    elif search_direction.upper() == "ASCENDING":
+                        dir_project_name = f"{self.project_name}_ASC" if not self.project_name.endswith("_ASC") else self.project_name
+                    else:
+                        dir_project_name = self.project_name
+                    
+                    # Get config for direction-specific project
+                    dir_config = self.config_parser.get_project_config(dir_project_name)
+                    frame_to_use = dir_config["search_parameters"].get("frame")
+                except Exception:
+                    # Fallback to current config frame
                     frame_to_use = self.config["search_parameters"].get("frame")
                 
                 if frame_to_use is None:
@@ -1915,15 +1949,22 @@ class SLC_Search:
                 self.logger.info(f"Searching for {direction} products in date range: {self.start_date.strftime('%d/%m/%Y')} to {self.end_date.strftime('%d/%m/%Y')}")
                 
                 # Get the appropriate frame number for this direction
-                # Check if frame_desc and frame_asc are specified (for dual-frame mode)
+                # Get direction-specific project config to get the correct frame
                 frame_to_use = None
-                if direction.upper() == "DESCENDING":
-                    frame_to_use = self.config["search_parameters"].get("frame_desc")
-                elif direction.upper() == "ASCENDING":
-                    frame_to_use = self.config["search_parameters"].get("frame_asc")
-                
-                # Fallback to regular frame if direction-specific frames not set
-                if frame_to_use is None:
+                try:
+                    # Determine project name based on direction
+                    if direction.upper() == "DESCENDING":
+                        dir_project_name = f"{self.project_name}_DESC" if not self.project_name.endswith("_DESC") else self.project_name
+                    elif direction.upper() == "ASCENDING":
+                        dir_project_name = f"{self.project_name}_ASC" if not self.project_name.endswith("_ASC") else self.project_name
+                    else:
+                        dir_project_name = self.project_name
+                    
+                    # Get config for direction-specific project
+                    dir_config = self.config_parser.get_project_config(dir_project_name)
+                    frame_to_use = dir_config["search_parameters"].get("frame")
+                except Exception:
+                    # Fallback to current config frame
                     frame_to_use = self.config["search_parameters"].get("frame")
                 
                 if frame_to_use is None:

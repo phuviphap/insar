@@ -9,8 +9,13 @@ import subprocess
 
 class ConfigParser:
     def __init__(self, config_path: str):
-        self.config_path = config_path
+        # Normalize config_path to absolute path using actual file system
+        self.config_path = os.path.abspath(config_path).replace('\\', '/')
         self.config = self._load_config()
+        # Derive project_path from config.json location: config.json is at project_path/config/config.json
+        # Use actual file system path, not the string path
+        config_dir = os.path.dirname(self.config_path)
+        self.project_path = os.path.abspath(os.path.dirname(config_dir)).replace('\\', '/')
         
     def _load_config(self) -> Dict[str, Any]:
         """Load configuration from JSON file"""
@@ -36,10 +41,14 @@ class ConfigParser:
                 # Create DESC sub-project
                 if desc_name not in projects:
                     projects[desc_name] = self._create_project_config(desc_name)
+                    # Always update paths using self.project_path
+                    projects[desc_name] = self._validate_and_fix_paths(projects[desc_name], desc_name)
                 
                 # Create ASC sub-project
                 if asc_name not in projects:
                     projects[asc_name] = self._create_project_config(asc_name)
+                    # Always update paths using self.project_path
+                    projects[asc_name] = self._validate_and_fix_paths(projects[asc_name], asc_name)
                 
                 self._save_config()
                 # Return DESC config as default (no base project config created)
@@ -47,58 +56,139 @@ class ConfigParser:
             else:
                 # Sub-project: create normally
                 projects[project_name] = self._create_project_config(project_name)
+                # Always update paths using self.project_path
+                projects[project_name] = self._validate_and_fix_paths(projects[project_name], project_name)
                 self._save_config()
 
         config = projects[project_name]
         
-        # Validate and fix paths if they don't exist (e.g., Windows paths on Linux)
+        # Always validate and fix paths to use self.project_path (ensures paths are correct on any system)
         config = self._validate_and_fix_paths(config, project_name)
         
         return config
     
     def _validate_and_fix_paths(self, config: Dict[str, Any], project_name: str) -> Dict[str, Any]:
-        """Validate paths in config and fix them if they don't exist on current system"""
-        # Get actual project folder (calculate from config file location)
-        config_dir = os.path.dirname(self.config_path)
-        actual_project_folder = os.path.abspath(os.path.dirname(config_dir)).replace('\\', '/')
+        """Always update paths in config to use self.project_path derived from config.json location"""
+        # Normalize project_path to use forward slashes
+        project_path = self.project_path.replace('\\', '/')
         
-        # Check if project_definition paths exist
+        # Read BBOX and FRAME from in.json to preserve correct values
+        in_json_path = os.path.join(os.path.dirname(self.config_path), '..', 'in.json')
+        in_json_path = os.path.abspath(in_json_path).replace('\\', '/')
+        
+        bbox_from_json = None
+        frame_from_json = None
+        
+        if os.path.exists(in_json_path):
+            try:
+                with open(in_json_path, 'r') as f:
+                    in_config = json.load(f)
+                    # Get BBOX from in.json if available and valid
+                    if 'BBOX' in in_config and in_config['BBOX']:
+                        bbox_val = in_config['BBOX']
+                        if isinstance(bbox_val, list) and len(bbox_val) == 4:
+                            if all(x is not None for x in bbox_val):
+                                bbox_from_json = bbox_val
+                    
+                    # Get FRAME from in.json if available
+                    if 'FRAME' in in_config and in_config['FRAME'] is not None:
+                        frame_val = in_config['FRAME']
+                        # FRAME can be a single number or list [desc_frame, asc_frame]
+                        if isinstance(frame_val, list) and len(frame_val) >= 2:
+                            # Extract frame based on project direction
+                            if project_name.endswith("_DESC"):
+                                frame_from_json = frame_val[0]
+                            elif project_name.endswith("_ASC"):
+                                frame_from_json = frame_val[1] if len(frame_val) > 1 else frame_val[0]
+                            else:
+                                frame_from_json = frame_val[0] if len(frame_val) > 0 else None
+                        elif isinstance(frame_val, list) and len(frame_val) == 1:
+                            frame_from_json = frame_val[0]
+                        else:
+                            frame_from_json = frame_val
+            except (FileNotFoundError, json.JSONDecodeError, KeyError):
+                pass
+        
+        # Get project_definition
         project_def = config.get('project_definition', {})
-        existing_project_folder = project_def.get('project_folder', '')
         
-        # If existing project folder doesn't exist, update all paths
-        if existing_project_folder and not os.path.exists(existing_project_folder):
-            # Path doesn't exist - likely wrong OS path, update all paths
-            project_def['project_folder'] = actual_project_folder
-            
-            # Update all folder paths based on actual project folder
-            data_folder = os.path.join(actual_project_folder, 'data').replace('\\', '/')
-            project_def['data_folder'] = data_folder + '/'
-            project_def['graphs_folder'] = os.path.join(actual_project_folder, 'modules', 'snap2stamps', 'graphs').replace('\\', '/') + '/'
-            project_def['log_folder'] = os.path.join(actual_project_folder, 'logs').replace('\\', '/') + '/'
-            
-            # Get direction from project name or config
+        # Always update project folder to use self.project_path
+        project_def['project_folder'] = project_path
+        
+        # Update all folder paths based on project_path
+        data_folder = os.path.join(project_path, 'data').replace('\\', '/')
+        project_def['data_folder'] = data_folder + '/'
+        project_def['graphs_folder'] = os.path.join(project_path, 'modules', 'snap2stamps', 'graphs').replace('\\', '/') + '/'
+        project_def['log_folder'] = os.path.join(project_path, 'logs').replace('\\', '/') + '/'
+        
+        # Get direction from project name first, then fall back to config
+        direction = None
+        if project_name.endswith("_ASC"):
+            direction = "ASCENDING"
+        elif project_name.endswith("_DESC"):
+            direction = "DESCENDING"
+        
+        # If not found in project name, get from config
+        if not direction:
             direction = config.get('search_parameters', {}).get('direction', 'DESCENDING')
-            project_def['master_folder'] = os.path.join(data_folder, 'master', direction).replace('\\', '/') + '/'
-            project_def['slaves_folder'] = os.path.join(data_folder, 'slaves', direction).replace('\\', '/') + '/'
-            project_def['coreg_folder'] = os.path.join(actual_project_folder, 'process', 'coreg').replace('\\', '/') + '/'
-            project_def['ifg_folder'] = os.path.join(actual_project_folder, 'process', 'ifg').replace('\\', '/') + '/'
-            project_def['stamp_folder'] = os.path.join(actual_project_folder, 'results').replace('\\', '/') + '/'
-            project_def['config_path'] = os.path.join(actual_project_folder, 'modules', 'snap2stamps', 'bin', 'project.conf').replace('\\', '/')
-            
-            # Update cache files
-            cache_files = config.get('cache_files', {})
-            cache_files['download_cache'] = os.path.join(data_folder, 'download_cache.txt').replace('\\', '/')
-            cache_files['broken_cache'] = os.path.join(data_folder, 'broken_cache.txt').replace('\\', '/')
-            cache_files['baseline_cache'] = os.path.join(data_folder, 'baseline_cache.txt').replace('\\', '/')
-            
-            # Update search parameters
-            search_params = config.get('search_parameters', {})
-            search_params['datalake'] = os.path.join(data_folder, 'lake.json').replace('\\', '/')
-            
-            # Save updated config
-            self.config['projects'][project_name] = config
-            self._save_config()
+        
+        # Ensure direction is uppercase
+        direction = direction.upper() if direction else 'DESCENDING'
+        
+        # Update search_parameters direction to match
+        search_params = config.get('search_parameters', {})
+        search_params['direction'] = direction
+        
+        # Update frame from in.json if available, otherwise keep existing
+        if frame_from_json is not None:
+            search_params['frame'] = frame_from_json
+        
+        project_def['master_folder'] = os.path.join(data_folder, 'master', direction).replace('\\', '/') + '/'
+        project_def['slaves_folder'] = os.path.join(data_folder, 'slaves', direction).replace('\\', '/') + '/'
+        project_def['coreg_folder'] = os.path.join(project_path, 'process', 'coreg').replace('\\', '/') + '/'
+        project_def['ifg_folder'] = os.path.join(project_path, 'process', 'ifg').replace('\\', '/') + '/'
+        project_def['stamp_folder'] = os.path.join(project_path, 'results').replace('\\', '/') + '/'
+        project_def['config_path'] = os.path.join(project_path, 'modules', 'snap2stamps', 'bin', 'project.conf').replace('\\', '/')
+        
+        # Update master path if it exists - extract date and rebuild with new project path
+        if 'master' in project_def and project_def['master']:
+            old_master = project_def['master']
+            # Extract date folder from old master path
+            # Format: old_project_folder/data/master/DIRECTION/YYYYMMDD/YYYYMMDD_M.dim
+            parts = old_master.replace('\\', '/').split('/')
+            if 'master' in parts:
+                master_idx = parts.index('master')
+                if master_idx + 2 < len(parts):
+                    date_part = parts[master_idx + 2]
+                    new_master = os.path.join(project_def['master_folder'], date_part, f"{date_part}_M.dim").replace('\\', '/')
+                    project_def['master'] = new_master
+        
+        # Update cache files
+        cache_files = config.get('cache_files', {})
+        cache_files['download_cache'] = os.path.join(data_folder, 'download_cache.txt').replace('\\', '/')
+        cache_files['broken_cache'] = os.path.join(data_folder, 'broken_cache.txt').replace('\\', '/')
+        cache_files['baseline_cache'] = os.path.join(data_folder, 'baseline_cache.txt').replace('\\', '/')
+        
+        # Update search parameters
+        search_params['datalake'] = os.path.join(data_folder, 'lake.json').replace('\\', '/')
+        
+        # Remove frame_desc and frame_asc if they exist (sub-projects should only have 'frame')
+        if 'frame_desc' in search_params:
+            del search_params['frame_desc']
+        if 'frame_asc' in search_params:
+            del search_params['frame_asc']
+        
+        # Update BBOX from in.json if available, otherwise keep existing
+        if bbox_from_json is not None:
+            aoi_bbox = config.get('aoi_bbox', {})
+            aoi_bbox['lon_min'] = bbox_from_json[0]
+            aoi_bbox['lat_min'] = bbox_from_json[1]
+            aoi_bbox['lon_max'] = bbox_from_json[2]
+            aoi_bbox['lat_max'] = bbox_from_json[3]
+        
+        # Save updated config
+        self.config['projects'][project_name] = config
+        self._save_config()
         
         return config
     
@@ -123,6 +213,8 @@ class ConfigParser:
                     else:
                         desc_config[key] = value
                 projects[desc_name] = desc_config
+                # Always validate and fix paths after update
+                projects[desc_name] = self._validate_and_fix_paths(projects[desc_name], desc_name)
             
             # Update ASC sub-project if it exists
             if asc_name in projects:
@@ -135,6 +227,8 @@ class ConfigParser:
                     else:
                         asc_config[key] = value
                 projects[asc_name] = asc_config
+                # Always validate and fix paths after update
+                projects[asc_name] = self._validate_and_fix_paths(projects[asc_name], asc_name)
             
             # If neither sub-project exists, create them first
             if desc_name not in projects and asc_name not in projects:
@@ -159,6 +253,8 @@ class ConfigParser:
                     # Replace entire section
                     existing_config[key] = value
             projects[project_name] = existing_config
+            # Always validate and fix paths after update
+            projects[project_name] = self._validate_and_fix_paths(projects[project_name], project_name)
         
         self._save_config()
     
@@ -179,8 +275,8 @@ class ConfigParser:
         # Deep copy template without mutating the default
         new_project: Dict[str, Any] = json.loads(json.dumps(template))
 
-        # Resolve a project root (one level above the config directory)
-        base_dir = os.path.abspath(os.path.join(os.path.dirname(self.config_path), os.pardir)).replace('\\', '/')
+        # Always use self.project_path (derived from config.json location)
+        base_dir = self.project_path
 
         def ensure_section(section: str, default_value: Dict[str, Any]) -> Dict[str, Any]:
             new_project.setdefault(section, {})
@@ -344,6 +440,40 @@ class Initialize:
                                      'config', 'config.json')
         self.config_parser = ConfigParser(config_path)
         
+        # Read in.json to get BBOX and FRAME if not provided
+        in_json_path = os.path.join(os.path.dirname(config_path), '..', 'in.json')
+        in_json_path = os.path.abspath(in_json_path).replace('\\', '/')
+        
+        # Load BBOX and FRAME from in.json if parameters are None/empty
+        if (not self.bbox or all(x is None for x in self.bbox)) and os.path.exists(in_json_path):
+            try:
+                with open(in_json_path, 'r') as f:
+                    in_config = json.load(f)
+                    if 'BBOX' in in_config and in_config['BBOX']:
+                        self.bbox = in_config['BBOX']
+            except (FileNotFoundError, json.JSONDecodeError, KeyError):
+                pass  # Use provided bbox or default
+        
+        # Load FRAME from in.json if not provided
+        if self.frame is None and os.path.exists(in_json_path):
+            try:
+                with open(in_json_path, 'r') as f:
+                    in_config = json.load(f)
+                    if 'FRAME' in in_config:
+                        frame_value = in_config['FRAME']
+                        # FRAME can be a single number or list [desc_frame, asc_frame]
+                        if isinstance(frame_value, list) and len(frame_value) >= 2:
+                            # First number is for descending, second for ascending
+                            self.frame = frame_value
+                        elif isinstance(frame_value, list) and len(frame_value) == 1:
+                            # Single value in list, use for both
+                            self.frame = frame_value[0]
+                        elif frame_value is not None:
+                            # Single number
+                            self.frame = frame_value
+            except (FileNotFoundError, json.JSONDecodeError, KeyError):
+                pass  # Use provided frame or default
+        
         # Get project folder - check existing config first, then fall back to calculated path
         # Always validate that the path exists on the current system
         project_folder = None
@@ -414,17 +544,33 @@ class Initialize:
             return
         
         # Update configuration for sub-project FIRST (before creating folders/files)
-        # If project exists and bbox is empty, reuse current bbox
+        # Determine bbox to use: prioritize provided bbox, then in.json, then existing config
         current_bbox = self.bbox
-        if self.project_name in self.config_parser.config.get('projects', {}):
+        
+        # If bbox is not provided or empty, try to get from in.json first
+        if not self.bbox or all(x is None for x in self.bbox):
+            if os.path.exists(in_json_path):
+                try:
+                    with open(in_json_path, 'r') as f:
+                        in_config = json.load(f)
+                        if 'BBOX' in in_config and in_config['BBOX']:
+                            # Check if BBOX is not empty
+                            bbox_from_json = in_config['BBOX']
+                            if isinstance(bbox_from_json, list) and len(bbox_from_json) == 4:
+                                # Check if all values are not None
+                                if all(x is not None for x in bbox_from_json):
+                                    current_bbox = bbox_from_json
+                except (FileNotFoundError, json.JSONDecodeError, KeyError):
+                    pass
+        
+        # If still empty, try to get from existing config (for existing projects)
+        if (not current_bbox or all(x is None for x in current_bbox)) and self.project_name in self.config_parser.config.get('projects', {}):
             existing_config = self.config_parser.config['projects'][self.project_name]
-            # Check if self.bbox is empty (e.g., [] or [None, None, None, None])
-            if not self.bbox or all(x is None for x in self.bbox):
-                eb = existing_config.get('aoi_bbox', {})
-                current_bbox = [
-                    eb.get('lon_min'), eb.get('lat_min'),
-                    eb.get('lon_max'), eb.get('lat_max')
-                ]
+            eb = existing_config.get('aoi_bbox', {})
+            current_bbox = [
+                eb.get('lon_min'), eb.get('lat_min'),
+                eb.get('lon_max'), eb.get('lat_max')
+            ]
         
         # Set up system resources
         n_cores = round(os.cpu_count() * 0.8)
@@ -514,10 +660,13 @@ class Initialize:
                 # Set direction: use the determined direction (from parameter or project name suffix)
                 # Never allow direction=null (base projects are not supported - must use _DESC or _ASC suffix)
                 'direction': direction,  # Use the direction variable determined above
-                # Handle frame: can be a single number or list [desc_frame, asc_frame]
-                'frame': self.frame if not isinstance(self.frame, list) else self.frame[0] if len(self.frame) > 0 else None,
-                'frame_desc': self.frame[0] if isinstance(self.frame, list) and len(self.frame) > 0 else self.frame,
-                'frame_asc': self.frame[1] if isinstance(self.frame, list) and len(self.frame) > 1 else self.frame
+                # Frame: for sub-projects, use the corresponding frame number
+                # If frame is a list [desc_frame, asc_frame], extract the correct one based on direction
+                'frame': self.frame if not isinstance(self.frame, list) else (
+                    self.frame[0] if direction == 'DESCENDING' and len(self.frame) > 0 else
+                    self.frame[1] if direction == 'ASCENDING' and len(self.frame) > 1 else
+                    self.frame[0] if len(self.frame) > 0 else None
+                )
             },
             'processing_parameters': {
                 'iw1': self.sub_swath if self.sub_swath != None else '',  # Will be auto-detected from BBOX during burst detection
