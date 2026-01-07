@@ -1228,7 +1228,22 @@ class SLC_Search:
         # Read input file
         self.project_name = project_name
         self.config_parser = ConfigParser(os.path.join(project_path, "config", "config.json"))
-        self.config = self.config_parser.get_project_config(self.project_name)
+        
+        # Check if this is a base project name (no _DESC or _ASC suffix)
+        # Base projects should search both directions, so we don't want to get a sub-project config
+        is_base_project = not project_name.endswith("_DESC") and not project_name.endswith("_ASC")
+        
+        if is_base_project:
+            # For base projects, get the DESC config just for initialization, but we'll search both directions
+            # Check if base project exists, if not, get DESC sub-project config
+            if project_name in self.config_parser.config.get('projects', {}):
+                self.config = self.config_parser.config['projects'][project_name]
+            else:
+                # Base project doesn't exist, get DESC sub-project config
+                self.config = self.config_parser.get_project_config(f"{project_name}_DESC")
+        else:
+            # Sub-project: get its config normally
+            self.config = self.config_parser.get_project_config(self.project_name)
         with open(os.path.join(project_path, "in.json"), "r") as config_file:
             in_config = json.load(config_file)
             if in_config["TOKEN"] is None or in_config["TOKEN"] == "":
@@ -1809,16 +1824,24 @@ class SLC_Search:
         try:
             search_date = datetime.strptime(date, "%Y%m%d")
             
-            # Get direction and determine which directions to search
-            direction = self.config["search_parameters"].get("direction")
-            directions_to_search = []
+            # Check if this is a base project name (no _DESC or _ASC suffix)
+            # Base projects should search both directions, regardless of config direction
+            is_base_project = not self.project_name.endswith("_DESC") and not self.project_name.endswith("_ASC")
             
-            if direction and direction.strip():
-                # Search only the specified direction
-                directions_to_search = [direction.strip().upper()]
-            else:
-                # Search both directions if not specified
+            # Determine which directions to search
+            directions_to_search = []
+            if is_base_project:
+                # Base project: always search both directions
                 directions_to_search = ["DESCENDING", "ASCENDING"]
+            else:
+                # Sub-project: check config direction
+                direction = self.config["search_parameters"].get("direction")
+                if direction and direction.strip():
+                    # Search only the specified direction
+                    directions_to_search = [direction.strip().upper()]
+                else:
+                    # Fallback: search both directions if not specified
+                    directions_to_search = ["DESCENDING", "ASCENDING"]
             
             all_results = []
             
@@ -1930,19 +1953,31 @@ class SLC_Search:
         all_results = []
         print(f"-> Searching for products from {self.start_date.strftime('%d/%m/%Y')} to {self.end_date.strftime('%d/%m/%Y')}")
         
-        # Check if direction is specified in config
-        config_direction = self.config["search_parameters"].get("direction")
+        # Check if this is a base project name (no _DESC or _ASC suffix)
+        # Since all projects are split into _DESC and _ASC sub-projects,
+        # if a base project name is provided, we should search both directions
+        is_base_project = not self.project_name.endswith("_DESC") and not self.project_name.endswith("_ASC")
+        
+        # Debug logging
+        self.logger.info(f"SLC_Search initialized with project_name='{self.project_name}', is_base_project={is_base_project}")
         
         # Search directions separately: DESCENDING first, then ASCENDING
         directions_to_search = []
-        if config_direction and config_direction.strip():
-            # If direction is specified, only search that direction
-            directions_to_search = [config_direction.strip().upper()]
-            self.logger.info(f"Searching for {config_direction} direction only")
-        else:
-            # Search both directions separately
+        if is_base_project:
+            # Base project name provided: always search both directions
+            # Even though get_project_config returns DESC config, we search both
             directions_to_search = ["DESCENDING", "ASCENDING"]
-            self.logger.info("Searching for both ASCENDING and DESCENDING directions separately")
+            self.logger.info(f"Base project '{self.project_name}' detected. Searching for both ASCENDING and DESCENDING directions separately")
+        else:
+            # Sub-project name provided: only search that direction
+            config_direction = self.config["search_parameters"].get("direction")
+            if config_direction and config_direction.strip():
+                directions_to_search = [config_direction.strip().upper()]
+                self.logger.info(f"Sub-project '{self.project_name}' detected. Searching for {config_direction} direction only")
+            else:
+                # Fallback: search both directions if direction not set
+                directions_to_search = ["DESCENDING", "ASCENDING"]
+                self.logger.info(f"Sub-project '{self.project_name}' but direction not specified. Searching for both ASCENDING and DESCENDING directions separately")
         
         for direction in directions_to_search:
             try:
