@@ -1003,42 +1003,123 @@ class StaMPSEXE:
         except (OSError, PermissionError):
             pass  # Directory not empty or permission issue, skip cleanup
     
+    def _is_stamps_complete(self, result_folder):
+        """Check if StaMPS processing is already complete for this result folder."""
+        import scipy.io as sio
+        
+        # Get the process folder path
+        if "PART" in result_folder:
+            process_folder = os.path.join(os.path.dirname(result_folder), "process")
+        else:
+            process_folder = os.path.join(os.path.dirname(result_folder), "process")
+        
+        if not os.path.exists(process_folder):
+            return False
+        
+        # Check for patch directories
+        patch_dirs = [f for f in os.listdir(process_folder) 
+                     if f.startswith('PATCH_') and os.path.isdir(os.path.join(process_folder, f))]
+        
+        if not patch_dirs:
+            return False
+        
+        # Check if all patches have completed step 7 (both passes)
+        # Completion is indicated by:
+        # 1. Step 7 output files exist (scla2.mat or scla_sb2.mat) - indicates first pass complete
+        # 2. No left-off.txt files exist - indicates no interruption
+        # 3. Step 7 output with tropo exists (check for second pass completion)
+        
+        psver = 2  # Default psver for step 7
+        all_complete = True
+        
+        for patch_dir in patch_dirs:
+            patch_path = os.path.join(process_folder, patch_dir)
+            
+            # Check for left-off.txt - if exists, processing was interrupted
+            left_off_file = os.path.join(patch_path, 'left-off.txt')
+            if os.path.exists(left_off_file):
+                return False
+            
+            # Check for step 7 output files (first pass - without tropo)
+            step7_scla = os.path.join(patch_path, f'step7/scla{psver}.mat')
+            step7_scla_sb = os.path.join(patch_path, f'step7/scla_sb{psver}.mat')
+            first_pass_exists = os.path.exists(step7_scla) or os.path.exists(step7_scla_sb)
+            
+            if not first_pass_exists:
+                # Try to load psver from psver.mat if it exists
+                psver_file = os.path.join(patch_path, 'psver.mat')
+                if os.path.exists(psver_file):
+                    try:
+                        psver_data = sio.loadmat(psver_file)
+                        if 'psver' in psver_data:
+                            psver = int(psver_data['psver'][0][0])
+                            step7_scla = os.path.join(patch_path, f'step7/scla{psver}.mat')
+                            step7_scla_sb = os.path.join(patch_path, f'step7/scla_sb{psver}.mat')
+                            first_pass_exists = os.path.exists(step7_scla) or os.path.exists(step7_scla_sb)
+                    except:
+                        pass
+            
+            # Check for step 7 output with tropo (second pass)
+            # The second pass creates the same files but with tropo correction applied
+            # We check if the files exist and are recent (not just from first pass)
+            # Actually, both passes create the same output files, so we just need to check
+            # if step 7 completed and there's no left-off.txt
+            
+            if not first_pass_exists:
+                all_complete = False
+                break
+        
+        return all_complete
+    
     def run(self):
         self.csv_files = []
 
         # Process each detected result folder
         for result_folder in self.result_folders:
             print(f"\n-> Processing result folder: {result_folder}")
+            
+            # Check if StaMPS processing is already complete
+            if self._is_stamps_complete(result_folder):
+                print(f"-> StaMPS processing already complete for {os.path.dirname(result_folder)}, skipping...")
+                # Still export CSV/shapefiles - jump to export section
+                result_folder_skipped = result_folder
+                # Set flag to skip processing but continue to export
+                skip_processing = True
+            else:
+                skip_processing = False
+                result_folder_skipped = None
+            
+            if not skip_processing:
+                # Run StaMPS flow for this result folder
+                print(f"-> Running StaMPS flow for {os.path.dirname(result_folder)}...")
+                try:
 
-            # Run StaMPS flow for this result folder
-            print(f"-> Running StaMPS flow for {os.path.dirname(result_folder)}...")
-            try:
+                    # Store original current_result
+                    original_current_result = self.config["processing_parameters"]["current_result"]
 
-                # Store original current_result
-                original_current_result = self.config["processing_parameters"]["current_result"]
+                    # Update config for this result folder so run_normal uses the correct path
+                    if "PART" in result_folder:
+                        self.config["processing_parameters"]["current_result"] = os.path.dirname(result_folder)
 
-                # Update config for this result folder so run_normal uses the correct path
-                if "PART" in result_folder:
-                    self.config["processing_parameters"]["current_result"] = os.path.dirname(result_folder)
+                    # Temporarily save config so run_normal() can read the updated current_result
+                    self.config_parser.update_project_config(self.project_name, self.config)
 
-                # Temporarily save config so run_normal() can read the updated current_result
-                self.config_parser.update_project_config(self.project_name, self.config)
+                    # Run the complete StaMPS workflow using run_normal function
+                    # Pass the project_name to ensure it uses the correct direction-specific config
+                    run_normal(project_name=self.project_name)
 
-                # Run the complete StaMPS workflow using run_normal function
-                run_normal()
+                    # Restore the original config after processing
+                    original_config = self.config_parser.get_project_config(self.project_name)
+                    # Keep the current_result as the base path, not the PART-specific path
+                    # Normalize to ensure it's always the main folder
+                    original_config["processing_parameters"]["current_result"] = self._normalize_to_main_folder(self.current_result_base)
+                    self.config_parser.update_project_config(self.project_name, original_config)
 
-                # Restore the original config after processing
-                original_config = self.config_parser.get_project_config(self.project_name)
-                # Keep the current_result as the base path, not the PART-specific path
-                # Normalize to ensure it's always the main folder
-                original_config["processing_parameters"]["current_result"] = self._normalize_to_main_folder(self.current_result_base)
-                self.config_parser.update_project_config(self.project_name, original_config)
+                    print(f"-> StaMPS flow completed for {os.path.dirname(result_folder)}")
 
-                print(f"-> StaMPS flow completed for {os.path.dirname(result_folder)}")
-
-            except Exception as e:
-                print(f"-> Error running StaMPS flow for {os.path.dirname(result_folder)}: {e}")
-                continue
+                except Exception as e:
+                    print(f"-> Error running StaMPS flow for {os.path.dirname(result_folder)}: {e}")
+                    continue
 
             # Export CSV data and Shapefiles for this result folder
             print(f'-> Exporting CSV data and Shapefiles for {os.path.dirname(result_folder)}...')
@@ -1059,9 +1140,16 @@ class StaMPSEXE:
                 os.makedirs(output_folder, exist_ok=True)
 
                 csv_filename = os.path.join(output_folder, f"{main_folder_name}_{identity}_cr.csv")
-                self.csv_files.append(csv_filename)
-
                 shp_filename = os.path.join(output_folder, f"{main_folder_name}_{identity}.shp")
+                
+                # Check if CSV already exists - skip export if it does
+                if os.path.exists(csv_filename):
+                    print(f"   -> CSV file already exists: {os.path.basename(csv_filename)}, skipping export...")
+                    self.csv_files.append(csv_filename)
+                    continue
+                
+                # Export only if CSV doesn't exist
+                self.csv_files.append(csv_filename)
                 self.ps_dem_err(identity)
                 self.ps_lonlat_err(identity)
                 self.ps_export_gis(csv_filename, shp_filename, [], [], 'ortho', identity)

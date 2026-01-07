@@ -1,5 +1,6 @@
 #type:ignore
 import concurrent.futures
+import glob
 import json
 import logging
 import os
@@ -874,6 +875,344 @@ class Download:
     def _is_file_incomplete(self, file_path):
         """Check if a file is incomplete based on size."""
         return float(os.path.getsize(file_path)) / 1024**3 <= 3.8
+    
+    def verify_and_redownload_missing_products(self, frame_desc=None, frame_asc=None):
+        """
+        After downloads complete, verify all products across all direction-specific folders.
+        Re-download any missing products before proceeding to splitting and master selection.
+        """
+        print("\n-> Verifying all downloads are complete...")
+        print("-> Checking for missing products across all direction-specific folders...")
+        
+        # Determine which directions to check
+        # If direction is specified in config, only check that direction
+        # Otherwise, check both directions
+        config_direction = self.config.get("search_parameters", {}).get("direction")
+        directions_to_check = []
+        if config_direction:
+            directions_to_check = [config_direction.upper()]
+        else:
+            directions_to_check = ['DESCENDING', 'ASCENDING']
+        
+        # Define all direction-specific folders
+        folders_to_check = {}
+        for direction in directions_to_check:
+            folders_to_check[direction] = {
+                'master': os.path.join(self.config["project_definition"]["data_folder"], "master", direction),
+                'slaves': os.path.join(self.config["project_definition"]["data_folder"], "slaves", direction)
+            }
+        
+        # Load datalake to get list of expected products
+        datalake_path = self.config["search_parameters"].get("datalake")
+        expected_products = {}  # {direction: {date: file_id}}
+        
+        # Also check download_cache to see what was supposed to be downloaded
+        download_cache_path = self.config["cache_files"].get("download_cache")
+        downloaded_file_ids = set()
+        if download_cache_path and os.path.exists(download_cache_path):
+            try:
+                with open(download_cache_path, "r") as f:
+                    for line in f:
+                        line = line.strip()
+                        if line:
+                            downloaded_file_ids.add(line)
+            except Exception as e:
+                print(f"-> Warning: Could not read download cache: {e}")
+        
+        if datalake_path and os.path.exists(datalake_path):
+            try:
+                with open(datalake_path, "r") as f:
+                    datalake_data = json.load(f)
+                    for entry in datalake_data:
+                        if isinstance(entry, dict) and "properties" in entry:
+                            props = entry["properties"]
+                            file_id = props.get("fileID", "")
+                            direction = props.get("flightDirection", "").upper()
+                            if file_id and direction:
+                                date_str = file_id[17:25] if len(file_id) > 25 else ""
+                                if date_str and direction in directions_to_check:
+                                    if direction not in expected_products:
+                                        expected_products[direction] = {}
+                                    expected_products[direction][date_str] = file_id
+            except Exception as e:
+                print(f"-> Warning: Could not read datalake for verification: {e}")
+        
+        # Also add dates from search results (products that were supposed to be downloaded)
+        # This ensures we check all products from the search, even if they're not in the datalake
+        if self.search_result:
+            for result in self.search_result:
+                if isinstance(result, dict) and "properties" in result:
+                    props = result["properties"]
+                elif hasattr(result, "properties"):
+                    props = result.properties
+                else:
+                    continue
+                
+                file_id = props.get("fileID", "")
+                direction = props.get("flightDirection", "").upper()
+                if file_id and direction:
+                    date_str = file_id[17:25] if len(file_id) > 25 else ""
+                    if date_str and direction in directions_to_check:
+                        if direction not in expected_products:
+                            expected_products[direction] = {}
+                        # Only add if not already present (datalake takes precedence for file_id)
+                        if date_str not in expected_products[direction]:
+                            expected_products[direction][date_str] = file_id
+        
+        # Check each direction folder for missing products
+        missing_products = []  # List of (direction, date, file_id) tuples
+        
+        # Only check directions we're interested in
+        for direction in directions_to_check:
+            if direction not in folders_to_check:
+                continue
+            folders = folders_to_check[direction]
+            direction_upper = direction.upper()
+            print(f"\n-> Checking {direction_upper} folders...")
+            
+            # Get expected dates for this direction
+            expected_dates = set()
+            if direction_upper in expected_products:
+                expected_dates = set(expected_products[direction_upper].keys())
+            
+            # Also check what dates exist in folders (to catch dates that might be missing from datalake)
+            # This ensures we check all existing date folders, even if they're empty or incomplete
+            for folder_type, folder_path in folders.items():
+                if os.path.exists(folder_path):
+                    for item in os.listdir(folder_path):
+                        if os.path.isdir(os.path.join(folder_path, item)) and len(item) == 8 and item.isdigit():
+                            expected_dates.add(item)
+            
+            # Filter expected_dates by download_on range if specified
+            if self.download_on[0] is not None or self.download_on[1] is not None:
+                filtered_expected_dates = set()
+                for date_str in expected_dates:
+                    # Check if date is within download_on range
+                    if self.download_on[0] is not None and date_str < self.download_on[0]:
+                        continue
+                    if self.download_on[1] is not None and date_str > self.download_on[1]:
+                        continue
+                    filtered_expected_dates.add(date_str)
+                expected_dates = filtered_expected_dates
+            
+            # Check each expected date
+            for date_str in sorted(expected_dates):
+                file_id = expected_products.get(direction_upper, {}).get(date_str, "")
+                
+                # Check if date folder exists in master or slaves
+                master_folder = os.path.join(folders['master'], date_str)
+                slaves_folder = os.path.join(folders['slaves'], date_str)
+                
+                # Check if product is already processed (has .dim and .data files)
+                # If processed, skip even if .zip is missing
+                is_processed = False
+                master_exists = os.path.exists(master_folder)
+                slaves_exists = os.path.exists(slaves_folder)
+                
+                if master_exists:
+                    try:
+                        master_files = os.listdir(master_folder)
+                        # If folder is empty, skip processed check
+                        if len(master_files) > 0:
+                            # Check for processed files (.dim and .data)
+                            # Must verify files actually exist (not just names match)
+                            dim_files = [f for f in master_files if f.endswith('.dim') and os.path.isfile(os.path.join(master_folder, f))]
+                            has_dim = len(dim_files) > 0
+                            
+                            # .data can be a directory or files ending with .data
+                            data_dirs = [f for f in master_files if os.path.isdir(os.path.join(master_folder, f)) and f.endswith('.data')]
+                            data_files = [f for f in master_files if f.endswith('.data') and os.path.isfile(os.path.join(master_folder, f))]
+                            has_data = len(data_dirs) > 0 or len(data_files) > 0
+                            
+                            if has_dim and has_data:
+                                is_processed = True
+                    except Exception as e:
+                        pass  # Silently continue if check fails
+                
+                if not is_processed and slaves_exists:
+                    try:
+                        slave_files = os.listdir(slaves_folder)
+                        # If folder is empty, skip processed check
+                        if len(slave_files) > 0:
+                            # Check for processed files (.dim and .data)
+                            # Must verify files actually exist (not just names match)
+                            dim_files = [f for f in slave_files if f.endswith('.dim') and os.path.isfile(os.path.join(slaves_folder, f))]
+                            has_dim = len(dim_files) > 0
+                            
+                            # .data can be a directory or files ending with .data
+                            data_dirs = [f for f in slave_files if os.path.isdir(os.path.join(slaves_folder, f)) and f.endswith('.data')]
+                            data_files = [f for f in slave_files if f.endswith('.data') and os.path.isfile(os.path.join(slaves_folder, f))]
+                            has_data = len(data_dirs) > 0 or len(data_files) > 0
+                            
+                            if has_dim and has_data:
+                                is_processed = True
+                    except Exception as e:
+                        pass  # Silently continue if check fails
+                
+                # If already processed, skip this date
+                if is_processed:
+                    continue
+                
+                # Check for .zip files (downloaded but not processed)
+                found_in_master = False
+                found_in_slaves = False
+                has_incomplete_file = False
+                
+                # Check master folder
+                if os.path.exists(master_folder):
+                    try:
+                        master_files_list = os.listdir(master_folder)
+                        master_files = [f for f in master_files_list if f.endswith('.zip')]
+                        # Check for incomplete files (too small - less than 1GB)
+                        for mf in master_files:
+                            mf_path = os.path.join(master_folder, mf)
+                            if os.path.isfile(mf_path) and os.path.getsize(mf_path) < 1024 * 1024 * 1024:  # Less than 1GB
+                                print(f"-> Incomplete file detected: {direction_upper} {date_str} {mf} (too small)")
+                                has_incomplete_file = True
+                                break
+                        if master_files and not has_incomplete_file:
+                            found_in_master = True
+                    except Exception as e:
+                        print(f"-> Warning: Could not check master folder {master_folder}: {e}")
+                
+                # Check slaves folder
+                if not has_incomplete_file and os.path.exists(slaves_folder):
+                    try:
+                        slave_files_list = os.listdir(slaves_folder)
+                        slave_files = [f for f in slave_files_list if f.endswith('.zip')]
+                        # Check for incomplete files (too small - less than 1GB)
+                        for sf in slave_files:
+                            sf_path = os.path.join(slaves_folder, sf)
+                            if os.path.isfile(sf_path) and os.path.getsize(sf_path) < 1024 * 1024 * 1024:  # Less than 1GB
+                                print(f"-> Incomplete file detected: {direction_upper} {date_str} {sf} (too small)")
+                                has_incomplete_file = True
+                                break
+                        if slave_files and not has_incomplete_file:
+                            found_in_slaves = True
+                    except Exception as e:
+                        print(f"-> Warning: Could not check slaves folder {slaves_folder}: {e}")
+                
+                # Check for .tmp files (incomplete downloads)
+                has_tmp = False
+                if os.path.exists(master_folder):
+                    try:
+                        master_files_list = os.listdir(master_folder)
+                        has_tmp = any(f.endswith('.tmp') for f in master_files_list)
+                    except:
+                        pass
+                if not has_tmp and os.path.exists(slaves_folder):
+                    try:
+                        slave_files_list = os.listdir(slaves_folder)
+                        has_tmp = any(f.endswith('.tmp') for f in slave_files_list)
+                    except:
+                        pass
+                
+                # If not found in either folder, has .tmp files, or has incomplete files, mark as missing
+                if has_incomplete_file or has_tmp:
+                    if has_tmp:
+                        print(f"-> Incomplete download detected: {direction_upper} {date_str} (has .tmp files)")
+                    missing_products.append((direction_upper, date_str, file_id))
+                elif not found_in_master and not found_in_slaves:
+                    # Check if folders exist but are empty (missing product)
+                    master_exists = os.path.exists(master_folder)
+                    slaves_exists = os.path.exists(slaves_folder)
+                    if master_exists or slaves_exists:
+                        # Folders exist but no .zip files found - product is missing
+                        print(f"-> Missing product: {direction_upper} {date_str} (folder exists but empty or no .zip files)")
+                    else:
+                        # Folders don't exist - product is missing
+                        print(f"-> Missing product: {direction_upper} {date_str}")
+                    missing_products.append((direction_upper, date_str, file_id))
+        
+        # Re-download missing products
+        if missing_products:
+            print(f"\n-> Found {len(missing_products)} missing/incomplete products. Re-downloading...")
+            
+            # Group by direction for efficient downloading
+            by_direction = {'DESCENDING': [], 'ASCENDING': []}
+            for direction, date_str, file_id in missing_products:
+                by_direction[direction].append((date_str, file_id))
+            
+            for direction, products in by_direction.items():
+                if not products:
+                    continue
+                
+                print(f"\n-> Re-downloading {len(products)} {direction} products...")
+                
+                # Get appropriate project name and frame
+                # If project_name already has direction suffix, use it; otherwise add it
+                if self.project_name.endswith(('_DESC', '_ASC')):
+                    project_name = self.project_name
+                else:
+                    project_name = f"{self.project_name}_{direction[:4]}"  # e.g., hnmetro_DESC or hnmetro_ASC
+                
+                # Use provided frames or get from config
+                if frame_desc is None or frame_asc is None:
+                    try:
+                        dir_config = self.config_parser.get_project_config(project_name)
+                        frame_to_use = dir_config['search_parameters'].get('frame')
+                    except:
+                        frame_to_use = self.config['search_parameters'].get('frame')
+                else:
+                    frame_to_use = frame_desc if direction == 'DESCENDING' else frame_asc
+                
+                # Ensure config is set up correctly
+                try:
+                    dir_config = self.config_parser.get_project_config(project_name)
+                    dir_config['search_parameters']['direction'] = direction
+                    dir_config['search_parameters']['frame'] = frame_to_use
+                    self.config_parser.update_project_config(project_name, dir_config)
+                except Exception as e:
+                    print(f"-> Warning: Could not update config for {project_name}: {e}")
+                    # Try to use base project config instead
+                    try:
+                        base_config = self.config_parser.get_project_config(self.project_name)
+                        base_config['search_parameters']['direction'] = direction
+                        base_config['search_parameters']['frame'] = frame_to_use
+                        self.config_parser.update_project_config(self.project_name, base_config)
+                        project_name = self.project_name
+                    except:
+                        print(f"-> Error: Could not set up config for {direction} direction")
+                        continue
+                
+                # Download each missing product
+                for date_str, file_id in products:
+                    try:
+                        product_date = datetime.strptime(date_str, "%Y%m%d")
+                        start = product_date - timedelta(days=2)
+                        end = product_date + timedelta(days=2)
+                        
+                        # Determine target folder (prefer slaves folder)
+                        target_folder = os.path.join(folders_to_check[direction]['slaves'], date_str)
+                        os.makedirs(target_folder, exist_ok=True)
+                        
+                        search_instance = Search_Download(project_name)
+                        results = search_instance.search(start, end, direction)
+                        
+                        if results:
+                            print(f"-> Found {len(results)} product(s) for {date_str}. Downloading...")
+                            search_instance.download(results, target_folder)
+                            
+                            # Verify download succeeded
+                            files_after = glob.glob(os.path.join(target_folder, '*.zip'))
+                            if files_after:
+                                print(f"-> Successfully re-downloaded {date_str}")
+                            else:
+                                print(f"-> WARNING: Re-download completed but no files found for {date_str}")
+                        else:
+                            print(f"-> No products found for {date_str}. May not be available.")
+                        
+                        time.sleep(1)
+                    except Exception as e:
+                        print(f"-> Error re-downloading {date_str}: {str(e)}")
+                        import traceback
+                        traceback.print_exc()
+            
+            print(f"\n-> Re-download verification complete.")
+        else:
+            print("-> All products verified. No missing products found.")
+        
+        return len(missing_products) == 0
 
 # Removed processing completion method - no longer needed
 
@@ -1289,15 +1628,32 @@ class SLC_Search:
                 for folder in os.listdir(master_folder):
                     date = self._extract_date_from_name(folder)
                     if date:
-                        # Check if this date folder has any .tmp files
+                        # Check if this date folder has any .tmp files and actual product files
                         date_path = os.path.join(master_folder, folder)
                         if os.path.isdir(date_path):
-                            has_tmp_files = any(f.endswith('.tmp') for f in os.listdir(date_path))
+                            folder_files = os.listdir(date_path)
+                            has_tmp_files = any(f.endswith('.tmp') for f in folder_files)
+                            
+                            # Check for processed files: .dim and .data (directory or files)
+                            has_dim = any(f.endswith('.dim') for f in folder_files)
+                            # .data can be a directory or files ending with .data
+                            has_data_dir = any(os.path.isdir(os.path.join(date_path, f)) and f.endswith('.data') for f in folder_files)
+                            has_data_files = any(f.endswith('.data') for f in folder_files)
+                            has_data = has_data_dir or has_data_files
+                            
+                            # Check for .zip files (downloaded but not necessarily processed)
+                            has_zip = any(f.endswith('.zip') for f in folder_files)
+                            
+                            # Product is considered processed if:
+                            # 1. Has .dim and .data (processed), OR
+                            # 2. Has .zip and no .tmp files (downloaded)
+                            # But skip if has .tmp files (incomplete)
                             if not has_tmp_files:
-                                processed_products[(date, direction)] = True
-                                processed_dates_set.add(date)
+                                if (has_dim and has_data) or has_zip:
+                                    processed_products[(date, direction)] = True
+                                    processed_dates_set.add(date)
             
-        # Check direction-specific slaves folders (only include dates without .tmp files)
+        # Check direction-specific slaves folders (only include dates without .tmp files and with actual files)
         slaves_desc_folder = os.path.join(data_folder, "slaves", "DESCENDING")
         slaves_asc_folder = os.path.join(data_folder, "slaves", "ASCENDING")
         
@@ -1306,13 +1662,30 @@ class SLC_Search:
                 for folder in os.listdir(slaves_folder):
                     date = self._extract_date_from_name(folder)
                     if date:
-                        # Check if this date folder has any .tmp files
+                        # Check if this date folder has any .tmp files and actual product files
                         date_path = os.path.join(slaves_folder, folder)
                         if os.path.isdir(date_path):
-                            has_tmp_files = any(f.endswith('.tmp') for f in os.listdir(date_path))
+                            folder_files = os.listdir(date_path)
+                            has_tmp_files = any(f.endswith('.tmp') for f in folder_files)
+                            
+                            # Check for processed files: .dim and .data (directory or files)
+                            has_dim = any(f.endswith('.dim') for f in folder_files)
+                            # .data can be a directory or files ending with .data
+                            has_data_dir = any(os.path.isdir(os.path.join(date_path, f)) and f.endswith('.data') for f in folder_files)
+                            has_data_files = any(f.endswith('.data') for f in folder_files)
+                            has_data = has_data_dir or has_data_files
+                            
+                            # Check for .zip files (downloaded but not necessarily processed)
+                            has_zip = any(f.endswith('.zip') for f in folder_files)
+                            
+                            # Product is considered processed if:
+                            # 1. Has .dim and .data (processed), OR
+                            # 2. Has .zip and no .tmp files (downloaded)
+                            # But skip if has .tmp files (incomplete)
                             if not has_tmp_files:
-                                processed_products[(date, direction)] = True
-                                processed_dates_set.add(date)
+                                if (has_dim and has_data) or has_zip:
+                                    processed_products[(date, direction)] = True
+                                    processed_dates_set.add(date)
         
         self.logger.info(f"Found {len(processed_dates_set)} processed dates across all directions: {sorted(processed_dates_set)}")
         # Return both the direction-specific dict and the date set for backward compatibility
@@ -1349,32 +1722,46 @@ class SLC_Search:
                 master_complete = False
                 slave_complete = False
                 
-                # Check master folder
+                # Check master folder - must have .zip files (or .dim/.data if processed) and no .tmp files
                 if os.path.exists(master_folder):
                     for folder in os.listdir(master_folder):
                         if self._extract_date_from_name(folder) == date:
                             date_path = os.path.join(master_folder, folder)
                             if os.path.isdir(date_path):
-                                has_tmp_files = any(f.endswith('.tmp') for f in os.listdir(date_path))
-                                if not has_tmp_files:
+                                folder_files = os.listdir(date_path)
+                                has_tmp_files = any(f.endswith('.tmp') for f in folder_files)
+                                # Check for actual product files: .zip files or processed .dim/.data files
+                                has_zip = any(f.endswith('.zip') for f in folder_files)
+                                has_dim = any(f.endswith('.dim') for f in folder_files)
+                                has_data = any(os.path.isdir(os.path.join(date_path, f)) and f.endswith('.data') for f in folder_files)
+                                
+                                if not has_tmp_files and (has_zip or (has_dim and has_data)):
                                     master_complete = True
                             break
                 
-                # Check slaves folder
+                # Check slaves folder - must have .zip files (or .dim/.data if processed) and no .tmp files
                 if os.path.exists(slaves_folder):
                     for folder in os.listdir(slaves_folder):
                         if self._extract_date_from_name(folder) == date:
                             date_path = os.path.join(slaves_folder, folder)
                             if os.path.isdir(date_path):
-                                has_tmp_files = any(f.endswith('.tmp') for f in os.listdir(date_path))
-                                if not has_tmp_files:
+                                folder_files = os.listdir(date_path)
+                                has_tmp_files = any(f.endswith('.tmp') for f in folder_files)
+                                # Check for actual product files: .zip files or processed .dim/.data files
+                                has_zip = any(f.endswith('.zip') for f in folder_files)
+                                has_dim = any(f.endswith('.dim') for f in folder_files)
+                                has_data = any(os.path.isdir(os.path.join(date_path, f)) and f.endswith('.data') for f in folder_files)
+                                
+                                if not has_tmp_files and (has_zip or (has_dim and has_data)):
                                     slave_complete = True
                             break
                 
-                # If not complete, mark as missing
+                # If not complete in either folder, mark as missing
                 if not master_complete and not slave_complete:
                     missing_date_direction.add((date, direction))
-                    print(f"    Warning: {direction} {date} marked as processed but has .tmp files or is incomplete!")
+                    # Only print warning if it was marked as processed but actually missing
+                    if (date, direction) in processed_products_dict:
+                        print(f"    Warning: {direction} {date} marked as processed but folder is empty or incomplete!")
         
         # Convert to set of dates (for backward compatibility with filtering logic)
         missing_dates = set(date for date, direction in missing_date_direction)

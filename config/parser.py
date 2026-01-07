@@ -28,16 +28,77 @@ class ConfigParser:
 
         # Auto-create a project entry when it does not exist
         if project_name not in projects:
-            projects[project_name] = self._create_project_config(project_name)
-            self._save_config()
+            # Check if this is a base project name (no _DESC or _ASC suffix)
+            if not project_name.endswith("_DESC") and not project_name.endswith("_ASC"):
+                desc_name = f"{project_name}_DESC"
+                asc_name = f"{project_name}_ASC"
+                
+                # Create DESC sub-project
+                if desc_name not in projects:
+                    projects[desc_name] = self._create_project_config(desc_name)
+                
+                # Create ASC sub-project
+                if asc_name not in projects:
+                    projects[asc_name] = self._create_project_config(asc_name)
+                
+                self._save_config()
+                # Return DESC config as default (no base project config created)
+                return projects[desc_name]
+            else:
+                # Sub-project: create normally
+                projects[project_name] = self._create_project_config(project_name)
+                self._save_config()
 
         return projects[project_name]
     
     def update_project_config(self, project_name: str, config_data: Dict[str, Any]) -> None:
         """Update configuration for a specific project"""
-        if project_name not in self.config['projects']:
-            raise KeyError(f"Project '{project_name}' not found in configuration")
-        self.config['projects'][project_name] = config_data
+        projects = self.config.setdefault('projects', {})
+        
+        # Check if this is a base project name (no _DESC or _ASC suffix)
+        if not project_name.endswith("_DESC") and not project_name.endswith("_ASC"):
+            # Base project: update both DESC and ASC sub-projects
+            desc_name = f"{project_name}_DESC"
+            asc_name = f"{project_name}_ASC"
+            
+            # Update DESC sub-project if it exists
+            if desc_name in projects:
+                # Merge config_data into DESC config (preserve direction-specific values)
+                desc_config = projects[desc_name]
+                for key, value in config_data.items():
+                    if isinstance(value, dict) and isinstance(desc_config.get(key), dict):
+                        # Merge dictionaries
+                        desc_config[key].update(value)
+                    else:
+                        desc_config[key] = value
+                projects[desc_name] = desc_config
+            
+            # Update ASC sub-project if it exists
+            if asc_name in projects:
+                # Merge config_data into ASC config (preserve direction-specific values)
+                asc_config = projects[asc_name]
+                for key, value in config_data.items():
+                    if isinstance(value, dict) and isinstance(asc_config.get(key), dict):
+                        # Merge dictionaries
+                        asc_config[key].update(value)
+                    else:
+                        asc_config[key] = value
+                projects[asc_name] = asc_config
+            
+            # If neither sub-project exists, create them first
+            if desc_name not in projects and asc_name not in projects:
+                # Create sub-projects first
+                self.get_project_config(desc_name)
+                self.get_project_config(asc_name)
+                # Then update them
+                self.update_project_config(project_name, config_data)
+                return
+        else:
+            # Sub-project: update normally
+            if project_name not in projects:
+                raise KeyError(f"Project '{project_name}' not found in configuration")
+            projects[project_name] = config_data
+        
         self._save_config()
     
     def _save_config(self) -> None:
@@ -129,9 +190,11 @@ class ConfigParser:
 
         # Search parameters
         # Direction is already determined above
+        # If no direction suffix, default to DESCENDING (no base projects with direction=null)
+        final_direction = direction if direction else "DESCENDING"
         ensure_section('search_parameters', {
             'datalake': normalize(f"{base_dir}/data/lake.json"),
-            'direction': direction,  # Set based on project name suffix, or None for base project
+            'direction': final_direction,  # Always set to a direction (DESCENDING or ASCENDING)
             'frame': None
         })
 
@@ -148,6 +211,7 @@ class ConfigParser:
             'ministack': 5,
             'unified': 0,
             'ptype': None,
+            'max_topo_err': None,  # Will be calculated from HoA during export
             'psds_optimization': {
                 'max_mle_iterations': 10,
                 'early_stopping_tolerance': 0.0001,
@@ -225,25 +289,26 @@ class Initialize:
             project_in_disk = project_folder[0].upper()
             project_folder = f"{project_in_disk}:{project_folder.split(':')[1]}"
         
-        # Determine direction from project name suffix
-        direction = None
-        if project_name.endswith("_ASC"):
-            direction = "ASCENDING"
-        elif project_name.endswith("_DESC"):
-            direction = "DESCENDING"
+        # Determine direction: use passed direction parameter first, then check project name suffix
+        if direction is None:
+            # If direction not passed, infer from project name suffix
+            if project_name.endswith("_ASC"):
+                direction = "ASCENDING"
+            elif project_name.endswith("_DESC"):
+                direction = "DESCENDING"
+            else:
+                # No direction specified and no suffix: default to DESCENDING
+                direction = "DESCENDING"
+        else:
+            # Normalize direction to uppercase
+            direction = direction.upper() if direction else "DESCENDING"
         
         # Always use direction-specific folders following snap2stamps.py structure:
         # data/master/DESCENDING, data/master/ASCENDING, data/slaves/DESCENDING, data/slaves/ASCENDING
         # When direction is specified, use that specific direction folder
         # When direction is not specified, default to DESCENDING but all direction folders will be created
-        if direction:
-            # Direction-specific project: use the specific direction folder
-            master_folder_path = project_folder + f'/data/master/{direction}/'
-            slaves_folder_path = project_folder + f'/data/slaves/{direction}/'
-        else:
-            # Base project (no direction): use DESCENDING as default
-            master_folder_path = project_folder + '/data/master/DESCENDING/'
-            slaves_folder_path = project_folder + '/data/slaves/DESCENDING/'
+        master_folder_path = project_folder + f'/data/master/{direction}/'
+        slaves_folder_path = project_folder + f'/data/slaves/{direction}/'
         
         # Always create all direction-specific folders first
         direction_folders = [
@@ -308,7 +373,39 @@ class Initialize:
             else:
                 gpt = "/usr/local/snap/bin/gpt"
         
-        # Update configuration
+        # Check if this is a base project name (no _DESC or _ASC suffix)
+        is_base_project = not self.project_name.endswith("_DESC") and not self.project_name.endswith("_ASC")
+        
+        # If base project, create both DESC and ASC sub-projects
+        if is_base_project:
+            desc_name = f"{self.project_name}_DESC"
+            asc_name = f"{self.project_name}_ASC"
+            
+            # Create both sub-projects
+            print(f"-> Creating dual-direction project: {desc_name} and {asc_name}")
+            
+            # Handle frame: can be a single number or list [desc_frame, asc_frame]
+            desc_frame = self.frame[0] if isinstance(self.frame, list) and len(self.frame) > 0 else self.frame
+            asc_frame = self.frame[1] if isinstance(self.frame, list) and len(self.frame) > 1 else self.frame
+            
+            # Create DESC sub-project (recursive call - safe because desc_name ends with _DESC)
+            Initialize(
+                self.bbox, "DESCENDING", desc_frame, self.sub_swath,
+                self.max_perp, self.ptype, self.stack_size, self.unified_flag,
+                desc_name, config_path
+            )
+            
+            # Create ASC sub-project (recursive call - safe because asc_name ends with _ASC)
+            Initialize(
+                self.bbox, "ASCENDING", asc_frame, self.sub_swath,
+                self.max_perp, self.ptype, self.stack_size, self.unified_flag,
+                asc_name, config_path
+            )
+            
+            # Return early - sub-projects are created, no need to create base project
+            return
+        
+        # Update configuration for sub-project
         # If project exists and bbox is empty, reuse current bbox
         current_bbox = self.bbox
         if self.project_name in self.config_parser.config.get('projects', {}):
@@ -342,12 +439,9 @@ class Initialize:
             },
             'search_parameters': {
                 'datalake': cache_files['datalake'],
-                # Set direction: use provided direction, or infer from project name suffix, or None
-                'direction': self.direction if self.direction and self.direction.strip() else (
-                    "ASCENDING" if self.project_name.endswith("_ASC") else (
-                        "DESCENDING" if self.project_name.endswith("_DESC") else None
-                    )
-                ),
+                # Set direction: use the determined direction (from parameter or project name suffix)
+                # Never allow direction=null (base projects are not supported - must use _DESC or _ASC suffix)
+                'direction': direction,  # Use the direction variable determined above
                 # Handle frame: can be a single number or list [desc_frame, asc_frame]
                 'frame': self.frame if not isinstance(self.frame, list) else self.frame[0] if len(self.frame) > 0 else None,
                 'frame_desc': self.frame[0] if isinstance(self.frame, list) and len(self.frame) > 0 else self.frame,
@@ -367,7 +461,8 @@ class Initialize:
                 'current_result': self._get_highest_version_folder(folders['stamp_folder']),  # Will be updated during export step
                 'ministack': self.stack_size or 5,  # Default from conf files
                 'unified': self.unified_flag or 0,  # Default from conf files
-                'ptype': self.ptype
+                'ptype': self.ptype,
+                'max_topo_err': None  # Will be calculated from HoA during export
             },
             'aoi_bbox': {
                 'lon_min': current_bbox[0] if current_bbox and len(current_bbox) > 0 else None,
@@ -397,17 +492,49 @@ class Initialize:
         self.config_parser.update_project_config(self.project_name, config_data)
     
     def _get_highest_version_folder(self, stamp_folder: str) -> str:
-        """Get the folder with the highest version number from stamp_folder."""
+        """Get the folder with the highest version number from stamp_folder.
+        For sub-projects, filters by the master date from the direction-specific master folder.
+        """
         if not os.path.exists(stamp_folder) or not os.listdir(stamp_folder):
             return ''
         
+        # Determine direction from project name if it's a sub-project
+        project_direction = None
+        if self.project_name.endswith("_DESC"):
+            project_direction = "DESCENDING"
+        elif self.project_name.endswith("_ASC"):
+            project_direction = "ASCENDING"
+        
+        # Get master date from direction-specific master folder
+        master_date = None
+        if project_direction:
+            # Get master folder for this direction
+            data_folder = os.path.dirname(os.path.dirname(stamp_folder))  # Go up from results/ to project root
+            master_folder = os.path.join(data_folder, "data", "master", project_direction)
+            if os.path.exists(master_folder):
+                # Get the first date folder (master date)
+                date_folders = [f for f in os.listdir(master_folder) 
+                              if os.path.isdir(os.path.join(master_folder, f)) and len(f) == 8 and f.isdigit()]
+                if date_folders:
+                    master_date = sorted(date_folders)[0]  # Use the earliest date (master)
+        
         all_folders = [f for f in os.listdir(stamp_folder) 
                       if os.path.isdir(os.path.join(stamp_folder, f))]
-        # Find folders matching INSAR_*_*_v* pattern and get highest version
+        
+        # Find folders matching INSAR_*_*_v* pattern
         version_numbers = []
         for folder in all_folders:
             if folder.startswith("INSAR_") and "_v" in folder:
                 try:
+                    # Extract date from folder name (INSAR_YYYYMMDD_*_v*)
+                    parts = folder.split("_")
+                    if len(parts) >= 2:
+                        folder_date = parts[1]  # YYYYMMDD part
+                        
+                        # If we have a master_date, filter by it
+                        if master_date and folder_date != master_date:
+                            continue  # Skip folders with different master dates
+                    
                     version_str = folder.split("_v")[-1]
                     version_num = int(version_str)
                     version_numbers.append((version_num, folder))

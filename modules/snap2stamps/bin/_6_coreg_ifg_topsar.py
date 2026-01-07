@@ -51,9 +51,32 @@ class CoregIFG:
         self.time_range = time_range
         
     def prepare_folder(self):
+        # Create base folders
         for folder in [self.config["project_definition"]["coreg_folder"], self.config["project_definition"]["ifg_folder"], self.config["project_definition"]["log_folder"]]:
             if not os.path.exists(folder):
                 os.makedirs(folder)
+        
+        # Create direction-specific subfolders for coreg and ifg
+        data_folder = self.config["project_definition"]["data_folder"]
+        coreg_folder = self.config["project_definition"]["coreg_folder"]
+        ifg_folder = self.config["project_definition"]["ifg_folder"]
+        
+        # Check if we have both directions (dual mode)
+        slaves_desc_folder = os.path.join(data_folder, "slaves", "DESCENDING")
+        slaves_asc_folder = os.path.join(data_folder, "slaves", "ASCENDING")
+        has_desc = os.path.exists(slaves_desc_folder) and os.listdir(slaves_desc_folder)
+        has_asc = os.path.exists(slaves_asc_folder) and os.listdir(slaves_asc_folder)
+        
+        if has_desc and has_asc:
+            # Dual direction mode: create direction-specific subfolders
+            os.makedirs(os.path.join(coreg_folder, "DESCENDING"), exist_ok=True)
+            os.makedirs(os.path.join(coreg_folder, "ASCENDING"), exist_ok=True)
+            os.makedirs(os.path.join(ifg_folder, "DESCENDING"), exist_ok=True)
+            os.makedirs(os.path.join(ifg_folder, "ASCENDING"), exist_ok=True)
+            self.dual_direction_mode = True
+        else:
+            # Single direction mode: use base folders
+            self.dual_direction_mode = False
         
     def load_cache_files(self):
         """Loads cache files for broken and baseline checks."""
@@ -245,14 +268,71 @@ class CoregIFG:
         if not burst_detector.ensure_burst_detected():
             print("-> Warning: Could not auto-detect subswath. Attempting to continue with existing config...")
         
+        # Check if we're in dual direction mode
+        data_folder = self.config["project_definition"]["data_folder"]
+        slaves_desc_folder = os.path.join(data_folder, "slaves", "DESCENDING")
+        slaves_asc_folder = os.path.join(data_folder, "slaves", "ASCENDING")
+        has_desc = os.path.exists(slaves_desc_folder) and any(os.listdir(slaves_desc_folder))
+        has_asc = os.path.exists(slaves_asc_folder) and any(os.listdir(slaves_asc_folder))
+        
+        if has_desc and has_asc:
+            # Dual direction mode: process both directions separately
+            print("-> Dual direction mode detected. Processing DESCENDING and ASCENDING separately...")
+            self._process_direction("DESCENDING", slaves_desc_folder)
+            self._process_direction("ASCENDING", slaves_asc_folder)
+        else:
+            # Single direction mode: process current slaves_folder
+            direction = "DESCENDING" if has_desc else "ASCENDING" if has_asc else "DESCENDING"
+            slaves_folder = slaves_desc_folder if has_desc else slaves_asc_folder if has_asc else self.config["project_definition"]["slaves_folder"]
+            self._process_direction(direction, slaves_folder)
+    
+    def _process_direction(self, direction, slaves_folder):
+        """Process coregistration and interferogram formation for a specific direction."""
+        print(f"\n-> Processing {direction} direction...")
+        
+        # Determine direction-specific output folders
+        if self.dual_direction_mode:
+            coreg_folder = os.path.join(self.config["project_definition"]["coreg_folder"], direction)
+            ifg_folder = os.path.join(self.config["project_definition"]["ifg_folder"], direction)
+        else:
+            coreg_folder = self.config["project_definition"]["coreg_folder"]
+            ifg_folder = self.config["project_definition"]["ifg_folder"]
+        
+        # Get master folder for this direction
+        data_folder = self.config["project_definition"]["data_folder"]
+        master_folder = os.path.join(data_folder, "master", direction)
+        if not os.path.exists(master_folder):
+            master_folder = os.path.join(data_folder, "master", "DESCENDING")  # Fallback
+        
+        # Find master .dim file
+        master_dim = None
+        for folder in os.listdir(master_folder):
+            folder_path = os.path.join(master_folder, folder)
+            if os.path.isdir(folder_path):
+                for file in os.listdir(folder_path):
+                    if file.endswith('_M.dim'):
+                        master_dim = os.path.join(folder_path, file)
+                        break
+                if master_dim:
+                    break
+        
+        if not master_dim:
+            print(f"-> Warning: No master .dim file found in {master_folder}")
+            return
+        
         k = 0
         sorted_slavesplittedfolder = []
-        for folder in os.listdir(self.config["project_definition"]["slaves_folder"]):
-            for file in os.listdir(os.path.join(self.config["project_definition"]["slaves_folder"], folder)):
-                if file.endswith('.dim'):
-                    sorted_slavesplittedfolder.append(os.path.join(self.config["project_definition"]["slaves_folder"], folder, file))
+        for folder in os.listdir(slaves_folder):
+            folder_path = os.path.join(slaves_folder, folder)
+            if os.path.isdir(folder_path):
+                for file in os.listdir(folder_path):
+                    if file.endswith('.dim') and not file.endswith('_M.dim'):
+                        sorted_slavesplittedfolder.append(os.path.join(folder_path, file))
         sorted_slavesplittedfolder = sorted(sorted_slavesplittedfolder)
-        tailm = self.config["project_definition"]["master"].split('/')[-1].split('_')[0]
+        
+        # Extract master date from master_dim path
+        tailm = os.path.basename(master_dim).split('_')[0] if master_dim else "00000000"
+        
         if not None in self.time_range and len(self.time_range) > 1:
             start_time = int(self.time_range[0])
             end_time = int(self.time_range[1])
@@ -267,33 +347,12 @@ class CoregIFG:
         
         # Initialize progress tracking
         total_pairs = len(sorted_slavesplittedfolder)
-        if total_pairs > 0:
-            print(f"PROGRESS:coreg_ifg:0/{total_pairs}:0")
         
         successful_pairs = 0
         for dimfile in sorted_slavesplittedfolder:
             k += 1
-            _, tail = os.path.split(os.path.join(self.config["project_definition"]["slaves_folder"], dimfile))
+            _, tail = os.path.split(dimfile)
             if tail[0:8] != tailm:
-                # Print progress at start of iteration (before processing)
-                if total_pairs > 0:
-                    percent = ((k - 1) / total_pairs * 100) if total_pairs > 0 else 0
-                    print(f"PROGRESS:coreg_ifg:{k-1}/{total_pairs}:{percent:.1f}")
-                    sys.stdout.flush()  # Ensure immediate output
-                # # --- Burst count check using .dim file parsing ---
-                # master_dim = self.config["project_definition"]["master"]
-                # slave_dim = dimfile
-                # try:
-                #     master_burst_count = self.get_burst_count_from_dim(master_dim)
-                #     slave_burst_count = self.get_burst_count_from_dim(slave_dim)
-                #     if master_burst_count < slave_burst_count:
-                #         print(f"-> Skipping {tail}: Master bursts ({master_burst_count}) < Slave bursts ({slave_burst_count})\n")
-                #         self.out_file.write(f"Skipping {tail}: Master bursts ({master_burst_count}) < Slave bursts ({slave_burst_count})\n")
-                #         continue
-                # except Exception as e:
-                #     print(f"-> Burst count check failed for {tail}: {e}\n")
-                #     self.out_file.write(f"Burst count check failed for {tail}: {e}\n")
-                # # --- End burst count check ---
                 message = f"[{k}] Processing slave file : {tail}\n"
                 print(message)
                 self.out_file.write(message)
@@ -303,26 +362,26 @@ class CoregIFG:
                     continue
                 check_outputname = [outputname + '.dim', outputname + '.data']
 
-                if any(f in os.listdir(self.config["project_definition"]["coreg_folder"]) for f in check_outputname) or any(f in os.listdir(self.config["project_definition"]["ifg_folder"]) for f in check_outputname):
+                if any(f in os.listdir(coreg_folder) for f in check_outputname) or any(f in os.listdir(ifg_folder) for f in check_outputname):
                     print(f"Slave {tail[0:8]} is coregistered and does have interferogram. Validating spatial coverage...\n")
-                    done_overlap = self.check_overlapping(self.config["project_definition"]["master"], os.path.join(self.config["project_definition"]["coreg_folder"], outputname+'.dim'))
+                    done_overlap = self.check_overlapping(master_dim, os.path.join(coreg_folder, outputname+'.dim'))
                     if not done_overlap:
                         continue
                     # Check baseline and remove weak interferogram in terms of baseline
-                    baseline = self.parse_baseline(os.path.join(self.config["project_definition"]["ifg_folder"], outputname+'.dim'))["perp_bs"]
+                    baseline = self.parse_baseline(os.path.join(ifg_folder, outputname+'.dim'))["perp_bs"]
                     if abs(baseline) >= self.max_perp:
                         if os.path.exists(self.baseline_cache_path):
                             with open(self.baseline_cache_path, "a") as cb_file:
                                 cb_file.write(f"{outputname+'.dim'}\n")
                                 cb_file.close()
-                        self.remove_poor_coreg(os.path.join(self.config["project_definition"]["coreg_folder"], outputname+'.dim'))
+                        self.remove_poor_coreg(os.path.join(coreg_folder, outputname+'.dim'))
                         print(f"Slave {outputname}: Poor Interferogram (Bperp = {baseline} m) for PS processing. Skipping...")
                     else:
                         print(f"-> {outputname}: Valid baseline = {baseline}\n")
                         # Count as processed if already coregistered and has valid baseline
                         successful_pairs += 1
                         percent = (successful_pairs / total_pairs * 100) if total_pairs > 0 else 100
-                        print(f"PROGRESS:coreg_ifg:{successful_pairs}/{total_pairs}:{percent:.1f}")
+                        print(f"PROGRESS:coreg_ifg_{direction}:{successful_pairs}/{total_pairs}:{percent:.1f}")
                     continue
 
                 # **Check if outputname is in broken_cache.txt**
@@ -335,10 +394,10 @@ class CoregIFG:
                     filedata = file.read()
 
                 # Replace the target string
-                filedata = filedata.replace('MASTER', self.config["project_definition"]["master"])
+                filedata = filedata.replace('MASTER', master_dim)
                 filedata = filedata.replace('SLAVE', dimfile)
-                filedata = filedata.replace('OUTPUTCOREGFOLDER', self.config["project_definition"]["coreg_folder"])
-                filedata = filedata.replace('OUTPUTIFGFOLDER', self.config["project_definition"]["ifg_folder"])
+                filedata = filedata.replace('OUTPUTCOREGFOLDER', coreg_folder)
+                filedata = filedata.replace('OUTPUTIFGFOLDER', ifg_folder)
                 filedata = filedata.replace('OUTPUTFILE', outputname)
                 filedata = filedata.replace('POLYGON', self.polygon)
 
@@ -351,7 +410,7 @@ class CoregIFG:
                 # Print progress right before subprocess starts
                 if total_pairs > 0:
                     percent = ((k - 1) / total_pairs * 100) if total_pairs > 0 else 0
-                    print(f"PROGRESS:coreg_ifg:{k-1}/{total_pairs}:{percent:.1f}")
+                    print(f"PROGRESS:coreg_ifg_{direction}:{k-1}/{total_pairs}:{percent:.1f}")
                     sys.stdout.flush()  # Ensure immediate output
 
                 # **Launch the processing**
@@ -375,13 +434,13 @@ class CoregIFG:
                     self.out_file.write(message)
 
                 # Check overlapping then perform pixel check to ensure we have valid coreg data
-                done_overlap = self.check_overlapping(self.config["project_definition"]["master"], os.path.join(self.config["project_definition"]["coreg_folder"], outputname+'.dim'))
+                done_overlap = self.check_overlapping(master_dim, os.path.join(coreg_folder, outputname+'.dim'))
                 if not done_overlap:
-                    self.remove_poor_coreg(os.path.join(self.config["project_definition"]["coreg_folder"], outputname+'.dim'))
+                    self.remove_poor_coreg(os.path.join(coreg_folder, outputname+'.dim'))
                     continue
                 
                 # Check baseline and remove weak interferogram in terms of baseline
-                baseline = self.parse_baseline(os.path.join(self.config["project_definition"]["ifg_folder"], outputname+'.dim'))["perp_bs"]
+                baseline = self.parse_baseline(os.path.join(ifg_folder, outputname+'.dim'))["perp_bs"]
                 if abs(baseline) >= self.max_perp:
                     if os.path.exists(self.baseline_cache_path):
                         with open(self.baseline_cache_path, "r") as cb_file:
@@ -392,7 +451,7 @@ class CoregIFG:
                         with open(self.baseline_cache_path, "w") as cb:
                             cb.writelines(lines)
                             cb.close()
-                    self.remove_poor_coreg(os.path.join(self.config["project_definition"]["coreg_folder"], outputname+'.dim'))
+                    self.remove_poor_coreg(os.path.join(coreg_folder, outputname+'.dim'))
                     print(f"Slave {outputname}: Poor Interferogram (Bperp = {baseline} m) for PS processing. Skipping...")
                 else:
                     print(f"-> {outputname}: Valid baseline = {baseline}\n")
@@ -400,13 +459,13 @@ class CoregIFG:
                     
                     # Update progress
                     percent = (successful_pairs / total_pairs * 100) if total_pairs > 0 else 100
-                    print(f"PROGRESS:coreg_ifg:{successful_pairs}/{total_pairs}:{percent:.1f}")
+                    print(f"PROGRESS:coreg_ifg_{direction}:{successful_pairs}/{total_pairs}:{percent:.1f}")
                     sys.stdout.flush()  # Ensure immediate output
                     
                 print(self.bar_message)
                 self.out_file.write(self.bar_message)
-
-        self.out_file.close()
+        
+        print(f"-> Completed processing {direction} direction: {successful_pairs}/{total_pairs} successful pairs")
 
 if __name__ == "__main__":
     CoregIFG(150.0).process()

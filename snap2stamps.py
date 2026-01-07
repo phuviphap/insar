@@ -80,405 +80,37 @@ class Manager:
             if isinstance(values, dict):
                 for key, value in values.items():
                     setattr(self, key.upper(), value)
-
-        print("Running VINSAR:\n")
-        for idx, file in enumerate(self.python_files):
-            step_num = idx + 1
-            if step_num == 1:
-                step_name = "Download SLC Images"
-            elif step_num == 2:
-                step_name = "Select MASTER"
-            elif step_num == 3:
-                step_name = "Coregistration and Interferogram"
-            elif step_num == 4:
-                step_name = "StaMPS Export"
-            elif step_num == 5:
-                step_name = "StaMPS Preparation"
-            else:
-                step_name = file.split('_')[1]
-            print(f"------ Step {step_num}: {step_name} ------\n")
-        print(f"Using configuration for project: {self.project_name}")
+        
+        # Flag to track if headers have been printed (class-level to persist across instances)
+        if not hasattr(Manager, '_headers_printed'):
+            Manager._headers_printed = False
 
         self.failed_scripts = {}
-    
-    def _verify_and_redownload_missing_products(self, frame_desc, frame_asc):
-        """
-        After downloads complete, verify all products across all direction-specific folders.
-        Re-download any missing products before proceeding to splitting and master selection.
-        """
-        import json
-        from datetime import datetime, timedelta
-        from modules.utils.single_search_download import Search_Download
-        
-        print("\n-> Verifying all downloads are complete...")
-        print("-> Checking for missing products across all direction-specific folders...")
-        
-        # Get base project folder from config
-        base_config = self.config_parser.get_project_config(self.project_name)
-        project_folder = os.path.dirname(base_config["project_definition"]["master_folder"].rstrip('/'))
-        project_folder = os.path.dirname(project_folder)  # Go up from master/DESCENDING or master/ASCENDING
-        project_folder = os.path.dirname(project_folder)  # Go up from master/ to data/
-        
-        # Determine which directions to check
-        # If direction is specified, only check that direction
-        # Otherwise, check both directions
-        directions_to_check = []
-        if self.direction:
-            directions_to_check = [self.direction.upper()]
-        else:
-            directions_to_check = ['DESCENDING', 'ASCENDING']
-        
-        # Define all direction-specific folders using actual config paths
-        folders_to_check = {}
-        for direction in directions_to_check:
-            # Try to get config for direction-specific project
-            dir_project_name = f"{self.project_name}_{direction[:4]}" if not self.project_name.endswith(('_DESC', '_ASC')) else self.project_name
-            try:
-                dir_config = self.config_parser.get_project_config(dir_project_name)
-                folders_to_check[direction] = {
-                    'master': dir_config["project_definition"]["master_folder"],
-                    'slaves': dir_config["project_definition"]["slaves_folder"]
-                }
-            except:
-                # Fallback: construct paths manually
-                folders_to_check[direction] = {
-                    'master': os.path.join(project_folder, "data", "master", direction),
-                    'slaves': os.path.join(project_folder, "data", "slaves", direction)
-                }
-        
-        # Load datalake to get list of expected products
-        datalake_path = base_config["search_parameters"].get("datalake")
-        expected_products = {}  # {direction: {date: file_id}}
-        
-        # Also check download_cache to see what was supposed to be downloaded
-        download_cache_path = base_config["cache_files"].get("download_cache")
-        downloaded_file_ids = set()
-        if download_cache_path and os.path.exists(download_cache_path):
-            try:
-                with open(download_cache_path, "r") as f:
-                    for line in f:
-                        line = line.strip()
-                        if line:
-                            downloaded_file_ids.add(line)
-            except Exception as e:
-                print(f"-> Warning: Could not read download cache: {e}")
-        
-        if datalake_path and os.path.exists(datalake_path):
-            try:
-                with open(datalake_path, "r") as f:
-                    datalake_data = json.load(f)
-                    for entry in datalake_data:
-                        if isinstance(entry, dict) and "properties" in entry:
-                            props = entry["properties"]
-                            file_id = props.get("fileID", "")
-                            direction = props.get("flightDirection", "").upper()
-                            if file_id and direction:
-                                date_str = file_id[17:25] if len(file_id) > 25 else ""
-                                if date_str and direction in directions_to_check:
-                                    if direction not in expected_products:
-                                        expected_products[direction] = {}
-                                    expected_products[direction][date_str] = file_id
-            except Exception as e:
-                print(f"-> Warning: Could not read datalake for verification: {e}")
-        
-        # Check each direction folder for missing products
-        missing_products = []  # List of (direction, date, file_id) tuples
-        
-        # Only check directions we're interested in
-        for direction in directions_to_check:
-            if direction not in folders_to_check:
-                continue
-            folders = folders_to_check[direction]
-            direction_upper = direction.upper()
-            print(f"\n-> Checking {direction_upper} folders...")
-            
-            # Get expected dates for this direction
-            expected_dates = set()
-            if direction_upper in expected_products:
-                expected_dates = set(expected_products[direction_upper].keys())
-            else:
-                # If no datalake, check what dates exist in folders
-                for folder_type, folder_path in folders.items():
-                    if os.path.exists(folder_path):
-                        for item in os.listdir(folder_path):
-                            if os.path.isdir(os.path.join(folder_path, item)) and len(item) == 8 and item.isdigit():
-                                expected_dates.add(item)
-            
-            # Filter expected_dates by download_on range if specified
-            if self.download_on[0] is not None or self.download_on[1] is not None:
-                filtered_expected_dates = set()
-                for date_str in expected_dates:
-                    # Check if date is within download_on range
-                    if self.download_on[0] is not None and date_str < self.download_on[0]:
-                        continue
-                    if self.download_on[1] is not None and date_str > self.download_on[1]:
-                        continue
-                    filtered_expected_dates.add(date_str)
-                expected_dates = filtered_expected_dates
-            
-            # Check each expected date
-            for date_str in expected_dates:
-                file_id = expected_products.get(direction_upper, {}).get(date_str, "")
-                
-                # Check if date folder exists in master or slaves
-                found_in_master = False
-                found_in_slaves = False
-                
-                master_folder = os.path.join(folders['master'], date_str)
-                slaves_folder = os.path.join(folders['slaves'], date_str)
-                
-                has_incomplete_file = False
-                
-                if os.path.exists(master_folder):
-                    master_files = [f for f in os.listdir(master_folder) if f.endswith('.zip')]
-                    # Check for incomplete files (too small - less than 1GB)
-                    for mf in master_files:
-                        mf_path = os.path.join(master_folder, mf)
-                        if os.path.getsize(mf_path) < 1024 * 1024 * 1024:  # Less than 1GB
-                            print(f"-> Incomplete file detected: {direction_upper} {date_str} {mf} (too small)")
-                            has_incomplete_file = True
-                            break
-                    if master_files and not has_incomplete_file:
-                        found_in_master = True
-                
-                if not has_incomplete_file and os.path.exists(slaves_folder):
-                    slave_files = [f for f in os.listdir(slaves_folder) if f.endswith('.zip')]
-                    # Check for incomplete files (too small - less than 1GB)
-                    for sf in slave_files:
-                        sf_path = os.path.join(slaves_folder, sf)
-                        if os.path.getsize(sf_path) < 1024 * 1024 * 1024:  # Less than 1GB
-                            print(f"-> Incomplete file detected: {direction_upper} {date_str} {sf} (too small)")
-                            has_incomplete_file = True
-                            break
-                    if slave_files and not has_incomplete_file:
-                        found_in_slaves = True
-                
-                # Check for .tmp files (incomplete downloads)
-                has_tmp = False
-                if os.path.exists(master_folder):
-                    has_tmp = any(f.endswith('.tmp') for f in os.listdir(master_folder))
-                if not has_tmp and os.path.exists(slaves_folder):
-                    has_tmp = any(f.endswith('.tmp') for f in os.listdir(slaves_folder))
-                
-                # If not found in either folder, has .tmp files, or has incomplete files, mark as missing
-                if has_incomplete_file or has_tmp:
-                    if has_tmp:
-                        print(f"-> Incomplete download detected: {direction_upper} {date_str} (has .tmp files)")
-                    missing_products.append((direction_upper, date_str, file_id))
-                elif not found_in_master and not found_in_slaves:
-                    print(f"-> Missing product: {direction_upper} {date_str}")
-                    missing_products.append((direction_upper, date_str, file_id))
-        
-        # Re-download missing products
-        if missing_products:
-            print(f"\n-> Found {len(missing_products)} missing/incomplete products. Re-downloading...")
-            
-            # Group by direction for efficient downloading
-            by_direction = {'DESCENDING': [], 'ASCENDING': []}
-            for direction, date_str, file_id in missing_products:
-                by_direction[direction].append((date_str, file_id))
-            
-            for direction, products in by_direction.items():
-                if not products:
-                    continue
-                
-                print(f"\n-> Re-downloading {len(products)} {direction} products...")
-                
-                # Get appropriate project name and frame
-                # If project_name already has direction suffix, use it; otherwise add it
-                if self.project_name.endswith(('_DESC', '_ASC')):
-                    project_name = self.project_name
-                else:
-                    project_name = f"{self.project_name}_{direction[:4]}"  # maychai_DESC or maychai_ASC
-                frame_to_use = frame_desc if direction == 'DESCENDING' else frame_asc
-                
-                # Ensure config is set up correctly
-                try:
-                    dir_config = self.config_parser.get_project_config(project_name)
-                    dir_config['search_parameters']['direction'] = direction
-                    dir_config['search_parameters']['frame'] = frame_to_use
-                    self.config_parser.update_project_config(project_name, dir_config)
-                except Exception as e:
-                    print(f"-> Warning: Could not update config for {project_name}: {e}")
-                    # Try to use base project config instead
-                    try:
-                        base_config = self.config_parser.get_project_config(self.project_name)
-                        base_config['search_parameters']['direction'] = direction
-                        base_config['search_parameters']['frame'] = frame_to_use
-                        self.config_parser.update_project_config(self.project_name, base_config)
-                        project_name = self.project_name
-                    except:
-                        print(f"-> Error: Could not set up config for {direction} direction")
-                        continue
-                
-                # Download each missing product
-                for date_str, file_id in products:
-                    try:
-                        product_date = datetime.strptime(date_str, "%Y%m%d")
-                        start = product_date - timedelta(days=2)
-                        end = product_date + timedelta(days=2)
-                        
-                        # Determine target folder (prefer slaves folder)
-                        target_folder = os.path.join(folders_to_check[direction]['slaves'], date_str)
-                        os.makedirs(target_folder, exist_ok=True)
-                        
-                        search_instance = Search_Download(project_name)
-                        results = search_instance.search(start, end, direction)
-                        
-                        if results:
-                            print(f"-> Found {len(results)} product(s) for {date_str}. Downloading...")
-                            search_instance.download(results, target_folder)
-                            
-                            # Verify download succeeded
-                            files_after = glob.glob(os.path.join(target_folder, '*.zip'))
-                            if files_after:
-                                print(f"-> Successfully re-downloaded {date_str}")
-                            else:
-                                print(f"-> WARNING: Re-download completed but no files found for {date_str}")
-                        else:
-                            print(f"-> No products found for {date_str}. May not be available.")
-                        
-                        time.sleep(1)
-                    except Exception as e:
-                        print(f"-> Error re-downloading {date_str}: {str(e)}")
-                        import traceback
-                        traceback.print_exc()
-            
-            print(f"\n-> Re-download verification complete.")
-        else:
-            print("-> All products verified. No missing products found.")
-        
-        return len(missing_products) == 0
-    
-    def _organize_products_by_direction(self):
-        """
-        Organize downloaded products by direction (ASC/DESC) into direction-specific folders.
-        This is called after all products are downloaded when direction is not specified.
-        Products are moved from base folders (master, slaves) to direction-specific folders.
-        """
-        import json
-        
-        # Get base project folder (without direction suffix)
-        base_config = self.config_parser.get_project_config(self.project_name)
-        project_folder = os.path.dirname(base_config["project_definition"]["master_folder"].replace("/master", "").replace("_DESC", "").replace("_ASC", ""))
-        
-        base_master_folder = os.path.join(project_folder, "data", "master")
-        base_slaves_folder = os.path.join(project_folder, "data", "slaves")
-        
-        # Create direction-specific folders
-        desc_master_folder = os.path.join(project_folder, "data", "master", "DESCENDING")
-        desc_slaves_folder = os.path.join(project_folder, "data", "slaves", "DESCENDING")
-        asc_master_folder = os.path.join(project_folder, "data", "master", "ASCENDING")
-        asc_slaves_folder = os.path.join(project_folder, "data", "slaves", "ASCENDING")
-        
-        for folder in [desc_master_folder, desc_slaves_folder, asc_master_folder, asc_slaves_folder]:
-            os.makedirs(folder, exist_ok=True)
-        
-        # Load datalake to get direction information for products
-        fileid_to_direction = {}
-        datalake_path = base_config["search_parameters"].get("datalake")
-        if datalake_path and os.path.exists(datalake_path):
-            try:
-                with open(datalake_path, "r") as f:
-                    datalake_data = json.load(f)
-                    for entry in datalake_data:
-                        if isinstance(entry, dict) and "properties" in entry:
-                            props = entry["properties"]
-                            file_id = props.get("fileID", "")
-                            direction = props.get("flightDirection", "").upper()
-                            if file_id and direction:
-                                fileid_to_direction[file_id] = direction
-            except Exception as e:
-                print(f"Warning: Could not read datalake for direction info: {e}")
-        
-        if not fileid_to_direction:
-            print("Warning: Could not load direction information from datalake. Attempting to infer from file structure...")
-        
-        moved_count = {"DESCENDING": 0, "ASCENDING": 0}
-        
-        # Organize products by direction
-        # Check each date folder in master and slaves folders
-        for base_folder, desc_folder, asc_folder, folder_type in [
-            (base_master_folder, desc_master_folder, asc_master_folder, "master"),
-            (base_slaves_folder, desc_slaves_folder, asc_slaves_folder, "slaves")
-        ]:
-            if not os.path.exists(base_folder):
-                continue
-            
-            for date_folder in os.listdir(base_folder):
-                date_path = os.path.join(base_folder, date_folder)
-                if not os.path.isdir(date_path):
-                    continue
-                
-                # Check products in this date folder to determine direction
-                products = [f for f in os.listdir(date_path) if f.endswith('.zip')]
-                if not products:
-                    continue
-                
-                # Determine direction from products
-                product_direction = None
-                for product in products:
-                    # Try to get direction from datalake using fileID
-                    # FileID is typically the product name without .zip extension
-                    file_id = product.replace('.zip', '')
-                    
-                    # Try exact match first
-                    if file_id in fileid_to_direction:
-                        product_direction = fileid_to_direction[file_id]
-                        break
-                    
-                    # Try partial match (fileID prefix)
-                    for stored_file_id, direction in fileid_to_direction.items():
-                        if file_id in stored_file_id or stored_file_id.startswith(file_id.split('-')[0]):
-                            product_direction = direction
-                            break
-                    
-                    if product_direction:
-                        break
-                
-                if not product_direction:
-                    print(f"Warning: Could not determine direction for {date_folder} in {folder_type} folder, skipping organization")
-                    continue
-                
-                # Move products to appropriate direction folder
-                if 'DESCENDING' in product_direction or 'DESC' in product_direction:
-                    target_folder = desc_folder
-                    moved_count["DESCENDING"] += len(products)
-                else:
-                    target_folder = asc_folder
-                    moved_count["ASCENDING"] += len(products)
-                
-                target_date_path = os.path.join(target_folder, date_folder)
-                
-                if not os.path.exists(target_date_path):
-                    os.makedirs(target_date_path, exist_ok=True)
-                
-                # Move all files from base folder to direction-specific folder
-                for item in os.listdir(date_path):
-                    source_item = os.path.join(date_path, item)
-                    target_item = os.path.join(target_date_path, item)
-                    if not os.path.exists(target_item):
-                        shutil.move(source_item, target_item)
-                    elif os.path.isfile(source_item):
-                        # If target exists and is a file, remove source to avoid duplicates
-                        os.remove(source_item)
-                
-                # Remove empty date folder
-                try:
-                    if not os.listdir(date_path):
-                        os.rmdir(date_path)
-                except:
-                    pass
-        
-        print(f"-> Organized products by direction: {moved_count['DESCENDING']} DESCENDING, {moved_count['ASCENDING']} ASCENDING")
 
     def run_stages(self):
+        # Print headers only once for the entire workflow (main project, not sub-projects)
+        if not Manager._headers_printed and not self.project_name.endswith("_DESC") and not self.project_name.endswith("_ASC"):
+            print("Running VINSAR:\n")
+            for idx, file in enumerate(self.python_files):
+                step_num = idx + 1
+                if step_num == 1:
+                    step_name = "Download SLC Images"
+                elif step_num == 2:
+                    step_name = "Select MASTER"
+                elif step_num == 3:
+                    step_name = "Coregistration and Interferogram"
+                elif step_num == 4:
+                    step_name = "StaMPS Export"
+                elif step_num == 5:
+                    step_name = "StaMPS Preparation"
+                else:
+                    step_name = file.split('_')[1]
+                print(f"------ Step {step_num}: {step_name} ------\n")
+            print(f"Using configuration for project: {self.project_name}")
+            Manager._headers_printed = True
+        
         # Auto-detect mix mode/split processing if direction is not specified
         if not self.direction:
-            print("Direction not specified. Automatically processing both ASCENDING and DESCENDING orbits separately.")
-            print("-> Step 1: Download all products (both directions)")
-            print("-> Step 2: Organize products by direction")
-            print("-> Step 3: Process each direction independently")
             
             # Handle frame: can be a single number or list [desc_frame, asc_frame]
             # Extract frame information early so it's available for sub-project configs
@@ -503,33 +135,31 @@ class Manager:
                 print("\n")
                 time.sleep(2)
                 
-                # After Initialize, ensure config direction is explicitly set to None
-                # This is critical to ensure both directions are searched
-                base_config = self.config_parser.get_project_config(self.project_name)
-                base_config['search_parameters']['direction'] = None
-                self.config_parser.update_project_config(self.project_name, base_config)
-                print("-> Config updated: direction set to None to search both ASCENDING and DESCENDING")
-                time.sleep(0.5)  # Brief delay to ensure file is written
+                # Note: Initialize already creates sub-projects (project_DESC and project_ASC) if base project name is provided
+                # No need to update direction to None - sub-projects have their own directions set
+                print("-> Project structure initialized")
+                time.sleep(0.5)
             
             # Download all products (both directions) to base folders
             if control["download_run"]:
+                print("\n>>> Launching Download <<<")
                 print(f"############## Running: Step 2: Download SLC Images (All Directions) ##############")
                 print("-> Searching for new products (both ASCENDING and DESCENDING)...")
                 
-                # Verify config direction is None before searching
+                # Note: In dual-direction mode, we don't modify the base project config
+                # Instead, we create sub-projects (_DESC and _ASC) which will have their own direction set
+                # The base project name is only used temporarily for searching/downloading
+                print(f"-> Dual-direction mode: Will search both ASCENDING and DESCENDING")
+                
+                # Get config for storing frame information (but don't persist direction=None)
                 verify_config = self.config_parser.get_project_config(self.project_name)
-                config_direction = verify_config.get('search_parameters', {}).get('direction')
-                if config_direction:
-                    print(f"-> WARNING: Config direction is set to '{config_direction}'. Clearing it to search both directions...")
-                    verify_config['search_parameters']['direction'] = None
-                    self.config_parser.update_project_config(self.project_name, verify_config)
-                    time.sleep(0.5)
-                else:
-                    print(f"-> Config verified: direction is None - will search both ASCENDING and DESCENDING")
                 
                 # Store frame information in config for search to use
                 verify_config['search_parameters']['frame_desc'] = frame_desc
                 verify_config['search_parameters']['frame_asc'] = frame_asc
+                # Don't set direction=None - keep existing direction or default to DESCENDING
+                if 'direction' not in verify_config.get('search_parameters', {}):
+                    verify_config.setdefault('search_parameters', {})['direction'] = 'DESCENDING'
                 self.config_parser.update_project_config(self.project_name, verify_config)
                 time.sleep(0.5)
                 
@@ -549,7 +179,7 @@ class Manager:
                 
                 # Verify all downloads are complete and re-download any missing products
                 print(f"\n############## Verifying Downloads and Re-downloading Missing Products ##############")
-                verification_success = self._verify_and_redownload_missing_products(frame_desc, frame_asc)
+                verification_success = downloader.verify_and_redownload_missing_products(frame_desc, frame_asc)
                 if not verification_success:
                     print("-> WARNING: Some products could not be re-downloaded. Proceeding with available data...")
                 time.sleep(2)
@@ -569,6 +199,77 @@ class Manager:
             asc_config['search_parameters']['frame'] = frame_asc  # Set main frame for ASC
             self.config_parser.update_project_config(f"{self.project_name}_ASC", asc_config)
             
+            # Get control settings
+            with open("control.json", "r") as control_file:
+                control = json.load(control_file)
+            
+            # Split master and slaves first (needed for master selection which requires .dim files)
+            if control["master_split_run"]:
+                print("\n>>> Launching Master Split <<<")
+                print(f"\n############## Running: Step 3a: Splitting master products (Both Directions) ##############")
+                MasterSplitter(self.project_name).process()
+                print("\n")
+                time.sleep(2)
+            if control["slave_split_run"]:
+                print("\n>>> Launching Slave Split <<<")
+                print(f"\n############## Running: Step 3b: Splitting slave products (Both Directions) ##############")
+                SlavesSplitter(self.project_name).process()
+                print("\n")
+                time.sleep(2)
+            
+            # Select master (after splitting, so .dim files are available for baseline computation)
+            if control["master_select_run"]:
+                print("\n>>> Launching Master Select <<<")
+                print(f"\n############## Running: Step 3c: Select MASTER (Both Directions) ##############")
+                selected_master = MasterSelect(self.reest_flag, self.identity_master, False, self.project_name).select_master()
+                print("\n")
+                time.sleep(2)
+            
+            # Run coreg/ifg once for both directions (after splitting and master selection)
+            # This step processes both DESCENDING and ASCENDING in one call
+            if control["coreg_ifg_run"]:
+                print(f"\n############## Running: Step 4: Coregistration and Interferogram (Both Directions) ##############")
+                if bool(self.renew_flag):
+                    with open(self.config['cache_files']['baseline_cache'], 'w') as f:
+                        f.close()
+                if bool(self.reest_flag) and bool(self.renew_flag):
+                    shutil.rmtree(self.config['project_definition']['coreg_folder'])
+                    shutil.rmtree(self.config['project_definition']['ifg_folder'])
+                    
+                time.sleep(2)
+                # Call CoregIFG once - it will process both DESCENDING and ASCENDING internally
+                CoregIFG(self.max_perp, self.process_range, self.project_name).process()
+                print('\n')
+                time.sleep(2)
+            
+            # Run StaMPS export once for both directions (after coreg/ifg)
+            if control["stamps_export_run"]:
+                print(f"\n############## Running: Step 5: StaMPS Export (Both Directions) ##############")
+                StaMPSExporter(self.stamps_flag, self.result_folder, self.renew_flag, None, self.project_name).process()
+                print('\n')
+                time.sleep(2)
+            
+            # Run StaMPS prep once for both directions (after export)
+            if control["stamps_prep_run"]:
+                print(f"\n############## Running: Step 6: StaMPS Preparation (Both Directions) ##############")
+                StaMPSPrep(self.stamps_flag, self.da_threshold, None, self.project_name).process()
+                print('\n')
+                time.sleep(2)
+            
+            # Skip splitting, master selection, coreg_ifg, stamps_export, and stamps_prep for sub-projects since they're already done
+            original_master_split_run = control.get("master_split_run", False)
+            original_slave_split_run = control.get("slave_split_run", False)
+            original_master_select_run = control.get("master_select_run", False)
+            original_coreg_ifg_run = control.get("coreg_ifg_run", False)
+            original_stamps_export_run = control.get("stamps_export_run", False)
+            original_stamps_prep_run = control.get("stamps_prep_run", False)
+            control["master_split_run"] = False  # Skip splitting for sub-projects
+            control["slave_split_run"] = False  # Skip splitting for sub-projects
+            control["master_select_run"] = False  # Skip master selection for sub-projects
+            control["coreg_ifg_run"] = False  # Skip coreg_ifg for sub-projects
+            control["stamps_export_run"] = False  # Skip stamps_export for sub-projects
+            control["stamps_prep_run"] = False  # Skip stamps_prep for sub-projects
+            
             # DESCENDING
             print("\n>>> Launching DESCENDING chain <<<")
             # Use appropriate frame for DESCENDING (already extracted above)
@@ -579,17 +280,11 @@ class Manager:
                                self.stamps_flag, self.ptype, self.stack_size, 
                                self.uni, project_name=f"{self.project_name}_DESC")
             # Skip download step for sub-projects since products are already downloaded and organized
-            with open("control.json", "r") as control_file:
-                control = json.load(control_file)
             original_download_run = control.get("download_run", False)
             control["download_run"] = False  # Skip download for sub-projects
             with open("control.json", "w") as control_file:
                 json.dump(control, control_file, indent=2)
             man_desc.run_stages()
-            # Restore original download_run setting
-            control["download_run"] = original_download_run
-            with open("control.json", "w") as control_file:
-                json.dump(control, control_file, indent=2)
             
             # ASCENDING
             print("\n>>> Launching ASCENDING chain <<<")
@@ -606,8 +301,15 @@ class Manager:
             with open("control.json", "w") as control_file:
                 json.dump(control, control_file, indent=2)
             man_asc.run_stages()
-            # Restore original download_run setting
+            
+            # Restore original control settings
             control["download_run"] = original_download_run
+            control["master_split_run"] = original_master_split_run
+            control["slave_split_run"] = original_slave_split_run
+            control["master_select_run"] = original_master_select_run
+            control["coreg_ifg_run"] = original_coreg_ifg_run
+            control["stamps_export_run"] = original_stamps_export_run
+            control["stamps_prep_run"] = original_stamps_prep_run
             with open("control.json", "w") as control_file:
                 json.dump(control, control_file, indent=2)
              
@@ -627,6 +329,7 @@ class Manager:
 
         # Do searching for data
         if control["download_run"]:
+            print("\n>>> Launching Download <<<")
             print(f"############## Running: Step 2: Download SLC Images ##############")
             print("-> Searching for new products...")
             results = SLC_Search(self.max_date, self.download_on, self.project_name).search()
@@ -648,18 +351,20 @@ class Manager:
             # Extract frame info for verification
             frame_desc = self.frame[0] if isinstance(self.frame, list) else self.frame
             frame_asc = self.frame[1] if isinstance(self.frame, list) else self.frame
-            verification_success = self._verify_and_redownload_missing_products(frame_desc, frame_asc)
+            verification_success = downloader.verify_and_redownload_missing_products(frame_desc, frame_asc)
             if not verification_success:
                 print("-> WARNING: Some products could not be re-downloaded. Proceeding with available data...")
             time.sleep(2)
             
         # Split master and slaves first (needed for master selection which requires .dim files)
         if control["master_split_run"]:
+            print("\n>>> Launching Master Split <<<")
             print(f"############## Running: Step 3a: Splitting master products ##############")
             MasterSplitter(self.project_name).process()
             print("\n")
             time.sleep(2)
         if control["slave_split_run"]:
+            print("\n>>> Launching Slave Split <<<")
             print(f"############## Running: Step 3b: Splitting slave products ##############")
             SlavesSplitter(self.project_name).process()
             print("\n")
@@ -667,6 +372,7 @@ class Manager:
         
         # Select master (after splitting, so .dim files are available for baseline computation)
         if control["master_select_run"]:
+            print("\n>>> Launching Master Select <<<")
             print(f"############## Running: Step 3c: Select MASTER ##############")
             selected_master = MasterSelect(self.reest_flag, self.identity_master, False, self.project_name).select_master()
             print("\n")
@@ -695,16 +401,74 @@ class Manager:
         # StaMPS export
         if control["stamps_export_run"]:
             print(f"############## Running: Step 5: StaMPS Export ##############")
-            StaMPSExporter(self.stamps_flag, self.result_folder, self.renew_flag, None, self.project_name).process()
-            print('\n')
-            time.sleep(2)
+            # Check if we're in dual direction mode
+            data_folder = self.config["project_definition"]["data_folder"]
+            coreg_desc = os.path.join(self.config["project_definition"]["coreg_folder"], "DESCENDING")
+            coreg_asc = os.path.join(self.config["project_definition"]["coreg_folder"], "ASCENDING")
+            has_desc = os.path.exists(coreg_desc) and any(os.listdir(coreg_desc))
+            has_asc = os.path.exists(coreg_asc) and any(os.listdir(coreg_asc))
+            
+            if has_desc and has_asc and not self.direction:
+                # Dual direction mode: process both directions separately
+                print("-> Dual direction mode detected. Exporting DESCENDING first, then ASCENDING...")
+                
+                # Export DESCENDING (will create _v1)
+                print("\n-> Exporting DESCENDING direction...")
+                desc_project_name = f"{self.project_name}_DESC" if not self.project_name.endswith("_DESC") else self.project_name
+                desc_config = self.config_parser.get_project_config(desc_project_name)
+                desc_config['search_parameters']['direction'] = 'DESCENDING'
+                self.config_parser.update_project_config(desc_project_name, desc_config)
+                StaMPSExporter(self.stamps_flag, self.result_folder, self.renew_flag, None, desc_project_name).process()
+                print('\n')
+                time.sleep(2)
+                
+                # Export ASCENDING (will create _v2)
+                print("\n-> Exporting ASCENDING direction...")
+                asc_project_name = f"{self.project_name}_ASC" if not self.project_name.endswith("_ASC") else self.project_name
+                asc_config = self.config_parser.get_project_config(asc_project_name)
+                asc_config['search_parameters']['direction'] = 'ASCENDING'
+                self.config_parser.update_project_config(asc_project_name, asc_config)
+                StaMPSExporter(self.stamps_flag, self.result_folder, self.renew_flag, None, asc_project_name).process()
+                print('\n')
+                time.sleep(2)
+            else:
+                # Single direction mode: process normally
+                StaMPSExporter(self.stamps_flag, self.result_folder, self.renew_flag, None, self.project_name).process()
+                print('\n')
+                time.sleep(2)
         
         # StaMPS preparation
         if control["stamps_prep_run"]:
             print(f"############## Running: Step 6: StaMPS Preparation ##############")
-            StaMPSPrep(self.stamps_flag, self.da_threshold, None, self.project_name).process()
-            print('\n')
-            time.sleep(2)
+            # Check if we're in dual direction mode
+            data_folder = self.config["project_definition"]["data_folder"]
+            coreg_desc = os.path.join(self.config["project_definition"]["coreg_folder"], "DESCENDING")
+            coreg_asc = os.path.join(self.config["project_definition"]["coreg_folder"], "ASCENDING")
+            has_desc = os.path.exists(coreg_desc) and any(os.listdir(coreg_desc))
+            has_asc = os.path.exists(coreg_asc) and any(os.listdir(coreg_asc))
+            
+            if has_desc and has_asc and not self.direction:
+                # Dual direction mode: process both directions separately
+                print("-> Dual direction mode detected. Preparing DESCENDING first, then ASCENDING...")
+                
+                # Prep DESCENDING (_v1)
+                print("\n-> Preparing DESCENDING direction...")
+                desc_project_name = f"{self.project_name}_DESC" if not self.project_name.endswith("_DESC") else self.project_name
+                StaMPSPrep(self.stamps_flag, self.da_threshold, None, desc_project_name).process()
+                print('\n')
+                time.sleep(2)
+                
+                # Prep ASCENDING (_v2)
+                print("\n-> Preparing ASCENDING direction...")
+                asc_project_name = f"{self.project_name}_ASC" if not self.project_name.endswith("_ASC") else self.project_name
+                StaMPSPrep(self.stamps_flag, self.da_threshold, None, asc_project_name).process()
+                print('\n')
+                time.sleep(2)
+            else:
+                # Single direction mode: process normally
+                StaMPSPrep(self.stamps_flag, self.da_threshold, None, self.project_name).process()
+                print('\n')
+                time.sleep(2)
         return True
 
 if __name__ == "__main__":

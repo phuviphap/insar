@@ -6,6 +6,7 @@ import multiprocessing
 import os
 import platform
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -18,6 +19,10 @@ import numpy as np
 import pandas as pd
 import pywt
 import scipy.io as sio
+# Set matplotlib backend to non-interactive before importing pyplot
+# This prevents "main thread is not in main loop" errors when using matplotlib in parallel threads
+import matplotlib
+matplotlib.use('Agg')  # Use non-interactive backend for thread safety
 from matplotlib import pyplot as plt
 from numpy.fft import fft2, fftshift, ifft2, ifftshift
 from scipy import sparse
@@ -89,6 +94,11 @@ class StaMPSStep:
         self.scn_kriging_flag = self.parms.get('scn_kriging_flag')
 
         self.psver = 1
+        
+        # Track current processing state for left-off.txt
+        self.current_patch_dir = None
+        self.current_step = None
+        self.left_off_file = None
         
         # Constants
         self.rho = 830000  # mean range
@@ -3375,7 +3385,8 @@ class StaMPSStep:
             options['grid_size'] = 200
         if not 'prefilt_win' in options:
             options['prefilt_win'] = 32
-        with open('in.json', 'r') as f:
+        in_json_path = os.path.join(project_path, 'in.json')
+        with open(in_json_path, 'r') as f:
             in_json = json.load(f)
         options['goldfilt_flag'] = 'y' if in_json['goldfilt_flag'] else 'n'
         if options['goldfilt_flag'] == 'y':
@@ -6166,9 +6177,8 @@ class StaMPSStep:
             # Helper function to process a single IFG (for parallelization)
             def process_single_ifg(i):
                 """Process a single IFG - thread-safe function for parallel processing."""
-                import matplotlib
-                matplotlib.use('Agg')  # Use non-interactive backend for thread safety
-                import matplotlib.pyplot as plt
+                # matplotlib backend is already set to 'Agg' at module level
+                # No need to set it again here
                 
                 ifg_id = days[i] if i < len(days) else f"IFG_{i}"
                 
@@ -7813,6 +7823,72 @@ class StaMPSStep:
         if self.start_step <= 8 and self.end_step >= 8:
             self._ps_scn_filt()
 
+    def _get_left_off_file_path(self, patch_dir=None):
+        """Get the path to left-off.txt file."""
+        if patch_dir:
+            return os.path.join(self.current_result, patch_dir, 'left-off.txt')
+        else:
+            return os.path.join(self.current_result, 'left-off.txt')
+    
+    def _save_left_off(self, patch_dir, step, subtr_tropo=None):
+        """Save current processing state to left-off.txt."""
+        try:
+            left_off_file = self._get_left_off_file_path(patch_dir)
+            data = {
+                'patch_dir': patch_dir,
+                'step': step,
+                'timestamp': datetime.now().isoformat()
+            }
+            # Save subtr_tropo for steps 6 and 7 to distinguish between passes
+            if step in [6, 7] and subtr_tropo is not None:
+                data['subtr_tropo'] = subtr_tropo
+            with open(left_off_file, 'w') as f:
+                json.dump(data, f, indent=2)
+            self.left_off_file = left_off_file
+        except Exception as e:
+            print(f"   -> Warning: Could not save left-off.txt: {e}")
+    
+    def _load_left_off(self, patch_dir):
+        """Load processing state from left-off.txt. Returns (patch_dir, step, subtr_tropo) or (None, 0, None) if not found."""
+        try:
+            left_off_file = self._get_left_off_file_path(patch_dir)
+            if os.path.exists(left_off_file):
+                with open(left_off_file, 'r') as f:
+                    data = json.load(f)
+                    saved_patch_dir = data.get('patch_dir', patch_dir)
+                    saved_step = data.get('step', 0)
+                    saved_subtr_tropo = data.get('subtr_tropo', None)
+                    return (saved_patch_dir, saved_step, saved_subtr_tropo)
+        except Exception as e:
+            print(f"   -> Warning: Could not load left-off.txt: {e}")
+        return (None, 0, None)
+    
+    def _clear_left_off(self, patch_dir):
+        """Remove left-off.txt file when processing completes."""
+        try:
+            left_off_file = self._get_left_off_file_path(patch_dir)
+            if os.path.exists(left_off_file):
+                os.remove(left_off_file)
+        except Exception as e:
+            print(f"   -> Warning: Could not remove left-off.txt: {e}")
+    
+    def _setup_signal_handlers(self):
+        """Set up signal handlers to save left-off.txt on interruption."""
+        def signal_handler(signum, frame):
+            if self.current_patch_dir and self.current_step:
+                print(f"\n-> Interrupted! Saving progress to left-off.txt...")
+                self._save_left_off(self.current_patch_dir, self.current_step)
+                print(f"-> Progress saved. Resume from step {self.current_step} in {self.current_patch_dir}")
+            sys.exit(0)
+        
+        # Register signal handlers for common termination signals
+        if platform.system() != 'Windows':
+            signal.signal(signal.SIGINT, signal_handler)
+            signal.signal(signal.SIGTERM, signal_handler)
+        else:
+            # Windows doesn't support SIGTERM, use SIGINT only
+            signal.signal(signal.SIGINT, signal_handler)
+
     ##################### RUN #####################    
     def run(self, start_step=None, end_step=None, patches_flag=False, plot_flag=False, aps_flag=False):
         if start_step is None:
@@ -7848,34 +7924,59 @@ class StaMPSStep:
                 if not os.path.exists(os.path.join(self.current_result, patch_dir, 'img_results', '0_mean_amp.png')):
                     self._initial_plot()
 
-                if self.start_step == 0:
-                    # Check processing stage of stamps for all patches
-                    # Step 4 find a ps_weed file
-                    # Step 3 find a ps_select file
-                    # Step 2 find a pm file
-                    # Step 1 find a ps file
-                    if os.path.exists(os.path.join(self.current_result, patch_dir, 'step4/weed1.mat')):
-                        self.start_step = 5
-                        self._update_psver(2, self.patch_dir)
-                    elif os.path.exists(os.path.join(self.current_result, patch_dir, 'step3/select1.mat')):
-                        self.start_step = 4
-                    elif os.path.exists(os.path.join(self.current_result, patch_dir, 'step1/pm1.mat')):
-                        self.start_step = 3
-                    elif os.path.exists(os.path.join(self.current_result, patch_dir, 'step41/ps1.mat')):
-                        self.start_step = 2
+                # Auto-detect last completed step if start_step is None or 0
+                # Only check left-off.txt if we're auto-detecting (start_step is None or 0)
+                # If explicit start_step was provided, use it directly
+                check_left_off = (start_step is None or start_step == 0) and (self.start_step == 0 or self.start_step == 1)
+                
+                if check_left_off:
+                    saved_patch_dir, saved_step = self._load_left_off(patch_dir)
+                    if saved_step > 0:
+                        # Resume from the saved step, but cap it at end_step
+                        self.start_step = min(saved_step, self.end_step)
+                        if saved_step > self.end_step:
+                            print(f"   -> {patch_dir}: Found left-off.txt at step {saved_step}, but end_step is {self.end_step}, skipping this run")
+                            # Don't clear left-off.txt - it will be used for next end_step
+                            continue  # Skip this patch for this end_step
+                        else:
+                            print(f"   -> {patch_dir}: Found left-off.txt, resuming from step {self.start_step}")
                     else:
                         self.start_step = 1
+                        print(f"   -> {patch_dir}: No left-off.txt found, starting from step 1")
                     
                     if self.start_step > self.end_step:
-                        print(f"   -> {patch_dir}: already up to end stage {self.end_step}")
-                    else:
-                        print(f"   -> {patch_dir}: complete up to stage {self.start_step - 1}")
+                        print(f"   -> {patch_dir}: Already completed up to end stage {self.end_step}")
+                        # Don't clear left-off.txt here - it might be needed for next end_step
+                        continue  # Skip this patch for this end_step
+                    elif self.start_step > 1:
+                        print(f"   -> {patch_dir}: Resuming from step {self.start_step}")
+                elif start_step is not None and start_step > 0:
+                    # Explicit start_step provided, use it directly
+                    self.start_step = start_step
+                    if self.start_step > self.end_step:
+                        print(f"   -> {patch_dir}: Requested step {self.start_step} exceeds end_step {self.end_step}, skipping")
+                        continue
 
+                # Set up signal handlers for this patch
+                self._setup_signal_handlers()
+                
                 for step in range(self.start_step, self.end_step + 1):
+                    # Update current processing state
+                    self.current_patch_dir = patch_dir
+                    self.current_step = step
+                    
+                    # Save progress before each step
+                    self._save_left_off(patch_dir, step)
+                    
                     if step == 3:
                         self.control_flow[step](plot_flag)
                     else:
                         self.control_flow[step]()
+                
+                # Clear left-off.txt when patch completes successfully
+                self._clear_left_off(patch_dir)
+                self.current_patch_dir = None
+                self.current_step = None
 
         if self.stamps_PART2_flag:
             if len(self.patch_dirs) > 1:
@@ -7911,11 +8012,26 @@ class StaMPSStep:
                         time.sleep(1)
                         os.rename(os.path.join(self.current_result.replace("process", "input"), 'patch.list_new'), os.path.join(self.current_result.replace("process", "input"), 'patch.list'))
 
+                    # Set up signal handlers
+                    self._setup_signal_handlers()
+                    
                     for step in range(5, self.end_step + 1):
+                        # Update current processing state
+                        self.current_patch_dir = patch_dir
+                        self.current_step = step
+                        
+                        # Save progress before each step
+                        self._save_left_off(patch_dir, step)
+                        
                         if step == 6:
                             self.control_flow[step](aps_flag)
                         else:
                             self.control_flow[step]()
+                    
+                    # Clear left-off.txt when patch completes successfully
+                    self._clear_left_off(patch_dir)
+                    self.current_patch_dir = None
+                    self.current_step = None
             else:
                 self.patch_dir = "PATCH_1"
                 # Create new patch list file
@@ -7940,16 +8056,90 @@ class StaMPSStep:
                 time.sleep(1)
                 os.rename(os.path.join(self.current_result.replace("process", "input"), 'patch.list_new'), os.path.join(self.current_result.replace("process", "input"), 'patch.list'))
 
+                # Check for left-off.txt
+                saved_patch_dir, saved_step, saved_subtr_tropo = self._load_left_off(self.patch_dir)
+                if saved_step > 0:
+                    self.start_step = saved_step
+                    print(f"   -> {self.patch_dir}: Found left-off.txt, resuming from step {self.start_step}")
+                
+                # Set up signal handlers
+                self._setup_signal_handlers()
+                
                 for step in range(self.start_step, self.end_step + 1):
+                    # Update current processing state
+                    self.current_patch_dir = self.patch_dir
+                    self.current_step = step
+                    
+                    # Get subtr_tropo value for steps 6 and 7
+                    subtr_tropo = None
+                    if step in [6, 7]:
+                        subtr_tropo = self.parms.get("subtr_tropo", "n")
+                    
+                    # Save progress before each step
+                    self._save_left_off(self.patch_dir, step, subtr_tropo=subtr_tropo)
+                    
                     if step == 6:
                         self.control_flow[step](aps_flag)
                     else:
                         self.control_flow[step]()
+                
+                # Clear left-off.txt when processing completes successfully
+                self._clear_left_off(self.patch_dir)
+                self.current_patch_dir = None
+                self.current_step = None
 
-def run_normal():
-    with open("in.json", "r") as f:
+def run_normal(project_name=None):
+    """
+    Run StaMPS workflow.
+    If project_name is None, determines it from the config file by finding which project
+    has the current_result that matches the updated config from stamps_py.py.
+    """
+    # Read in.json for parameters
+    in_json_path = os.path.join(project_path, 'in.json')
+    with open(in_json_path, "r") as f:
         in_json = json.load(f)
-    project_name = in_json['PROJECT_NAME']
+    
+    # Determine project_name from config if not provided
+    if project_name is None:
+        default_project_name = in_json.get('PROJECT_NAME', 'default')
+        
+        # Try to find the correct project_name by checking which config has the current_result
+        # that was updated by stamps_py.py
+        config_parser = ConfigParser(os.path.join(project_path, 'config', 'config.json'))
+        try:
+            # Load all projects from config
+            all_projects = config_parser.config.get('projects', {})
+            
+            # Try default project first
+            if default_project_name in all_projects:
+                default_config = all_projects[default_project_name]
+                default_current_result = default_config.get("processing_parameters", {}).get("current_result", "")
+                if default_current_result:
+                    project_name = default_project_name
+                else:
+                    # Search all projects for one with a matching current_result
+                    for proj_name, proj_config in all_projects.items():
+                        if isinstance(proj_config, dict):
+                            proj_current_result = proj_config.get("processing_parameters", {}).get("current_result", "")
+                            if proj_current_result:
+                                project_name = proj_name
+                                break
+            else:
+                # Search all projects for one with a current_result
+                for proj_name, proj_config in all_projects.items():
+                    if isinstance(proj_config, dict):
+                        proj_current_result = proj_config.get("processing_parameters", {}).get("current_result", "")
+                        if proj_current_result:
+                            project_name = proj_name
+                            break
+            
+            # If still not found, use default
+            if project_name is None:
+                project_name = default_project_name
+        except Exception as e:
+            # Fallback to in.json PROJECT_NAME
+            project_name = default_project_name
+    
     parms = Parms(project_name, project_path)
     parms.initialize()
     parms.load()
@@ -7980,18 +8170,128 @@ def run_normal():
     parms.load()
     stamps_step = StaMPSStep(parms)
     
-    stamps_step.run(1, 1)
-    stamps_step.run(2, 2)
-    stamps_step.run(3, 3, plot_flag=False)
-    stamps_step.run(4, 4)
-    stamps_step.run(5, 5, False)
-    parms.set('subtr_tropo', 'n')
-    stamps_step.run(6, 6, True, aps_flag=True)
-    stamps_step.run(7, 7, False)
-    parms.set('subtr_tropo', 'y')
-    stamps_step.run(6, 6, True)
-    stamps_step.run(7, 7, True)
-    # stamps_step.run(8, 8, True)
+    # Load left-off.txt once at the beginning to determine where to resume
+    # Check all patch directories for left-off.txt
+    config = stamps_step.config
+    current_result = config["processing_parameters"]["current_result"]
+    patch_dirs = []
+    if os.path.exists(os.path.join(current_result, "PATCH_1")):
+        # Check for patch directories
+        for item in os.listdir(current_result):
+            if item.startswith("PATCH_") and os.path.isdir(os.path.join(current_result, item)):
+                patch_dirs.append(item)
+    
+    resume_step = None
+    resume_subtr_tropo = None
+    if patch_dirs:
+        # Check first patch directory for left-off.txt
+        first_patch = patch_dirs[0]
+        saved_patch_dir, saved_step, saved_subtr_tropo = stamps_step._load_left_off(first_patch)
+        if saved_step > 0:
+            resume_step = saved_step
+            resume_subtr_tropo = saved_subtr_tropo
+            tropo_info = f" (subtr_tropo={resume_subtr_tropo})" if resume_subtr_tropo else ""
+            print(f"-> Found left-off.txt in {first_patch}, will resume from step {resume_step}{tropo_info}")
+    
+    # Determine the starting step and which pass to resume from
+    if resume_step is None:
+        start_from_step = 1
+        resume_from_first_pass = True
+        resume_from_second_pass = False
+    else:
+        start_from_step = resume_step
+        # For steps 6-7, determine which pass to resume from
+        if resume_step in [6, 7]:
+            # Check if first pass (without tropo) is complete by checking for step 7 output
+            first_patch = patch_dirs[0] if patch_dirs else None
+            if first_patch:
+                # Check if step 7 output exists for first pass (without tropo)
+                # This indicates first pass completed
+                psver = stamps_step.psver
+                step7_scla = os.path.join(current_result, first_patch, f'step7/scla{psver}.mat')
+                step7_scla_sb = os.path.join(current_result, first_patch, f'step7/scla_sb{psver}.mat')
+                first_pass_complete = os.path.exists(step7_scla) or os.path.exists(step7_scla_sb)
+                
+                # Determine which pass to resume from
+                if resume_subtr_tropo == 'n':
+                    # Interrupted during first pass (without tropo)
+                    # Resume from first pass, then continue to second pass
+                    resume_from_first_pass = True
+                    resume_from_second_pass = True  # Also run second pass after first completes
+                elif resume_subtr_tropo == 'y':
+                    # Interrupted during second pass (with tropo)
+                    # Only run second pass
+                    resume_from_first_pass = False
+                    resume_from_second_pass = True
+                elif first_pass_complete:
+                    # First pass is complete, resume from second pass
+                    resume_from_first_pass = False
+                    resume_from_second_pass = True
+                else:
+                    # First pass not complete, resume from first pass, then run second pass
+                    resume_from_first_pass = True
+                    resume_from_second_pass = True  # Also run second pass after first completes
+            else:
+                # Default: resume from first pass
+                resume_from_first_pass = True
+                resume_from_second_pass = False
+        else:
+            # For steps 1-5, always start from beginning
+            resume_from_first_pass = True
+            resume_from_second_pass = False
+        
+        print(f"-> Resuming from step {start_from_step}, will continue through all remaining steps")
+    
+    # Run steps 1-5 (PART1) - run if start_from_step <= target step
+    if start_from_step <= 1:
+        stamps_step.run(1, 1)  # Step 1
+    if start_from_step <= 2:
+        stamps_step.run(2, 2)  # Step 2
+    if start_from_step <= 3:
+        stamps_step.run(3, 3, plot_flag=False)  # Step 3
+    if start_from_step <= 4:
+        stamps_step.run(4, 4)  # Step 4
+    if start_from_step <= 5:
+        stamps_step.run(5, 5, False)  # Step 5
+    
+    # Check if first pass (without tropo) is already complete
+    first_pass_complete = False
+    if start_from_step <= 7:
+        first_patch = patch_dirs[0] if patch_dirs else None
+        if first_patch:
+            psver = stamps_step.psver
+            step7_scla = os.path.join(current_result, first_patch, f'step7/scla{psver}.mat')
+            step7_scla_sb = os.path.join(current_result, first_patch, f'step7/scla_sb{psver}.mat')
+            first_pass_complete = os.path.exists(step7_scla) or os.path.exists(step7_scla_sb)
+    
+    # Run steps 6-7 (PART2) - first pass without tropo
+    # Run if: resuming from first pass AND first pass is not complete
+    if start_from_step <= 6 and resume_from_first_pass and not first_pass_complete:
+        parms.set('subtr_tropo', 'n')
+        stamps_step.run(6, 6, True, aps_flag=True)  # Step 6 (first pass)
+    if start_from_step <= 7 and resume_from_first_pass and not first_pass_complete:
+        parms.set('subtr_tropo', 'n')
+        stamps_step.run(7, 7, False)  # Step 7 (first pass)
+    
+    # After first pass completes, check again if it's complete before running second pass
+    if resume_from_first_pass and not first_pass_complete:
+        # Re-check if first pass is now complete
+        first_patch = patch_dirs[0] if patch_dirs else None
+        if first_patch:
+            psver = stamps_step.psver
+            step7_scla = os.path.join(current_result, first_patch, f'step7/scla{psver}.mat')
+            step7_scla_sb = os.path.join(current_result, first_patch, f'step7/scla_sb{psver}.mat')
+            first_pass_complete = os.path.exists(step7_scla) or os.path.exists(step7_scla_sb)
+    
+    # Run steps 6-7 (PART2) - second pass with tropo
+    # Run if: resuming from second pass OR (resuming from first pass and it's now complete) OR (first pass was already complete)
+    if start_from_step <= 6 and (resume_from_second_pass or (resume_from_first_pass and first_pass_complete) or (first_pass_complete and not resume_from_first_pass)):
+        parms.set('subtr_tropo', 'y')
+        stamps_step.run(6, 6, True)  # Step 6 (second pass)
+    if start_from_step <= 7 and (resume_from_second_pass or (resume_from_first_pass and first_pass_complete) or (first_pass_complete and not resume_from_first_pass)):
+        parms.set('subtr_tropo', 'y')
+        stamps_step.run(7, 7, True)  # Step 7 (second pass)
+    # stamps_step.run(8, 8, True)  # Step 8 if needed
 
 if __name__ == "__main__":
     run_normal()

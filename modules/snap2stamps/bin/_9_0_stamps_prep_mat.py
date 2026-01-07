@@ -24,7 +24,41 @@ class StaMPSPrep:
         self.stamps_flag = stamps_flag
 
     def _detect_tiled_results(self):
-        """Detect if tiled results exist by checking for main result folder with PART subfolders."""
+        """Detect if tiled results exist by checking for main result folder with PART subfolders.
+        In dual direction mode, uses current_result from config to find the correct folder."""
+        # Use current_result from config if available (set by export step)
+        current_result = self.config["processing_parameters"].get("current_result")
+        if current_result:
+            # Normalize to main folder
+            main_folder = current_result
+            if current_result.endswith("/raw") or current_result.endswith("\\raw"):
+                main_folder = os.path.dirname(current_result)
+            elif not os.path.basename(current_result).startswith("INSAR_"):
+                # Try to find parent folder starting with INSAR_
+                current = current_result
+                for _ in range(3):
+                    parent = os.path.dirname(current)
+                    if os.path.basename(parent).startswith("INSAR_"):
+                        main_folder = parent
+                        break
+                    if parent == current:
+                        break
+                    current = parent
+            
+            # Check if this main folder has PART subfolders
+            if os.path.exists(main_folder) and os.path.basename(main_folder).startswith("INSAR_"):
+                try:
+                    subcontents = os.listdir(main_folder)
+                    part_subfolders = [s for s in subcontents if s.startswith("PART") and os.path.isdir(os.path.join(main_folder, s))]
+                    if part_subfolders:
+                        return {
+                            'main_folder': os.path.basename(main_folder),
+                            'part_folders': sorted(part_subfolders)
+                        }
+                except (OSError, PermissionError):
+                    pass
+        
+        # Fallback: scan results directory
         results_dir = self.config["project_definition"]["stamp_folder"]
         if os.path.exists(results_dir):
             contents = os.listdir(results_dir)

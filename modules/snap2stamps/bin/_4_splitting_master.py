@@ -18,6 +18,7 @@ class MasterSplitter:
         self.config = self.config_parser.get_project_config(self.project_name)
         self.bar_message = '\n#####################################################################\n'
         self._create_folders()
+        # graph2run and outlog will be set per direction in _process_direction
         self.graph2run = os.path.join(self.config["project_definition"]["graphs_folder"], 'splitgraph2run.xml')
         self.outlog = os.path.join(self.config["project_definition"]["log_folder"], 'split_proc_stdout.log')
     
@@ -27,21 +28,68 @@ class MasterSplitter:
                 os.makedirs(folder)
     
     def process(self):
-        with open(self.outlog, 'a') as out_file:
+        # Check if we're in dual-direction mode by checking if both direction folders exist
+        data_folder = self.config["project_definition"]["data_folder"]
+        master_desc_folder = os.path.join(data_folder, "master", "DESCENDING")
+        master_asc_folder = os.path.join(data_folder, "master", "ASCENDING")
+        has_desc = os.path.exists(master_desc_folder) and any(os.listdir(master_desc_folder)) if os.path.exists(master_desc_folder) else False
+        has_asc = os.path.exists(master_asc_folder) and any(os.listdir(master_asc_folder)) if os.path.exists(master_asc_folder) else False
+        
+        # Also check project name suffix as fallback
+        is_dual_by_name = not self.project_name.endswith("_DESC") and not self.project_name.endswith("_ASC")
+        
+        # Dual mode if: both folders exist AND project name doesn't have suffix
+        is_dual_mode = has_desc and has_asc and is_dual_by_name
+        
+        if is_dual_mode:
+            # Dual direction mode: process both DESCENDING and ASCENDING
+            print("-> Dual direction mode detected. Processing both DESCENDING and ASCENDING...")
+            self._process_direction("DESCENDING")
+            self._process_direction("ASCENDING")
+        else:
+            # Single direction mode: process normally
+            self._process_direction(None)
+    
+    def _process_direction(self, direction):
+        """Process master splitting for a specific direction."""
+        if direction:
+            print(f"\n-> Processing {direction} direction...")
+            # Get direction-specific config
+            direction_project_name = f"{self.project_name}_{direction[:4]}"  # _DESC or _ASC
+            direction_config = self.config_parser.get_project_config(direction_project_name)
+            master_folder = direction_config["project_definition"]["master_folder"]
+            # Use direction-specific config for updates
+            current_config = direction_config
+            current_project_name = direction_project_name
+            # Update graph2run and outlog for this direction
+            graph2run = os.path.join(direction_config["project_definition"]["graphs_folder"], 'splitgraph2run.xml')
+            outlog = os.path.join(direction_config["project_definition"]["log_folder"], 'split_proc_stdout.log')
+        else:
+            # Single direction mode: use current config
+            master_folder = self.config["project_definition"]["master_folder"]
+            current_config = self.config
+            current_project_name = self.project_name
+            graph2run = self.graph2run
+            outlog = self.outlog
+        
+        with open(outlog, 'a') as out_file:
             out_file.write(self.bar_message)
             out_file.write('## TOPSAR Splitting and Apply Orbit\n')
             out_file.write(self.bar_message)
             
             # Get total number of master folders to process
-            master_folders = sorted(os.listdir(self.config["project_definition"]["master_folder"]))
-            total_folders = len([f for f in master_folders if os.path.isdir(os.path.join(self.config["project_definition"]["master_folder"], f))])
+            if not os.path.exists(master_folder):
+                print(f"-> Warning: Master folder {master_folder} does not exist. Skipping...")
+                return
+            master_folders = sorted(os.listdir(master_folder))
+            total_folders = len([f for f in master_folders if os.path.isdir(os.path.join(master_folder, f))])
             
             if total_folders > 0:
                 print(f"PROGRESS:master_split:0/{total_folders}:0")
             
             k = 0
             for acdatefolder in sorted(master_folders):
-                if not os.path.isdir(os.path.join(self.config["project_definition"]["master_folder"], acdatefolder)):
+                if not os.path.isdir(os.path.join(master_folder, acdatefolder)):
                     continue
                     
                 k += 1
@@ -54,7 +102,7 @@ class MasterSplitter:
                     print(f"PROGRESS:master_split:{k-1}/{total_folders}:{percent:.1f}")
                     sys.stdout.flush()  # Ensure immediate output
                 
-                folder_path = os.path.join(self.config["project_definition"]["master_folder"], acdatefolder)
+                folder_path = os.path.join(master_folder, acdatefolder)
                 files = glob.glob(folder_path + '/*.zip')
                 out_file.write(str(files) + '\n')
                 
@@ -87,10 +135,10 @@ class MasterSplitter:
                 outputname = tail[17:25] + '_M.dim'
                 
                 # Check if master is already processed
-                if tail[17:25] in os.listdir(self.config["project_definition"]["master_folder"]) and len(os.listdir(folder_path)) > 1:
+                if tail[17:25] in os.listdir(master_folder) and len(os.listdir(folder_path)) > 1:
                     print("Master image is already processed")
                     # If config doesn't have iw1 set, try to detect it from existing .dim file or detect bursts
-                    if not self.config["processing_parameters"].get("iw1") or self.config["processing_parameters"]["iw1"] == "":
+                    if not current_config["processing_parameters"].get("iw1") or current_config["processing_parameters"]["iw1"] == "":
                         print("-> Config missing subswath info. Detecting from existing master or bursts...")
                         # Try to find existing .dim file to extract subswath
                         dim_files = glob.glob(os.path.join(folder_path, '*_M.dim'))
@@ -101,26 +149,26 @@ class MasterSplitter:
                             match = re.search(r'_IW([123])_', dim_filename)
                             if match:
                                 detected_subswath = f"IW{match.group(1)}"
-                                self.config["processing_parameters"]["iw1"] = detected_subswath
-                                self.config_parser.update_project_config(self.project_name, self.config)
+                                current_config["processing_parameters"]["iw1"] = detected_subswath
+                                self.config_parser.update_project_config(current_project_name, current_config)
                                 print(f"-> Extracted subswath {detected_subswath} from existing master file")
                             else:
                                 # Fallback: detect bursts from zip file
-                                found_burst, subswath, first_burst, last_burst = Burst(self.project_name).find_burst(folder_path, return_burst_info=True)
+                                found_burst, subswath, first_burst, last_burst = Burst(current_project_name).find_burst(folder_path, return_burst_info=True)
                                 if found_burst:
-                                    self.config["processing_parameters"]["iw1"] = subswath
-                                    self.config["processing_parameters"]["first_burst"] = first_burst
-                                    self.config["processing_parameters"]["last_burst"] = last_burst
-                                    self.config_parser.update_project_config(self.project_name, self.config)
+                                    current_config["processing_parameters"]["iw1"] = subswath
+                                    current_config["processing_parameters"]["first_burst"] = first_burst
+                                    current_config["processing_parameters"]["last_burst"] = last_burst
+                                    self.config_parser.update_project_config(current_project_name, current_config)
                                     print(f"-> Detected subswath {subswath} from burst analysis")
                         else:
                             # No .dim file found, detect bursts from zip
-                            found_burst, subswath, first_burst, last_burst = Burst(self.project_name).find_burst(folder_path, return_burst_info=True)
+                            found_burst, subswath, first_burst, last_burst = Burst(current_project_name).find_burst(folder_path, return_burst_info=True)
                             if found_burst:
-                                self.config["processing_parameters"]["iw1"] = subswath
-                                self.config["processing_parameters"]["first_burst"] = first_burst
-                                self.config["processing_parameters"]["last_burst"] = last_burst
-                                self.config_parser.update_project_config(self.project_name, self.config)
+                                current_config["processing_parameters"]["iw1"] = subswath
+                                current_config["processing_parameters"]["first_burst"] = first_burst
+                                current_config["processing_parameters"]["last_burst"] = last_burst
+                                self.config_parser.update_project_config(current_project_name, current_config)
                                 print(f"-> Detected subswath {subswath} from burst analysis")
                     if tail in os.listdir(folder_path):
                         print("Raw data detected. Deleting...")
@@ -133,7 +181,7 @@ class MasterSplitter:
                 if len(files) == 1:
                     # Always auto-detect bursts based on BBOX - ignore IW1 from in.json
                     print("-> Auto-detecting subswath from BBOX overlap (ignoring IW1 from config)...")
-                    found_burst, subswath, first_burst, last_burst = Burst(self.project_name).find_burst(folder_path, return_burst_info=True)
+                    found_burst, subswath, first_burst, last_burst = Burst(current_project_name).find_burst(folder_path, return_burst_info=True)
                     if not found_burst:
                         print("No valid bursts found for master")
                         # Count as processed even if no valid bursts (error case, but still counted)
@@ -141,12 +189,12 @@ class MasterSplitter:
                         print(f"PROGRESS:master_split:{k}/{total_folders}:{percent:.1f}")
                         continue
                     # Update config with detected subswath (auto-detected from BBOX)
-                    self.config["processing_parameters"]["iw1"] = subswath
-                    self.config["processing_parameters"]["first_burst"] = first_burst
-                    self.config["processing_parameters"]["last_burst"] = last_burst
-                    self.config_parser.update_project_config(self.project_name, self.config)
+                    current_config["processing_parameters"]["iw1"] = subswath
+                    current_config["processing_parameters"]["first_burst"] = first_burst
+                    current_config["processing_parameters"]["last_burst"] = last_burst
+                    self.config_parser.update_project_config(current_project_name, current_config)
                     print(f"-> Auto-detected subswath {subswath} from BBOX overlap (bursts {first_burst}-{last_burst})")
-                    graphxml = os.path.join(self.config["project_definition"]["graphs_folder"], 'slave_split_applyorbit.xml')
+                    graphxml = os.path.join(current_config["project_definition"]["graphs_folder"], 'slave_split_applyorbit.xml')
                     with open(graphxml, 'r') as file:
                         filedata = file.read()
                         filedata = filedata.replace('INPUTFILE', files[0])
@@ -156,10 +204,10 @@ class MasterSplitter:
                         filedata = filedata.replace('LAST_BURST', str(last_burst))
                         filedata = filedata.replace('OUTPUTFILE', os.path.join(folder_path, outputname))
                     
-                    with open(self.graph2run, 'w') as file:
+                    with open(graph2run, 'w') as file:
                         file.write(filedata)
                 
-                args = [self.config["snap_gpt"]["gptbin_path"], self.graph2run, '-c', str(self.config["computing_resources"]["cache"]), '-q', str(self.config["computing_resources"]["cpu"])]
+                args = [current_config["snap_gpt"]["gptbin_path"], graph2run, '-c', str(current_config["computing_resources"]["cache"]), '-q', str(current_config["computing_resources"]["cpu"])]
                 print(args)
                 out_file.write(str(args) + '\n')
                 

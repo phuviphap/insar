@@ -215,7 +215,9 @@ class StampsPrep:
             f.write("snap\n")
 
         # Write initial parameters
-        parms = Parms(self.project_name)
+        # Pass data_dir to Parms so it uses the correct result folder (not from config)
+        # This is important in dual-direction mode where each direction has its own result folder
+        parms = Parms(self.project_name, data_dir=str(self.work_dir))
         parms.initialize()
 
         # Calibrate amplitudes

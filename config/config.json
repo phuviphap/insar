@@ -441,80 +441,6 @@
         "cache": "118G"
       }
     },
-    "hnmetro": {
-      "project_definition": {
-        "project_folder": "D:/VIPHAP/insar_py/insar",
-        "graphs_folder": "D:/VIPHAP/insar_py/insar/modules/snap2stamps/graphs/",
-        "log_folder": "D:/VIPHAP/insar_py/insar/logs/",
-        "data_folder": "D:/VIPHAP/insar_py/insar/data/",
-        "master_folder": "D:/VIPHAP/insar_py/insar/data/master/",
-        "master": "D:/VIPHAP/insar_py/insar/data/master/20250510/20250510_M.dim",
-        "slaves_folder": "D:/VIPHAP/insar_py/insar/data/slaves/",
-        "raw_data_folder": "D:/VIPHAP/insar_py/insar/data/raw/",
-        "coreg_folder": "D:/VIPHAP/insar_py/insar/process/coreg/",
-        "ifg_folder": "D:/VIPHAP/insar_py/insar/process/ifg/",
-        "stamp_folder": "D:/VIPHAP/insar_py/insar/results/",
-        "config_path": "D:/VIPHAP/insar_py/insar/modules/snap2stamps/bin/project.conf"
-      },
-      "cache_files": {
-        "download_cache": "D:/VIPHAP/insar_py/insar/data/download_cache.txt",
-        "broken_cache": "D:/VIPHAP/insar_py/insar/data/broken_cache.txt",
-        "baseline_cache": "D:/VIPHAP/insar_py/insar/data/baseline_cache.txt"
-      },
-      "search_parameters": {
-        "datalake": "D:/VIPHAP/insar_py/insar/data/lake.json",
-        "direction": "DESCENDING",
-        "frame": 522
-      },
-      "processing_parameters": {
-        "iw1": "IW2",
-        "first_burst": 5,
-        "last_burst": 5,
-        "old_master": "20250510",
-        "max_perp": 150.0,
-        "da_threshold": 0.4,
-        "reest_flag": 1,
-        "current_result": "D:/VIPHAP/insar_py/insar/results/INSAR_20250510_PSDS_v1",
-        "ministack": 5,
-        "unified": 0,
-        "ptype": 0,
-        "psds_optimization": {
-          "max_mle_iterations": 10,
-          "early_stopping_tolerance": 0.0001,
-          "block_processing_size": 1,
-          "adaptive_coherence_threshold": 0.6
-        },
-        "coherence_optimization": {
-          "vectorized_processing": true,
-          "parallel_chunks": true,
-          "n_coherence_workers": 12,
-          "use_stride_tricks": true,
-          "chunk_size_lines": 50
-        }
-      },
-      "aoi_bbox": {
-        "lon_min": 105.732,
-        "lat_min": 21.0113,
-        "lon_max": 105.8499,
-        "lat_max": 21.0583
-      },
-      "snap_gpt": {
-        "gptbin_path": "C:/Program Files/snap/bin/gpt.exe"
-      },
-      "api_flags": {
-        "comsar": 0
-      },
-      "gnss": {
-        "remote_gnssfile": "C:/Users/ViphapCom2/Documents/GNSS_Viphap/gnss/data/output.csv",
-        "server_name": "ViphapCom2",
-        "server_ip": "192.168.101.100",
-        "nrovers": 2
-      },
-      "computing_resources": {
-        "cpu": 13,
-        "cache": "25G"
-      }
-    },
     "mexico_city": {
       "project_definition": {
         "project_folder": "D:/projects/insar",
@@ -574,6 +500,132 @@
       "computing_resources": {
         "cpu": 13,
         "cache": "24G"
+      }
+    },
+    "hnmetro_DESC": {
+      "project_definition": {
+        "project_folder": "D:/VIPHAP/insar_py/insar",
+        "graphs_folder": "D:/VIPHAP/insar_py/insar/modules/snap2stamps/graphs/",
+        "log_folder": "D:/VIPHAP/insar_py/insar/logs/",
+        "data_folder": "D:/VIPHAP/insar_py/insar/data/",
+        "master_folder": "D:/VIPHAP/insar_py/insar/data/master/DESCENDING/",
+        "master": "D:/VIPHAP/insar_py/insar/data/master/DESCENDING/20251212/20251212_M.dim",
+        "slaves_folder": "D:/VIPHAP/insar_py/insar/data/slaves/DESCENDING/",
+        "coreg_folder": "D:/VIPHAP/insar_py/insar/process/coreg/",
+        "ifg_folder": "D:/VIPHAP/insar_py/insar/process/ifg/",
+        "stamp_folder": "D:/VIPHAP/insar_py/insar/results/",
+        "config_path": "D:/VIPHAP/insar_py/insar/modules/snap2stamps/bin/project.conf"
+      },
+      "cache_files": {
+        "download_cache": "D:/VIPHAP/insar_py/insar/data/download_cache.txt",
+        "broken_cache": "D:/VIPHAP/insar_py/insar/data/broken_cache.txt",
+        "baseline_cache": "D:/VIPHAP/insar_py/insar/data/baseline_cache.txt"
+      },
+      "search_parameters": {
+        "datalake": "D:/VIPHAP/insar_py/insar/data/lake.json",
+        "direction": "DESCENDING",
+        "frame": 522,
+        "frame_desc": 522,
+        "frame_asc": 522
+      },
+      "processing_parameters": {
+        "iw1": "IW2",
+        "first_burst": 5,
+        "last_burst": 5,
+        "old_master": "20251212",
+        "max_perp": 150.0,
+        "da_threshold": 0.4,
+        "reest_flag": 1,
+        "current_result": "D:/VIPHAP/insar_py/insar/results/INSAR_20251212_NORMAL_v3",
+        "ministack": 5,
+        "unified": 0,
+        "ptype": 0,
+        "max_topo_err": null
+      },
+      "aoi_bbox": {
+        "lon_min": 105.732,
+        "lat_min": 21.0113,
+        "lon_max": 105.8499,
+        "lat_max": 21.0583
+      },
+      "snap_gpt": {
+        "gptbin_path": "C:/Program Files/snap/bin/gpt.exe"
+      },
+      "api_flags": {
+        "comsar": 0
+      },
+      "gnss": {
+        "remote_gnssfile": "C:/Users/ViphapCom2/Documents/GNSS_Viphap/gnss/data/output.csv",
+        "server_name": "ViphapCom2",
+        "server_ip": "192.168.101.100",
+        "nrovers": 2
+      },
+      "computing_resources": {
+        "cpu": 13,
+        "cache": "25G"
+      }
+    },
+    "hnmetro_ASC": {
+      "project_definition": {
+        "project_folder": "D:/VIPHAP/insar_py/insar",
+        "graphs_folder": "D:/VIPHAP/insar_py/insar/modules/snap2stamps/graphs/",
+        "log_folder": "D:/VIPHAP/insar_py/insar/logs/",
+        "data_folder": "D:/VIPHAP/insar_py/insar/data/",
+        "master_folder": "D:/VIPHAP/insar_py/insar/data/master/ASCENDING/",
+        "master": "D:/VIPHAP/insar_py/insar/data/master/ASCENDING/20251109/20251109_M.dim",
+        "slaves_folder": "D:/VIPHAP/insar_py/insar/data/slaves/ASCENDING/",
+        "coreg_folder": "D:/VIPHAP/insar_py/insar/process/coreg/",
+        "ifg_folder": "D:/VIPHAP/insar_py/insar/process/ifg/",
+        "stamp_folder": "D:/VIPHAP/insar_py/insar/results/",
+        "config_path": "D:/VIPHAP/insar_py/insar/modules/snap2stamps/bin/project.conf"
+      },
+      "cache_files": {
+        "download_cache": "D:/VIPHAP/insar_py/insar/data/download_cache.txt",
+        "broken_cache": "D:/VIPHAP/insar_py/insar/data/broken_cache.txt",
+        "baseline_cache": "D:/VIPHAP/insar_py/insar/data/baseline_cache.txt"
+      },
+      "search_parameters": {
+        "datalake": "D:/VIPHAP/insar_py/insar/data/lake.json",
+        "direction": "ASCENDING",
+        "frame": 64,
+        "frame_desc": 64,
+        "frame_asc": 64
+      },
+      "processing_parameters": {
+        "iw1": "IW2",
+        "first_burst": 5,
+        "last_burst": 5,
+        "old_master": "20251109",
+        "max_perp": 150.0,
+        "da_threshold": 0.4,
+        "reest_flag": 1,
+        "current_result": "D:/VIPHAP/insar_py/insar/results/INSAR_20251109_NORMAL_v4",
+        "ministack": 5,
+        "unified": 0,
+        "ptype": 0,
+        "max_topo_err": null
+      },
+      "aoi_bbox": {
+        "lon_min": 105.732,
+        "lat_min": 21.0113,
+        "lon_max": 105.8499,
+        "lat_max": 21.0583
+      },
+      "snap_gpt": {
+        "gptbin_path": "C:/Program Files/snap/bin/gpt.exe"
+      },
+      "api_flags": {
+        "comsar": 0
+      },
+      "gnss": {
+        "remote_gnssfile": "C:/Users/ViphapCom2/Documents/GNSS_Viphap/gnss/data/output.csv",
+        "server_name": "ViphapCom2",
+        "server_ip": "192.168.101.100",
+        "nrovers": 2
+      },
+      "computing_resources": {
+        "cpu": 13,
+        "cache": "25G"
       }
     }
   }

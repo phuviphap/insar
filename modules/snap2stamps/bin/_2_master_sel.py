@@ -1183,6 +1183,52 @@ class MasterSelect:
                 print(f"-> No data found. Skipping...\n")
 
     def select_master(self):
+        # Check if we're in dual-direction mode by checking if both direction folders exist
+        data_folder = self.config["project_definition"]["data_folder"]
+        master_desc_folder = os.path.join(data_folder, "master", "DESCENDING")
+        master_asc_folder = os.path.join(data_folder, "master", "ASCENDING")
+        has_desc = os.path.exists(master_desc_folder) and any(os.listdir(master_desc_folder)) if os.path.exists(master_desc_folder) else False
+        has_asc = os.path.exists(master_asc_folder) and any(os.listdir(master_asc_folder)) if os.path.exists(master_asc_folder) else False
+        
+        # Also check project name suffix as fallback
+        is_dual_by_name = not self.project_name.endswith("_DESC") and not self.project_name.endswith("_ASC")
+        
+        # Dual mode if: both folders exist AND project name doesn't have suffix
+        is_dual_mode = has_desc and has_asc and is_dual_by_name
+        
+        if is_dual_mode:
+            # Dual direction mode: process both DESCENDING and ASCENDING
+            print("-> Dual direction mode detected. Processing both DESCENDING and ASCENDING...")
+            desc_result = self._select_master_direction("DESCENDING")
+            asc_result = self._select_master_direction("ASCENDING")
+            # Return DESCENDING result for compatibility (or could return both)
+            return desc_result
+        else:
+            # Single direction mode: process normally
+            return self._select_master_direction(None)
+    
+    def _select_master_direction(self, direction):
+        """Select master for a specific direction."""
+        original_config = None
+        original_project_name = None
+        
+        if direction:
+            print(f"\n-> Processing {direction} direction...")
+            # Get direction-specific config
+            direction_project_name = f"{self.project_name}_{direction[:4]}"  # _DESC or _ASC
+            direction_config = self.config_parser.get_project_config(direction_project_name)
+            # Temporarily replace config for this direction
+            original_config = self.config
+            original_project_name = self.project_name
+            self.config = direction_config
+            self.project_name = direction_project_name
+            # Update file lists for this direction
+            self.master_files = self.get_files_in_directory(direction_config["project_definition"]["master_folder"])
+            self.slave_files = self.get_files_in_directory(direction_config["project_definition"]["slaves_folder"])
+            self.all_files = sorted(set(self.raw_files + self.master_files + self.slave_files))
+            self.graph2runms = os.path.join(direction_config["project_definition"]["graphs_folder"], "toslaves2run.xml")
+            self.graph2runsm = os.path.join(direction_config["project_definition"]["graphs_folder"], "tomaster2run.xml")
+        
         if self.identity_master:
             selected_master = [f for f in self.all_files if str(self.identity_master) in f][0]
             print(f"Selected MASTER = {selected_master}\n")
@@ -1415,7 +1461,14 @@ class MasterSelect:
                 self.modify_master([None, old_master])
                 print("Keeping current MASTER.")
 
-        return selected_master
+        result = selected_master
+        
+        # Restore original config if in dual mode
+        if direction:
+            self.config = original_config
+            self.project_name = original_project_name
+        
+        return result
 
 if __name__ == "__main__":
     try:
