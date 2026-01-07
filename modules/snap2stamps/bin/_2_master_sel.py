@@ -1183,29 +1183,27 @@ class MasterSelect:
                 print(f"-> No data found. Skipping...\n")
 
     def select_master(self):
-        # Check if we're in dual-direction mode by checking if both direction folders exist
-        data_folder = self.config["project_definition"]["data_folder"]
-        master_desc_folder = os.path.join(data_folder, "master", "DESCENDING")
-        master_asc_folder = os.path.join(data_folder, "master", "ASCENDING")
-        has_desc = os.path.exists(master_desc_folder) and any(os.listdir(master_desc_folder)) if os.path.exists(master_desc_folder) else False
-        has_asc = os.path.exists(master_asc_folder) and any(os.listdir(master_asc_folder)) if os.path.exists(master_asc_folder) else False
+        # Check if this is a base project name (no _DESC or _ASC suffix)
+        # Base projects should process both directions, regardless of folder contents
+        is_base_project = not self.project_name.endswith("_DESC") and not self.project_name.endswith("_ASC")
         
-        # Also check project name suffix as fallback
-        is_dual_by_name = not self.project_name.endswith("_DESC") and not self.project_name.endswith("_ASC")
-        
-        # Dual mode if: both folders exist AND project name doesn't have suffix
-        is_dual_mode = has_desc and has_asc and is_dual_by_name
-        
-        if is_dual_mode:
-            # Dual direction mode: process both DESCENDING and ASCENDING
-            print("-> Dual direction mode detected. Processing both DESCENDING and ASCENDING...")
+        if is_base_project:
+            # Base project: always process both directions
+            print("-> Base project detected. Processing both DESCENDING and ASCENDING...")
             desc_result = self._select_master_direction("DESCENDING")
             asc_result = self._select_master_direction("ASCENDING")
             # Return DESCENDING result for compatibility (or could return both)
             return desc_result
         else:
-            # Single direction mode: process normally
-            return self._select_master_direction(None)
+            # Sub-project: process only that direction
+            # Determine direction from project name
+            if self.project_name.endswith("_DESC"):
+                direction = "DESCENDING"
+            elif self.project_name.endswith("_ASC"):
+                direction = "ASCENDING"
+            else:
+                direction = None
+            return self._select_master_direction(direction)
     
     def _select_master_direction(self, direction):
         """Select master for a specific direction."""
@@ -1215,7 +1213,9 @@ class MasterSelect:
         if direction:
             print(f"\n-> Processing {direction} direction...")
             # Get direction-specific config
-            direction_project_name = f"{self.project_name}_{direction[:4]}"  # _DESC or _ASC
+            # Map direction to correct suffix: DESCENDING -> _DESC, ASCENDING -> _ASC
+            direction_suffix = "_DESC" if direction.upper() == "DESCENDING" else "_ASC"
+            direction_project_name = f"{self.project_name}{direction_suffix}"
             direction_config = self.config_parser.get_project_config(direction_project_name)
             # Temporarily replace config for this direction
             original_config = self.config

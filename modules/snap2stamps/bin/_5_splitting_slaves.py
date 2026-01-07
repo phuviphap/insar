@@ -89,39 +89,40 @@ class SlavesSplitter:
         return True
     
     def process(self):
-        # Check if we're in dual-direction mode by checking if both direction folders exist
-        data_folder = self.config["project_definition"]["data_folder"]
-        slaves_desc_folder = os.path.join(data_folder, "slaves", "DESCENDING")
-        slaves_asc_folder = os.path.join(data_folder, "slaves", "ASCENDING")
-        has_desc = os.path.exists(slaves_desc_folder) and any(os.listdir(slaves_desc_folder)) if os.path.exists(slaves_desc_folder) else False
-        has_asc = os.path.exists(slaves_asc_folder) and any(os.listdir(slaves_asc_folder)) if os.path.exists(slaves_asc_folder) else False
+        # Check if this is a base project name (no _DESC or _ASC suffix)
+        # Base projects should process both directions, regardless of folder contents
+        is_base_project = not self.project_name.endswith("_DESC") and not self.project_name.endswith("_ASC")
         
-        # Also check project name suffix as fallback
-        is_dual_by_name = not self.project_name.endswith("_DESC") and not self.project_name.endswith("_ASC")
-        
-        # Dual mode if: both folders exist AND project name doesn't have suffix
-        is_dual_mode = has_desc and has_asc and is_dual_by_name
-        
-        if is_dual_mode:
-            # Dual direction mode: process both DESCENDING and ASCENDING
-            print("-> Dual direction mode detected. Processing both DESCENDING and ASCENDING...")
+        if is_base_project:
+            # Base project: always process both directions
+            print("-> Base project detected. Processing both DESCENDING and ASCENDING...")
             self._process_direction("DESCENDING")
             self._process_direction("ASCENDING")
         else:
-            # Single direction mode: process normally
-            self._process_direction(None)
+            # Sub-project: process only that direction
+            # Determine direction from project name
+            if self.project_name.endswith("_DESC"):
+                direction = "DESCENDING"
+            elif self.project_name.endswith("_ASC"):
+                direction = "ASCENDING"
+            else:
+                direction = None
+            self._process_direction(direction)
     
     def _process_direction(self, direction):
         """Process slave splitting for a specific direction."""
         if direction:
             print(f"\n-> Processing {direction} direction...")
             # Get direction-specific config
-            direction_project_name = f"{self.project_name}_{direction[:4]}"  # _DESC or _ASC
+            # Map direction to correct suffix: DESCENDING -> _DESC, ASCENDING -> _ASC
+            direction_suffix = "_DESC" if direction.upper() == "DESCENDING" else "_ASC"
+            direction_project_name = f"{self.project_name}{direction_suffix}"
             direction_config = self.config_parser.get_project_config(direction_project_name)
             slaves_folder = direction_config["project_definition"]["slaves_folder"]
             # Use direction-specific config for updates
             current_config = direction_config
             current_project_name = direction_project_name
+            print(f"-> Using slaves folder: {slaves_folder}")
         else:
             # Single direction mode: use current config
             slaves_folder = self.config["project_definition"]["slaves_folder"]
@@ -159,15 +160,19 @@ class SlavesSplitter:
 
                 folder_path = os.path.join(slaves_folder, acdatefolder)
                 
+                # Check for .zip files first - if they exist, we need to process them
+                zip_files = glob.glob(os.path.join(folder_path, '*.zip'))
+                
                 # Check if folder already has .dim file and .data folder (already processed)
+                # Only skip if .dim/.data exist AND no .zip files need processing
                 dim_files = glob.glob(os.path.join(folder_path, '*.dim'))
                 already_processed = False
-                if dim_files:
+                if dim_files and not zip_files:
                     # Check if corresponding .data folder exists for each .dim file
                     for dim_file in dim_files:
                         dim_basename = os.path.splitext(os.path.basename(dim_file))[0]
                         data_folder = os.path.join(folder_path, dim_basename + '.data')
-                        if os.path.exists(data_folder) and os.path.isdir(data_folder):
+                        if os.path.exists(data_folder) and (os.path.isdir(data_folder) or os.path.isfile(data_folder)):
                             print(f"-> Slave folder {acdatefolder} already has .dim file and .data folder. Skipping...")
                             out_file.write(f"Slave folder {acdatefolder} already processed (has .dim and .data). Skipping.\n")
                             already_processed = True
@@ -179,12 +184,13 @@ class SlavesSplitter:
                     print(f"PROGRESS:slaves_split:{successful_splits}/{total_folders}:{percent:.1f}")
                     continue
                 
-                files = glob.glob(folder_path + '/*.zip')
-                out_file.write(str(files) + '\n')
+                # Use the zip_files we already found (full paths)
+                files = zip_files
+                out_file.write(f"Found {len(files)} zip file(s) in {acdatefolder}: {[os.path.basename(f) for f in files]}\n")
 
-                if len(files) >= 1:
-                    pass
-                else:
+                # If we don't have zip files, check if we need to download or if folder needs renewal
+                if len(files) == 0:
+                    print(f"-> No zip files found in {acdatefolder}, checking for download...")
                     try:
                         folder_date = datetime.strptime(acdatefolder, "%Y%m%d")
                         last_modified_date = datetime.fromtimestamp(os.path.getmtime(folder_path))
@@ -195,33 +201,33 @@ class SlavesSplitter:
                             if os.path.exists(folder_path):
                                 shutil.rmtree(folder_path)
                                 os.makedirs(folder_path)
-                                for file in os.listdir(self.config["project_definition"]["coreg_folder"]):
+                                for file in os.listdir(current_config["project_definition"]["coreg_folder"]):
                                     if acdatefolder in file:
-                                        if os.path.isfile(os.path.join(self.config["project_definition"]["coreg_folder"], file)):
-                                            os.remove(os.path.join(self.config["project_definition"]["coreg_folder"], file))
-                                        elif os.path.isdir(os.path.join(self.config["project_definition"]["coreg_folder"], file)):
-                                            shutil.rmtree(os.path.join(self.config["project_definition"]["coreg_folder"], file))
+                                        if os.path.isfile(os.path.join(current_config["project_definition"]["coreg_folder"], file)):
+                                            os.remove(os.path.join(current_config["project_definition"]["coreg_folder"], file))
+                                        elif os.path.isdir(os.path.join(current_config["project_definition"]["coreg_folder"], file)):
+                                            shutil.rmtree(os.path.join(current_config["project_definition"]["coreg_folder"], file))
                     except:
                         print(f"-> Error checking folder date {acdatefolder}")
                         pass
-                
-                # Check if folder is empty or only has incomplete downloads (.tmp files)
-                folder_contents = os.listdir(folder_path) if os.path.exists(folder_path) else []
-                zip_files = [f for f in folder_contents if f.endswith('.zip')]
-                tmp_files = [f for f in folder_contents if f.endswith('.tmp')]
-                
-                # If no zip files or only tmp files, need to download
-                if not zip_files or (tmp_files and not zip_files):
-                    if tmp_files:
-                        print(f"-> Found incomplete downloads (.tmp files) for {acdatefolder}. Re-downloading...")
-                        # Remove .tmp files
-                        for tmp_file in tmp_files:
-                            try:
-                                os.remove(os.path.join(folder_path, tmp_file))
-                            except Exception as e:
-                                print(f"-> Warning: Could not remove .tmp file {tmp_file}: {e}")
-                    else:
-                        print(f"-> Found no data. Re-downloading data for {acdatefolder}...")
+                    
+                    # Check if folder is empty or only has incomplete downloads (.tmp files)
+                    folder_contents = os.listdir(folder_path) if os.path.exists(folder_path) else []
+                    zip_file_names = [f for f in folder_contents if f.endswith('.zip')]
+                    tmp_files = [f for f in folder_contents if f.endswith('.tmp')]
+                    
+                    # If no zip files or only tmp files, need to download
+                    if not zip_file_names or (tmp_files and not zip_file_names):
+                        if tmp_files:
+                            print(f"-> Found incomplete downloads (.tmp files) for {acdatefolder}. Re-downloading...")
+                            # Remove .tmp files
+                            for tmp_file in tmp_files:
+                                try:
+                                    os.remove(os.path.join(folder_path, tmp_file))
+                                except Exception as e:
+                                    print(f"-> Warning: Could not remove .tmp file {tmp_file}: {e}")
+                        else:
+                            print(f"-> Found no data. Re-downloading data for {acdatefolder}...")
                     
                     try:
                         product_date = datetime.strptime(acdatefolder, "%Y%m%d")
@@ -250,8 +256,13 @@ class SlavesSplitter:
                         print(f"-> Error re-downloading {acdatefolder}: {str(e)}")
                         import traceback
                         traceback.print_exc()
-                files = glob.glob(folder_path + '/*.zip')
+                    
+                    # After download attempt, re-check for files
+                    files = glob.glob(os.path.join(folder_path, '*.zip'))
+                
+                # Process files if we have any (either from initial check or after download)
                 if files:
+                    print(f"-> Processing {len(files)} zip file(s) for {acdatefolder}...")
                     head, tail = os.path.split(files[0])
                     # Always auto-detect bursts based on BBOX - ignore IW1 from in.json
                     burst_detector = Burst(current_project_name)
