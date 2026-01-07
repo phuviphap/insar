@@ -49,7 +49,58 @@ class ConfigParser:
                 projects[project_name] = self._create_project_config(project_name)
                 self._save_config()
 
-        return projects[project_name]
+        config = projects[project_name]
+        
+        # Validate and fix paths if they don't exist (e.g., Windows paths on Linux)
+        config = self._validate_and_fix_paths(config, project_name)
+        
+        return config
+    
+    def _validate_and_fix_paths(self, config: Dict[str, Any], project_name: str) -> Dict[str, Any]:
+        """Validate paths in config and fix them if they don't exist on current system"""
+        # Get actual project folder (calculate from config file location)
+        config_dir = os.path.dirname(self.config_path)
+        actual_project_folder = os.path.abspath(os.path.dirname(config_dir)).replace('\\', '/')
+        
+        # Check if project_definition paths exist
+        project_def = config.get('project_definition', {})
+        existing_project_folder = project_def.get('project_folder', '')
+        
+        # If existing project folder doesn't exist, update all paths
+        if existing_project_folder and not os.path.exists(existing_project_folder):
+            # Path doesn't exist - likely wrong OS path, update all paths
+            project_def['project_folder'] = actual_project_folder
+            
+            # Update all folder paths based on actual project folder
+            data_folder = os.path.join(actual_project_folder, 'data').replace('\\', '/')
+            project_def['data_folder'] = data_folder + '/'
+            project_def['graphs_folder'] = os.path.join(actual_project_folder, 'modules', 'snap2stamps', 'graphs').replace('\\', '/') + '/'
+            project_def['log_folder'] = os.path.join(actual_project_folder, 'logs').replace('\\', '/') + '/'
+            
+            # Get direction from project name or config
+            direction = config.get('search_parameters', {}).get('direction', 'DESCENDING')
+            project_def['master_folder'] = os.path.join(data_folder, 'master', direction).replace('\\', '/') + '/'
+            project_def['slaves_folder'] = os.path.join(data_folder, 'slaves', direction).replace('\\', '/') + '/'
+            project_def['coreg_folder'] = os.path.join(actual_project_folder, 'process', 'coreg').replace('\\', '/') + '/'
+            project_def['ifg_folder'] = os.path.join(actual_project_folder, 'process', 'ifg').replace('\\', '/') + '/'
+            project_def['stamp_folder'] = os.path.join(actual_project_folder, 'results').replace('\\', '/') + '/'
+            project_def['config_path'] = os.path.join(actual_project_folder, 'modules', 'snap2stamps', 'bin', 'project.conf').replace('\\', '/')
+            
+            # Update cache files
+            cache_files = config.get('cache_files', {})
+            cache_files['download_cache'] = os.path.join(data_folder, 'download_cache.txt').replace('\\', '/')
+            cache_files['broken_cache'] = os.path.join(data_folder, 'broken_cache.txt').replace('\\', '/')
+            cache_files['baseline_cache'] = os.path.join(data_folder, 'baseline_cache.txt').replace('\\', '/')
+            
+            # Update search parameters
+            search_params = config.get('search_parameters', {})
+            search_params['datalake'] = os.path.join(data_folder, 'lake.json').replace('\\', '/')
+            
+            # Save updated config
+            self.config['projects'][project_name] = config
+            self._save_config()
+        
+        return config
     
     def update_project_config(self, project_name: str, config_data: Dict[str, Any]) -> None:
         """Update configuration for a specific project"""
@@ -294,21 +345,27 @@ class Initialize:
         self.config_parser = ConfigParser(config_path)
         
         # Get project folder - check existing config first, then fall back to calculated path
+        # Always validate that the path exists on the current system
         project_folder = None
         if self.project_name in self.config_parser.config.get('projects', {}):
             existing_config = self.config_parser.config['projects'][self.project_name]
             existing_project_folder = existing_config.get('project_definition', {}).get('project_folder')
-            if existing_project_folder and os.path.exists(existing_project_folder):
-                project_folder = os.path.abspath(existing_project_folder).replace('\\', '/')
+            if existing_project_folder:
+                # Normalize path separators
+                existing_project_folder = existing_project_folder.replace('\\', '/')
+                # Check if path exists on current system
+                if os.path.exists(existing_project_folder):
+                    project_folder = os.path.abspath(existing_project_folder).replace('\\', '/')
         
-        # If no existing project folder found, calculate from parser location
+        # If no existing project folder found or path doesn't exist, calculate from parser location
         if not project_folder:
             project_folder = os.path.abspath(os.path.dirname(os.path.dirname(__file__))).replace('\\', '/')
         
-        # Normalize Windows path format
+        # Normalize Windows path format (only on Windows)
         if plf == "Windows":
             project_in_disk = project_folder[0].upper()
-            project_folder = f"{project_in_disk}:{project_folder.split(':')[1]}"
+            if ':' in project_folder:
+                project_folder = f"{project_in_disk}:{project_folder.split(':')[1]}"
         
         # Determine direction: use passed direction parameter first, then check project name suffix
         if direction is None:

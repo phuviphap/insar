@@ -2064,8 +2064,14 @@ class SLC_Search:
         for result in final_results:
             if not result in lake_data:
                 lake_data.append(result.geojson())
+        
+        # Ensure datalake directory exists before writing
+        datalake_path = self.config["search_parameters"]["datalake"]
+        datalake_dir = os.path.dirname(datalake_path)
+        if datalake_dir and not os.path.exists(datalake_dir):
+            os.makedirs(datalake_dir, exist_ok=True)
                 
-        with open(self.config["search_parameters"]["datalake"], 'w') as file:
+        with open(datalake_path, 'w') as file:
             json.dump(lake_data, file, indent=4)
         
         # Final summary
