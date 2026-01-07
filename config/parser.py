@@ -96,8 +96,18 @@ class ConfigParser:
         else:
             # Sub-project: update normally
             if project_name not in projects:
-                raise KeyError(f"Project '{project_name}' not found in configuration")
-            projects[project_name] = config_data
+                # If project doesn't exist, create it first
+                projects[project_name] = self._create_project_config(project_name)
+            # Merge config_data into existing config (always update paths)
+            existing_config = projects[project_name]
+            for key, value in config_data.items():
+                if isinstance(value, dict) and isinstance(existing_config.get(key), dict):
+                    # Merge dictionaries - always update paths
+                    existing_config[key].update(value)
+                else:
+                    # Replace entire section
+                    existing_config[key] = value
+            projects[project_name] = existing_config
         
         self._save_config()
     
@@ -283,8 +293,19 @@ class Initialize:
                                      'config', 'config.json')
         self.config_parser = ConfigParser(config_path)
         
-        # Get project folder
-        project_folder = os.path.abspath(os.path.dirname(os.path.dirname(__file__))).replace('\\', '/')
+        # Get project folder - check existing config first, then fall back to calculated path
+        project_folder = None
+        if self.project_name in self.config_parser.config.get('projects', {}):
+            existing_config = self.config_parser.config['projects'][self.project_name]
+            existing_project_folder = existing_config.get('project_definition', {}).get('project_folder')
+            if existing_project_folder and os.path.exists(existing_project_folder):
+                project_folder = os.path.abspath(existing_project_folder).replace('\\', '/')
+        
+        # If no existing project folder found, calculate from parser location
+        if not project_folder:
+            project_folder = os.path.abspath(os.path.dirname(os.path.dirname(__file__))).replace('\\', '/')
+        
+        # Normalize Windows path format
         if plf == "Windows":
             project_in_disk = project_folder[0].upper()
             project_folder = f"{project_in_disk}:{project_folder.split(':')[1]}"
@@ -418,27 +439,36 @@ class Initialize:
                     eb.get('lon_max'), eb.get('lat_max')
                 ]
 
+        # Normalize all folder paths to ensure trailing slashes
+        def normalize_path(path: str) -> str:
+            """Normalize path with trailing slash"""
+            path = path.replace('\\', '/')
+            if path and not path.endswith('/'):
+                path = path + '/'
+            return path
+        
+        # Build config_data with normalized paths
         config_data = {
             'project_definition': {
-                'project_folder': project_folder,
-                'graphs_folder': graphs_folder,
-                'log_folder': folders['log_folder'],
-                'data_folder': folders['data_folder'],
-                'master_folder': folders['master_folder'],
-                'master': folders['master_folder'] + os.listdir(folders['master_folder'])[0] + f"/{os.listdir(folders['master_folder'])[0]}_M.dim" if os.listdir(folders['master_folder']) else "",
-                'slaves_folder': folders['slaves_folder'],
-                'coreg_folder': folders['coreg_folder'],
-                'ifg_folder': folders['ifg_folder'],
-                'stamp_folder': folders['stamp_folder'],
-                'config_path': project_folder + '/modules/snap2stamps/bin/project.conf'
+                'project_folder': normalize_path(project_folder).rstrip('/'),
+                'graphs_folder': normalize_path(graphs_folder),
+                'log_folder': normalize_path(folders['log_folder']),
+                'data_folder': normalize_path(folders['data_folder']),
+                'master_folder': normalize_path(folders['master_folder']),
+                'master': normalize_path(folders['master_folder']) + os.listdir(folders['master_folder'])[0] + f"/{os.listdir(folders['master_folder'])[0]}_M.dim" if os.path.exists(folders['master_folder']) and os.listdir(folders['master_folder']) else "",
+                'slaves_folder': normalize_path(folders['slaves_folder']),
+                'coreg_folder': normalize_path(folders['coreg_folder']),
+                'ifg_folder': normalize_path(folders['ifg_folder']),
+                'stamp_folder': normalize_path(folders['stamp_folder']),
+                'config_path': normalize_path(project_folder).rstrip('/') + '/modules/snap2stamps/bin/project.conf'
             },
             'cache_files': {
-                'download_cache': cache_files['download_cache'],
-                'broken_cache': cache_files['broken_cache'],
-                'baseline_cache': cache_files['baseline_cache']
+                'download_cache': cache_files['download_cache'].replace('\\', '/'),
+                'broken_cache': cache_files['broken_cache'].replace('\\', '/'),
+                'baseline_cache': cache_files['baseline_cache'].replace('\\', '/')
             },
             'search_parameters': {
-                'datalake': cache_files['datalake'],
+                'datalake': cache_files['datalake'].replace('\\', '/'),
                 # Set direction: use the determined direction (from parameter or project name suffix)
                 # Never allow direction=null (base projects are not supported - must use _DESC or _ASC suffix)
                 'direction': direction,  # Use the direction variable determined above
