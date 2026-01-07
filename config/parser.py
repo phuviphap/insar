@@ -381,76 +381,6 @@ class Initialize:
             # Normalize direction to uppercase
             direction = direction.upper() if direction else "DESCENDING"
         
-        # Always use direction-specific folders following snap2stamps.py structure:
-        # data/master/DESCENDING, data/master/ASCENDING, data/slaves/DESCENDING, data/slaves/ASCENDING
-        # When direction is specified, use that specific direction folder
-        # When direction is not specified, default to DESCENDING but all direction folders will be created
-        master_folder_path = project_folder + f'/data/master/{direction}/'
-        slaves_folder_path = project_folder + f'/data/slaves/{direction}/'
-        
-        # Always create all direction-specific folders first
-        direction_folders = [
-            project_folder + '/data/master/DESCENDING/',
-            project_folder + '/data/master/ASCENDING/',
-            project_folder + '/data/slaves/DESCENDING/',
-            project_folder + '/data/slaves/ASCENDING/'
-        ]
-        for folder in direction_folders:
-            os.makedirs(folder, exist_ok=True)
-
-        # Define folder structure - always use direction-specific folders
-        folders = {
-            'log_folder': project_folder + f'/logs/',
-            'data_folder': project_folder + '/data/',
-            'master_folder': master_folder_path,
-            'slaves_folder': slaves_folder_path,
-            'coreg_folder': project_folder + f'/process/coreg/',
-            'ifg_folder': project_folder + f'/process/ifg/',
-            'stamp_folder': project_folder + f'/results/',
-            'process_folder': project_folder + '/process/'
-        }
-        
-        # Create remaining folders
-        for folder in folders.values():
-            os.makedirs(folder, exist_ok=True)
-        
-        # Set up file paths
-        graphs_folder = project_folder + '/modules/snap2stamps/graphs/'
-        
-        # Set up cache files
-        cache_files = {
-            'download_cache': project_folder + '/data/download_cache.txt',
-            'broken_cache': project_folder + '/data/broken_cache.txt',
-            'baseline_cache': project_folder + f'/data/baseline_cache.txt',
-            'datalake': project_folder + '/data/lake.json'
-        }
-        
-        # Create cache files if they don't exist
-        for file_path in cache_files.values():
-            if not os.path.exists(file_path):
-                with open(file_path, 'w') as f:
-                    if file_path.endswith('.json'):
-                        json.dump([], f, indent=4)
-                    f.close()
-        
-        # Set up system resources
-        n_cores = round(os.cpu_count() * 0.8)
-        total_ram = round(psutil.virtual_memory().total / (1024 ** 3) * 0.8)
-        
-        # Set up GPT path based on platform
-        if plf == "Windows":
-            gpt = "C:/Program Files/snap/bin/gpt.exe"
-        elif plf == "Linux":
-            ubuntu_version = distro.version()
-            if ubuntu_version.startswith("18."):
-                gpt = os.path.split(os.path.abspath(__file__))[0].split('insar')[0] + 'snap/bin/gpt'
-            elif not os.path.exists("/usr/local/snap/bin/gpt"):
-                username = subprocess.check_output(["whoami"]).decode('utf-8').strip()
-                gpt = f"/home/{username}/snap/bin/gpt"
-                print(f"GPT path: {gpt}")
-            else:
-                gpt = "/usr/local/snap/bin/gpt"
-        
         # Check if this is a base project name (no _DESC or _ASC suffix)
         is_base_project = not self.project_name.endswith("_DESC") and not self.project_name.endswith("_ASC")
         
@@ -483,7 +413,7 @@ class Initialize:
             # Return early - sub-projects are created, no need to create base project
             return
         
-        # Update configuration for sub-project
+        # Update configuration for sub-project FIRST (before creating folders/files)
         # If project exists and bbox is empty, reuse current bbox
         current_bbox = self.bbox
         if self.project_name in self.config_parser.config.get('projects', {}):
@@ -495,7 +425,25 @@ class Initialize:
                     eb.get('lon_min'), eb.get('lat_min'),
                     eb.get('lon_max'), eb.get('lat_max')
                 ]
-
+        
+        # Set up system resources
+        n_cores = round(os.cpu_count() * 0.8)
+        total_ram = round(psutil.virtual_memory().total / (1024 ** 3) * 0.8)
+        
+        # Set up GPT path based on platform
+        if plf == "Windows":
+            gpt = "C:/Program Files/snap/bin/gpt.exe"
+        elif plf == "Linux":
+            ubuntu_version = distro.version()
+            if ubuntu_version.startswith("18."):
+                gpt = os.path.split(os.path.abspath(__file__))[0].split('insar')[0] + 'snap/bin/gpt'
+            elif not os.path.exists("/usr/local/snap/bin/gpt"):
+                username = subprocess.check_output(["whoami"]).decode('utf-8').strip()
+                gpt = f"/home/{username}/snap/bin/gpt"
+                print(f"GPT path: {gpt}")
+            else:
+                gpt = "/usr/local/snap/bin/gpt"
+        
         # Normalize all folder paths to ensure trailing slashes
         def normalize_path(path: str) -> str:
             """Normalize path with trailing slash"""
@@ -503,6 +451,43 @@ class Initialize:
             if path and not path.endswith('/'):
                 path = path + '/'
             return path
+        
+        # Define folder structure - always use direction-specific folders
+        master_folder_path = project_folder + f'/data/master/{direction}/'
+        slaves_folder_path = project_folder + f'/data/slaves/{direction}/'
+        graphs_folder = project_folder + '/modules/snap2stamps/graphs/'
+        
+        folders = {
+            'log_folder': project_folder + f'/logs/',
+            'data_folder': project_folder + '/data/',
+            'master_folder': master_folder_path,
+            'slaves_folder': slaves_folder_path,
+            'coreg_folder': project_folder + f'/process/coreg/',
+            'ifg_folder': project_folder + f'/process/ifg/',
+            'stamp_folder': project_folder + f'/results/',
+            'process_folder': project_folder + '/process/'
+        }
+        
+        # Set up cache files
+        cache_files = {
+            'download_cache': project_folder + '/data/download_cache.txt',
+            'broken_cache': project_folder + '/data/broken_cache.txt',
+            'baseline_cache': project_folder + f'/data/baseline_cache.txt',
+            'datalake': project_folder + '/data/lake.json'
+        }
+        
+        # Check for existing master in master folder (if it exists)
+        existing_master = ""
+        existing_old_master = ""
+        if os.path.exists(folders['master_folder']) and os.listdir(folders['master_folder']):
+            master_date = os.listdir(folders['master_folder'])[0]
+            existing_master = normalize_path(folders['master_folder']) + master_date + f"/{master_date}_M.dim"
+            existing_old_master = master_date
+        
+        # Check for existing current_result
+        existing_current_result = ""
+        if os.path.exists(folders['stamp_folder']):
+            existing_current_result = self._get_highest_version_folder(folders['stamp_folder'])
         
         # Build config_data with normalized paths
         config_data = {
@@ -512,7 +497,7 @@ class Initialize:
                 'log_folder': normalize_path(folders['log_folder']),
                 'data_folder': normalize_path(folders['data_folder']),
                 'master_folder': normalize_path(folders['master_folder']),
-                'master': normalize_path(folders['master_folder']) + os.listdir(folders['master_folder'])[0] + f"/{os.listdir(folders['master_folder'])[0]}_M.dim" if os.path.exists(folders['master_folder']) and os.listdir(folders['master_folder']) else "",
+                'master': existing_master,
                 'slaves_folder': normalize_path(folders['slaves_folder']),
                 'coreg_folder': normalize_path(folders['coreg_folder']),
                 'ifg_folder': normalize_path(folders['ifg_folder']),
@@ -538,14 +523,14 @@ class Initialize:
                 'iw1': self.sub_swath if self.sub_swath != None else '',  # Will be auto-detected from BBOX during burst detection
                 'first_burst': 5,  # Default value from conf files
                 'last_burst': 5,  # Default value from conf files
-                'old_master': os.listdir(folders['master_folder'])[0] if os.listdir(folders['master_folder']) else '',  # Will be set when master is selected
+                'old_master': existing_old_master,  # Will be set when master is selected
                 'max_perp': self.max_perp or 150.0,  # Default from conf files
                 'da_threshold': 0.4,  # Default from conf files
                 'reest_flag': 1,  # Default from conf files
                 # current_result will be set during export step
                 # If folders exist, find the one with highest version number (same logic as export)
                 # Otherwise leave it empty for export to set
-                'current_result': self._get_highest_version_folder(folders['stamp_folder']),  # Will be updated during export step
+                'current_result': existing_current_result,  # Will be updated during export step
                 'ministack': self.stack_size or 5,  # Default from conf files
                 'unified': self.unified_flag or 0,  # Default from conf files
                 'ptype': self.ptype,
@@ -575,8 +560,35 @@ class Initialize:
             }
         }
         
-        # Update JSON config
+        # Update JSON config FIRST - before creating folders/files
         self.config_parser.update_project_config(self.project_name, config_data)
+        
+        # Now create folders and files based on the updated config
+        # Always create all direction-specific folders first
+        direction_folders = [
+            project_folder + '/data/master/DESCENDING/',
+            project_folder + '/data/master/ASCENDING/',
+            project_folder + '/data/slaves/DESCENDING/',
+            project_folder + '/data/slaves/ASCENDING/'
+        ]
+        for folder in direction_folders:
+            os.makedirs(folder, exist_ok=True)
+        
+        # Create remaining folders
+        for folder in folders.values():
+            os.makedirs(folder, exist_ok=True)
+        
+        # Create cache files if they don't exist
+        for file_path in cache_files.values():
+            if not os.path.exists(file_path):
+                # Ensure directory exists
+                file_dir = os.path.dirname(file_path)
+                if file_dir and not os.path.exists(file_dir):
+                    os.makedirs(file_dir, exist_ok=True)
+                with open(file_path, 'w') as f:
+                    if file_path.endswith('.json'):
+                        json.dump([], f, indent=4)
+                    f.close()
     
     def _get_highest_version_folder(self, stamp_folder: str) -> str:
         """Get the folder with the highest version number from stamp_folder.
