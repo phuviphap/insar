@@ -184,8 +184,19 @@ class Parms:
         
     def save(self):
         """Save parameters to file"""
-        os.makedirs(Path(self.work_dir) / 'process', exist_ok=True)
-        parmfile = Path(self.work_dir) / 'process/parms.json'
+        # Ensure work_dir is a Path object and normalize it
+        work_dir_path = Path(self.work_dir)
+        
+        # Check if work_dir points to a 'raw' folder - if so, use parent
+        if work_dir_path.name == 'raw':
+            work_dir_path = work_dir_path.parent
+        
+        # Ensure work_dir doesn't point to a 'process' folder - if so, use parent
+        if work_dir_path.name == 'process':
+            work_dir_path = work_dir_path.parent
+        
+        os.makedirs(work_dir_path / 'process', exist_ok=True)
+        parmfile = work_dir_path / 'process/parms.json'
         
         try:
             # Convert datetime to string for JSON serialization
@@ -194,6 +205,9 @@ class Parms:
             
             with open(parmfile, 'w') as f:
                 json.dump(parms_dict, f, indent=4)
+            
+            # Debug: print where parms.json is being saved
+            print(f"   -> Saved parms.json to: {parmfile}")
                 
             # Log new parameters
             for key, value in self.parms.items():

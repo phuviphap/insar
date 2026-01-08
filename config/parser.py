@@ -27,6 +27,10 @@ class ConfigParser:
         except json.JSONDecodeError:
             raise ValueError(f"Invalid JSON format in configuration file {self.config_path}")
     
+    def reload_config(self) -> None:
+        """Reload configuration from JSON file to get latest values"""
+        self.config = self._load_config()
+    
     def get_project_config(self, project_name: str) -> Dict[str, Any]:
         """Get configuration for a specific project"""
         projects = self.config.setdefault('projects', {})

@@ -478,15 +478,22 @@ class StaMPSStep:
 
         rotm = np.array([[np.cos(theta), np.sin(theta)], 
                         [-np.sin(theta), np.cos(theta)]])
-        xy = xy.T
-        xynew = rotm @ xy
-        xynew = xynew.T
+        xy_T = xy.T  # Transpose for matrix multiplication: (2, n_ps)
+        xynew_T = rotm @ xy_T  # Result: (2, n_ps)
+        xynew = xynew_T.T  # Transpose back: (n_ps, 2)
 
         # Check if rotation improves alignment
-        if (np.max(xynew[0, :]) - np.min(xynew[0, :]) < np.max(xy[0, :]) - np.min(xy[0, :]) and
-            np.max(xynew[1, :]) - np.min(xynew[1, :]) < np.max(xy[1, :]) - np.min(xy[1, :])):
+        # Compare ranges: rotated should have smaller range in both x and y
+        # xy is (n_ps, 2), xynew is (n_ps, 2)
+        xy_range_x = np.max(xy[:, 0]) - np.min(xy[:, 0])
+        xy_range_y = np.max(xy[:, 1]) - np.min(xy[:, 1])
+        xynew_range_x = np.max(xynew[:, 0]) - np.min(xynew[:, 0])
+        xynew_range_y = np.max(xynew[:, 1]) - np.min(xynew[:, 1])
+        
+        if xynew_range_x < xy_range_x and xynew_range_y < xy_range_y:
             xy = xynew
             print(f"   -> Rotating by {theta * 180 / np.pi} degrees")
+            
 
         # Convert to single precision and transpose
         xy = np.array(xy, dtype=np.float32)
@@ -8242,56 +8249,73 @@ def run_normal(project_name=None):
         
         print(f"-> Resuming from step {start_from_step}, will continue through all remaining steps")
     
-    # Run steps 1-5 (PART1) - run if start_from_step <= target step
-    if start_from_step <= 1:
-        stamps_step.run(1, 1)  # Step 1
-    if start_from_step <= 2:
-        stamps_step.run(2, 2)  # Step 2
-    if start_from_step <= 3:
-        stamps_step.run(3, 3, plot_flag=False)  # Step 3
-    if start_from_step <= 4:
-        stamps_step.run(4, 4)  # Step 4
-    if start_from_step <= 5:
-        stamps_step.run(5, 5, False)  # Step 5
-    
-    # Check if first pass (without tropo) is already complete
-    first_pass_complete = False
-    if start_from_step <= 7:
-        first_patch = patch_dirs[0] if patch_dirs else None
-        if first_patch:
-            psver = stamps_step.psver
-            step7_scla = os.path.join(current_result, first_patch, f'step7/scla{psver}.mat')
-            step7_scla_sb = os.path.join(current_result, first_patch, f'step7/scla_sb{psver}.mat')
-            first_pass_complete = os.path.exists(step7_scla) or os.path.exists(step7_scla_sb)
-    
-    # Run steps 6-7 (PART2) - first pass without tropo
-    # Run if: resuming from first pass AND first pass is not complete
-    if start_from_step <= 6 and resume_from_first_pass and not first_pass_complete:
-        parms.set('subtr_tropo', 'n')
-        stamps_step.run(6, 6, True, aps_flag=True)  # Step 6 (first pass)
-    if start_from_step <= 7 and resume_from_first_pass and not first_pass_complete:
-        parms.set('subtr_tropo', 'n')
-        stamps_step.run(7, 7, False)  # Step 7 (first pass)
-    
-    # After first pass completes, check again if it's complete before running second pass
-    if resume_from_first_pass and not first_pass_complete:
-        # Re-check if first pass is now complete
-        first_patch = patch_dirs[0] if patch_dirs else None
-        if first_patch:
-            psver = stamps_step.psver
-            step7_scla = os.path.join(current_result, first_patch, f'step7/scla{psver}.mat')
-            step7_scla_sb = os.path.join(current_result, first_patch, f'step7/scla_sb{psver}.mat')
-            first_pass_complete = os.path.exists(step7_scla) or os.path.exists(step7_scla_sb)
-    
-    # Run steps 6-7 (PART2) - second pass with tropo
-    # Run if: resuming from second pass OR (resuming from first pass and it's now complete) OR (first pass was already complete)
-    if start_from_step <= 6 and (resume_from_second_pass or (resume_from_first_pass and first_pass_complete) or (first_pass_complete and not resume_from_first_pass)):
-        parms.set('subtr_tropo', 'y')
-        stamps_step.run(6, 6, True)  # Step 6 (second pass)
-    if start_from_step <= 7 and (resume_from_second_pass or (resume_from_first_pass and first_pass_complete) or (first_pass_complete and not resume_from_first_pass)):
-        parms.set('subtr_tropo', 'y')
-        stamps_step.run(7, 7, True)  # Step 7 (second pass)
-    # stamps_step.run(8, 8, True)  # Step 8 if needed
+    try:
+        # Run steps 1-5 (PART1) - run if start_from_step <= target step
+        if start_from_step <= 1:
+            print("-> Running Step 1...")
+            stamps_step.run(1, 1)  # Step 1
+        if start_from_step <= 2:
+            print("-> Running Step 2...")
+            stamps_step.run(2, 2)  # Step 2
+        if start_from_step <= 3:
+            print("-> Running Step 3...")
+            stamps_step.run(3, 3, plot_flag=False)  # Step 3
+        if start_from_step <= 4:
+            print("-> Running Step 4...")
+            stamps_step.run(4, 4)  # Step 4
+        if start_from_step <= 5:
+            print("-> Running Step 5...")
+            stamps_step.run(5, 5, False)  # Step 5
+        
+        # Check if first pass (without tropo) is already complete
+        first_pass_complete = False
+        if start_from_step <= 7:
+            first_patch = patch_dirs[0] if patch_dirs else None
+            if first_patch:
+                psver = stamps_step.psver
+                step7_scla = os.path.join(current_result, first_patch, f'step7/scla{psver}.mat')
+                step7_scla_sb = os.path.join(current_result, first_patch, f'step7/scla_sb{psver}.mat')
+                first_pass_complete = os.path.exists(step7_scla) or os.path.exists(step7_scla_sb)
+        
+        # Run steps 6-7 (PART2) - first pass without tropo
+        # Run if: resuming from first pass AND first pass is not complete
+        if start_from_step <= 6 and resume_from_first_pass and not first_pass_complete:
+            print("-> Running Step 6 (first pass, without tropo)...")
+            parms.set('subtr_tropo', 'n')
+            stamps_step.run(6, 6, True, aps_flag=True)  # Step 6 (first pass)
+        if start_from_step <= 7 and resume_from_first_pass and not first_pass_complete:
+            print("-> Running Step 7 (first pass, without tropo)...")
+            parms.set('subtr_tropo', 'n')
+            stamps_step.run(7, 7, False)  # Step 7 (first pass)
+        
+        # After first pass completes, check again if it's complete before running second pass
+        if resume_from_first_pass and not first_pass_complete:
+            # Re-check if first pass is now complete
+            first_patch = patch_dirs[0] if patch_dirs else None
+            if first_patch:
+                psver = stamps_step.psver
+                step7_scla = os.path.join(current_result, first_patch, f'step7/scla{psver}.mat')
+                step7_scla_sb = os.path.join(current_result, first_patch, f'step7/scla_sb{psver}.mat')
+                first_pass_complete = os.path.exists(step7_scla) or os.path.exists(step7_scla_sb)
+        
+        # Run steps 6-7 (PART2) - second pass with tropo
+        # Run if: resuming from second pass OR (resuming from first pass and it's now complete) OR (first pass was already complete)
+        if start_from_step <= 6 and (resume_from_second_pass or (resume_from_first_pass and first_pass_complete) or (first_pass_complete and not resume_from_first_pass)):
+            print("-> Running Step 6 (second pass, with tropo)...")
+            parms.set('subtr_tropo', 'y')
+            stamps_step.run(6, 6, True)  # Step 6 (second pass)
+        if start_from_step <= 7 and (resume_from_second_pass or (resume_from_first_pass and first_pass_complete) or (first_pass_complete and not resume_from_first_pass)):
+            print("-> Running Step 7 (second pass, with tropo)...")
+            parms.set('subtr_tropo', 'y')
+            stamps_step.run(7, 7, True)  # Step 7 (second pass)
+        # stamps_step.run(8, 8, True)  # Step 8 if needed
+        
+        print("-> StaMPS flow completed successfully")
+    except Exception as e:
+        import traceback
+        print(f"-> ERROR: StaMPS flow failed: {e}")
+        print(f"-> Traceback: {traceback.format_exc()}")
+        raise  # Re-raise to ensure error is visible
 
 if __name__ == "__main__":
     run_normal()

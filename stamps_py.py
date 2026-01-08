@@ -854,6 +854,7 @@ class StaMPSEXE:
         xy = xy[mask]
         lonlat = lonlat[mask]
         lonlat_err = self.lonlat_err[mask]
+        print(lonlat_err)
         hgt = hgt[mask]
         dem_err = self.dem_err[mask]
         coh_ps = coh_ps[mask]
@@ -1123,41 +1124,58 @@ class StaMPSEXE:
 
             # Export CSV data and Shapefiles for this result folder
             print(f'-> Exporting CSV data and Shapefiles for {os.path.dirname(result_folder)}...')
-            # try:
-            patch_paths = [os.path.join(os.path.dirname(result_folder), "process", f)
-                            for f in os.listdir(os.path.join(os.path.dirname(result_folder), "process"))
-                            if f.startswith('PATCH_')]
-            patch_identifier = [f for f in os.listdir(os.path.join(os.path.dirname(result_folder), "process"))
+            try:
+                patch_paths = [os.path.join(os.path.dirname(result_folder), "process", f)
+                                for f in os.listdir(os.path.join(os.path.dirname(result_folder), "process"))
                                 if f.startswith('PATCH_')]
+                patch_identifier = [f for f in os.listdir(os.path.join(os.path.dirname(result_folder), "process"))
+                                    if f.startswith('PATCH_')]
 
-            for path, identity in zip(patch_paths, patch_identifier):
-                # Extract the main folder path for consistent naming
-                main_folder_path = os.path.dirname(result_folder)
-                main_folder_name = os.path.basename(main_folder_path)
-
-                # Create output folder inside main result folder
-                output_folder = os.path.join(main_folder_path, "output")
-                os.makedirs(output_folder, exist_ok=True)
-
-                csv_filename = os.path.join(output_folder, f"{main_folder_name}_{identity}_cr.csv")
-                shp_filename = os.path.join(output_folder, f"{main_folder_name}_{identity}.shp")
-                
-                # Check if CSV already exists - skip export if it does
-                if os.path.exists(csv_filename):
-                    print(f"   -> CSV file already exists: {os.path.basename(csv_filename)}, skipping export...")
-                    self.csv_files.append(csv_filename)
+                if not patch_paths or not patch_identifier:
+                    print(f"   -> Warning: No PATCH folders found in {os.path.dirname(result_folder)}/process")
                     continue
-                
-                # Export only if CSV doesn't exist
-                self.csv_files.append(csv_filename)
-                self.ps_dem_err(identity)
-                self.ps_lonlat_err(identity)
-                self.ps_export_gis(csv_filename, shp_filename, [], [], 'ortho', identity)
 
-            print(f"-> CSV and Shapefile export completed for {os.path.dirname(result_folder)}")
+                for path, identity in zip(patch_paths, patch_identifier):
+                    try:
+                        # Extract the main folder path for consistent naming
+                        main_folder_path = os.path.dirname(result_folder)
+                        main_folder_name = os.path.basename(main_folder_path)
 
-            # except Exception as e:
-                # print(f"-> Error exporting CSV/Shapefiles for {os.path.dirname(result_folder)}: {e}")
+                        # Create output folder inside main result folder
+                        output_folder = os.path.join(main_folder_path, "output")
+                        os.makedirs(output_folder, exist_ok=True)
+
+                        csv_filename = os.path.join(output_folder, f"{main_folder_name}_{identity}_cr.csv")
+                        shp_filename = os.path.join(output_folder, f"{main_folder_name}_{identity}.shp")
+                        
+                        # Check if CSV already exists - skip export if it does
+                        if os.path.exists(csv_filename):
+                            print(f"   -> CSV file already exists: {os.path.basename(csv_filename)}, skipping export...")
+                            self.csv_files.append(csv_filename)
+                            continue
+                        
+                        # Export only if CSV doesn't exist
+                        print(f"   -> Exporting CSV for {identity}...")
+                        self.csv_files.append(csv_filename)
+                        self.ps_dem_err(identity)
+                        self.ps_lonlat_err(identity)
+                        self.ps_export_gis(csv_filename, shp_filename, None, None, 'ortho', identity)
+                        print(f"   -> Successfully exported CSV for {identity}")
+                    except Exception as e:
+                        import traceback
+                        print(f"   -> Error exporting CSV for {identity}: {e}")
+                        print(f"   -> Traceback: {traceback.format_exc()}")
+                        # Continue with next patch instead of failing completely
+                        continue
+
+                print(f"-> CSV and Shapefile export completed for {os.path.dirname(result_folder)}")
+
+            except Exception as e:
+                import traceback
+                print(f"-> Error exporting CSV/Shapefiles for {os.path.dirname(result_folder)}: {e}")
+                print(f"-> Traceback: {traceback.format_exc()}")
+                # Don't continue - let the error propagate so it's visible
+                raise
 
         return self.csv_files
 

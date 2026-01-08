@@ -6,6 +6,7 @@ import sys
 import time
 import warnings
 import xml.etree.ElementTree as ET
+import json
 
 import numpy as np
 import rasterio
@@ -31,7 +32,48 @@ class CoregIFG:
         self.config = self.config_parser.get_project_config(self.project_name)
         self.bar_message = '\n#####################################################################\n'
 
-        self.polygon = f"POLYGON (({self.config['aoi_bbox']['lon_min']} {self.config['aoi_bbox']['lat_min']},{self.config['aoi_bbox']['lon_max']} {self.config['aoi_bbox']['lat_min']},{self.config['aoi_bbox']['lon_max']} {self.config['aoi_bbox']['lat_max']},{self.config['aoi_bbox']['lon_min']} {self.config['aoi_bbox']['lat_max']},{self.config['aoi_bbox']['lon_min']} {self.config['aoi_bbox']['lat_min']}))"
+        # Get BBOX: prioritize in.json, then use project config
+        # For dual direction mode, use the same BBOX for both DESCENDING and ASCENDING
+        bbox = None
+        
+        # First, try to get BBOX from in.json
+        in_json_path = os.path.join(project_path, "in.json")
+        if os.path.exists(in_json_path):
+            try:
+                with open(in_json_path, 'r') as f:
+                    in_config = json.load(f)
+                    if 'BBOX' in in_config and in_config['BBOX']:
+                        bbox_from_json = in_config['BBOX']
+                        if isinstance(bbox_from_json, list) and len(bbox_from_json) == 4:
+                            if all(x is not None for x in bbox_from_json):
+                                # Convert from [lon_min, lat_min, lon_max, lat_max] to dict format
+                                bbox = {
+                                    'lon_min': bbox_from_json[0],
+                                    'lat_min': bbox_from_json[1],
+                                    'lon_max': bbox_from_json[2],
+                                    'lat_max': bbox_from_json[3]
+                                }
+            except (FileNotFoundError, json.JSONDecodeError, KeyError):
+                pass
+        
+        # If BBOX not in in.json, get from project config
+        if not bbox:
+            if not self.project_name.endswith("_DESC") and not self.project_name.endswith("_ASC"):
+                # Base project: use DESCENDING config's BBOX for both directions
+                try:
+                    desc_config = self.config_parser.get_project_config(f"{self.project_name}_DESC")
+                    bbox = desc_config.get('aoi_bbox', self.config.get('aoi_bbox', {}))
+                except:
+                    bbox = self.config.get('aoi_bbox', {})
+            else:
+                # Sub-project: use its own BBOX
+                bbox = self.config.get('aoi_bbox', {})
+        
+        # Ensure BBOX values exist
+        if not bbox or 'lon_min' not in bbox:
+            raise ValueError(f"BBOX not found in in.json or config for project {self.project_name}")
+        
+        self.polygon = f"POLYGON (({bbox['lon_min']} {bbox['lat_min']},{bbox['lon_max']} {bbox['lat_min']},{bbox['lon_max']} {bbox['lat_max']},{bbox['lon_min']} {bbox['lat_max']},{bbox['lon_min']} {bbox['lat_min']}))"
 
         self.outlog = self.config["project_definition"]["log_folder"] + 'coreg_ifg_proc_stdout.log'
         self.graphxml = self.config["project_definition"]["graphs_folder"] + 'coreg_ifg_computation_subset.xml'

@@ -1016,6 +1016,26 @@ class StaMPSExporter:
         if hasattr(self, 'main_result_folder'):
             delattr(self, 'main_result_folder')
         
+        # Get the correct config for this direction
+        # In dual-direction mode, use direction-specific sub-project config
+        if hasattr(self, 'direction') and self.direction:
+            if not self.project_name.endswith("_DESC") and not self.project_name.endswith("_ASC"):
+                # Base project: get direction-specific sub-project config
+                if self.direction == "DESCENDING":
+                    direction_project_name = f"{self.project_name}_DESC"
+                elif self.direction == "ASCENDING":
+                    direction_project_name = f"{self.project_name}_ASC"
+                else:
+                    direction_project_name = self.project_name
+                # Reload config for this specific direction
+                self.config = self.config_parser.get_project_config(direction_project_name)
+            else:
+                # Already a sub-project, use current config
+                self.config = self.config_parser.get_project_config(self.project_name)
+        else:
+            # No direction set, use current config
+            self.config = self.config_parser.get_project_config(self.project_name)
+        
         # If processing ASCENDING in dual mode, ensure we can see DESCENDING's folder
         # by refreshing the folder list
         if hasattr(self, 'direction') and self.direction == "ASCENDING":
@@ -1053,13 +1073,23 @@ class StaMPSExporter:
                 self.out_file.write(f"-> Warning: in.json not found at {in_json_path}\n")
             
             # Update project config processing_parameters
+            # Determine the correct project name to update (direction-specific in dual mode)
+            project_name_to_update = self.project_name
+            if hasattr(self, 'direction') and self.direction:
+                if not self.project_name.endswith("_DESC") and not self.project_name.endswith("_ASC"):
+                    # Base project: use direction-specific sub-project name
+                    if self.direction == "DESCENDING":
+                        project_name_to_update = f"{self.project_name}_DESC"
+                    elif self.direction == "ASCENDING":
+                        project_name_to_update = f"{self.project_name}_ASC"
+            
             try:
                 if 'processing_parameters' not in self.config:
                     self.config['processing_parameters'] = {}
                 self.config['processing_parameters']['max_topo_err'] = max_topo_err
-                self.config_parser.update_project_config(self.project_name, self.config)
-                print(f"-> Updated max_topo_err in project config (processing_parameters): {max_topo_err:.4f}")
-                self.out_file.write(f"-> Updated max_topo_err in project config (processing_parameters): {max_topo_err:.4f}\n")
+                self.config_parser.update_project_config(project_name_to_update, self.config)
+                print(f"-> Updated max_topo_err in {project_name_to_update} config (processing_parameters): {max_topo_err:.4f}")
+                self.out_file.write(f"-> Updated max_topo_err in {project_name_to_update} config (processing_parameters): {max_topo_err:.4f}\n")
             except Exception as e:
                 print(f"-> Warning: Failed to update project config: {e}")
                 self.out_file.write(f"-> Warning: Failed to update project config: {e}\n")
