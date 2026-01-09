@@ -167,6 +167,9 @@ class ConfigParser:
                     new_master = os.path.join(project_def['master_folder'], date_part, f"{date_part}_M.dim").replace('\\', '/')
                     project_def['master'] = new_master
         
+        # Scan result folders and update current_result based on orbit.txt and version numbers
+        self._scan_and_update_result_folders(project_name, project_def, config)
+        
         # Update cache files
         cache_files = config.get('cache_files', {})
         cache_files['download_cache'] = os.path.join(data_folder, 'download_cache.txt').replace('\\', '/')
@@ -266,6 +269,84 @@ class ConfigParser:
         """Save configuration to JSON file"""
         with open(self.config_path, 'w') as f:
             json.dump(self.config, f, indent=2)
+    
+    def _scan_and_update_result_folders(self, project_name: str, project_def: Dict[str, Any], config: Dict[str, Any]) -> None:
+        """Scan result folders to detect DESCENDING/ASCENDING based on orbit.txt and update current_result.
+        DESCENDING gets largest odd version number, ASCENDING gets largest even version number."""
+        stamp_folder = project_def.get('stamp_folder', '')
+        if not stamp_folder or not os.path.exists(stamp_folder):
+            return
+        
+        # Determine if this is DESCENDING or ASCENDING project
+        is_desc = project_name.endswith("_DESC")
+        is_asc = project_name.endswith("_ASC")
+        
+        if not is_desc and not is_asc:
+            # Base project - scan for both directions
+            return
+        
+        # Scan all result folders
+        result_folders = {}
+        try:
+            for folder_name in os.listdir(stamp_folder):
+                folder_path = os.path.join(stamp_folder, folder_name)
+                if not os.path.isdir(folder_path):
+                    continue
+                
+                # Check if it matches INSAR_*_*_v* pattern
+                if not folder_name.startswith("INSAR_") or "_v" not in folder_name:
+                    continue
+                
+                # Extract version number
+                try:
+                    version_str = folder_name.split("_v")[-1]
+                    version_num = int(version_str)
+                except (ValueError, IndexError):
+                    continue
+                
+                # Check for orbit.txt in input folder
+                orbit_file = os.path.join(folder_path, "input", "orbit.txt")
+                folder_direction = None
+                if os.path.exists(orbit_file):
+                    try:
+                        with open(orbit_file, 'r') as f:
+                            orbit_content = f.read().strip().upper()
+                            if "DESCENDING" in orbit_content:
+                                folder_direction = "DESCENDING"
+                            elif "ASCENDING" in orbit_content:
+                                folder_direction = "ASCENDING"
+                    except:
+                        pass
+                
+                # Store folder info
+                if folder_direction:
+                    if folder_direction not in result_folders:
+                        result_folders[folder_direction] = []
+                    result_folders[folder_direction].append((version_num, folder_path))
+        except Exception as e:
+            print(f"-> Warning: Error scanning result folders: {e}")
+            return
+        
+        # Update current_result based on direction and version number
+        processing_params = config.get('processing_parameters', {})
+        
+        if is_desc:
+            # DESCENDING: find largest odd version number
+            desc_folders = result_folders.get("DESCENDING", [])
+            odd_versions = [(v, p) for v, p in desc_folders if v % 2 == 1]
+            if odd_versions:
+                largest_odd = max(odd_versions, key=lambda x: x[0])
+                processing_params['current_result'] = largest_odd[1].replace('\\', '/')
+        elif is_asc:
+            # ASCENDING: find largest even version number
+            asc_folders = result_folders.get("ASCENDING", [])
+            even_versions = [(v, p) for v, p in asc_folders if v % 2 == 0]
+            if even_versions:
+                largest_even = max(even_versions, key=lambda x: x[0])
+                processing_params['current_result'] = largest_even[1].replace('\\', '/')
+        
+        # Update processing_parameters back to config
+        config['processing_parameters'] = processing_params
 
     def _create_project_config(self, project_name: str) -> Dict[str, Any]:
         """
@@ -332,15 +413,9 @@ class ConfigParser:
             'config_path': normalize(f"{base_dir}/modules/snap2stamps/bin/project.conf")
         })
         
-        # Always create all direction-specific folders
-        direction_folders = [
-            normalize(f"{base_dir}/data/master/DESCENDING/"),
-            normalize(f"{base_dir}/data/master/ASCENDING/"),
-            normalize(f"{base_dir}/data/slaves/DESCENDING/"),
-            normalize(f"{base_dir}/data/slaves/ASCENDING/")
-        ]
-        for folder in direction_folders:
-            os.makedirs(folder, exist_ok=True)
+        # Don't create folders here - folders should only be created by Initialize class
+        # Creating folders here can cause issues if called during config access
+        # Folders will be created properly when Initialize.__init__ is called
 
         # Cache files
         ensure_section('cache_files', {
@@ -478,7 +553,7 @@ class Initialize:
             except (FileNotFoundError, json.JSONDecodeError, KeyError):
                 pass  # Use provided frame or default
         
-        # Get project folder - check existing config first, then fall back to calculated path
+        # Get project folder - check existing config first, then use config parser's project_path
         # Always validate that the path exists on the current system
         project_folder = None
         if self.project_name in self.config_parser.config.get('projects', {}):
@@ -491,9 +566,10 @@ class Initialize:
                 if os.path.exists(existing_project_folder):
                     project_folder = os.path.abspath(existing_project_folder).replace('\\', '/')
         
-        # If no existing project folder found or path doesn't exist, calculate from parser location
+        # If no existing project folder found or path doesn't exist, use config parser's project_path
+        # This ensures folders are created in the correct project root, not in config folder
         if not project_folder:
-            project_folder = os.path.abspath(os.path.dirname(os.path.dirname(__file__))).replace('\\', '/')
+            project_folder = self.config_parser.project_path.replace('\\', '/')
         
         # Normalize Windows path format (only on Windows)
         if plf == "Windows":
@@ -524,7 +600,7 @@ class Initialize:
             asc_name = f"{self.project_name}_ASC"
             
             # Create both sub-projects
-            print(f"-> Creating dual-direction project: {desc_name} and {asc_name}")
+            # print(f"-> Creating dual-direction project: {desc_name} and {asc_name}")
             
             # Handle frame: can be a single number or list [desc_frame, asc_frame]
             desc_frame = self.frame[0] if isinstance(self.frame, list) and len(self.frame) > 0 else self.frame

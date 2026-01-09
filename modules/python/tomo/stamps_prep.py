@@ -74,6 +74,24 @@ class StampsPrep:
         self.rsc_file = None
 
         os.makedirs(self.work_dir / "input", exist_ok=True)
+        
+        # Determine direction from project_name and write orbit.txt
+        direction = None
+        if project_name.endswith("_DESC"):
+            direction = "DESCENDING"
+        elif project_name.endswith("_ASC"):
+            direction = "ASCENDING"
+        else:
+            # Try to get from config
+            try:
+                direction = self.config.get('search_parameters', {}).get('direction', 'DESCENDING')
+            except:
+                direction = "DESCENDING"  # Default fallback
+        
+        # Write orbit.txt to mark DESCENDING or ASCENDING
+        orbit_file = self.work_dir / "input" / "orbit.txt"
+        with open(orbit_file, 'w') as f:
+            f.write(direction.upper() + "\n")
 
     def find_rsc_file(self):
         """Find the RSC file based on processing type"""
