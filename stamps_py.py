@@ -854,7 +854,6 @@ class StaMPSEXE:
         xy = xy[mask]
         lonlat = lonlat[mask]
         lonlat_err = self.lonlat_err[mask]
-        print(lonlat_err)
         hgt = hgt[mask]
         dem_err = self.dem_err[mask]
         coh_ps = coh_ps[mask]
