@@ -1048,29 +1048,11 @@ class StaMPSExporter:
         # Re-setup logging for this direction
         self._setup_logging()
         
-        # Compute HoA and update max_topo_err in both in.json and project config
+        # Compute HoA and update max_topo_err in project config
         hoa = self._compute_average_hoa()
         max_topo_err = None
         if hoa is not None and hoa > 0:
             max_topo_err = hoa / 4.0
-            
-            # Update in.json (for backward compatibility)
-            in_json_path = os.path.join(project_path, "in.json")
-            if os.path.exists(in_json_path):
-                try:
-                    with open(in_json_path, "r") as f:
-                        in_json = json.load(f)
-                    in_json["max_topo_err"] = max_topo_err
-                    with open(in_json_path, "w") as f:
-                        json.dump(in_json, f, indent=4)
-                    print(f"-> Updated max_topo_err in in.json: {max_topo_err:.4f} (calculated from HoA = {hoa:.2f} m)")
-                    self.out_file.write(f"-> Updated max_topo_err in in.json: {max_topo_err:.4f} (calculated from HoA = {hoa:.2f} m)\n")
-                except Exception as e:
-                    print(f"-> Warning: Failed to update in.json: {e}")
-                    self.out_file.write(f"-> Warning: Failed to update in.json: {e}\n")
-            else:
-                print(f"-> Warning: in.json not found at {in_json_path}")
-                self.out_file.write(f"-> Warning: in.json not found at {in_json_path}\n")
             
             # Update project config processing_parameters
             # Determine the correct project name to update (direction-specific in dual mode)
@@ -1088,8 +1070,8 @@ class StaMPSExporter:
                     self.config['processing_parameters'] = {}
                 self.config['processing_parameters']['max_topo_err'] = max_topo_err
                 self.config_parser.update_project_config(project_name_to_update, self.config)
-                print(f"-> Updated max_topo_err in {project_name_to_update} config (processing_parameters): {max_topo_err:.4f}")
-                self.out_file.write(f"-> Updated max_topo_err in {project_name_to_update} config (processing_parameters): {max_topo_err:.4f}\n")
+                print(f"-> Updated max_topo_err in {project_name_to_update} config (processing_parameters): {max_topo_err:.4f} (calculated from HoA = {hoa:.2f} m)")
+                self.out_file.write(f"-> Updated max_topo_err in {project_name_to_update} config (processing_parameters): {max_topo_err:.4f} (calculated from HoA = {hoa:.2f} m)\n")
             except Exception as e:
                 print(f"-> Warning: Failed to update project config: {e}")
                 self.out_file.write(f"-> Warning: Failed to update project config: {e}\n")

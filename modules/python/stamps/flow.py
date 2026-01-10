@@ -8147,32 +8147,87 @@ def run_normal(project_name=None):
             # Fallback to in.json PROJECT_NAME
             project_name = default_project_name
     
+    # Get project config to access processing_parameters
+    config_parser = ConfigParser(os.path.join(project_path, 'config', 'config.json'))
+    project_config = config_parser.get_project_config(project_name)
+    
     parms = Parms(project_name, project_path)
     parms.initialize()
     parms.load()
-    parms.set('max_topo_err', in_json['max_topo_err'])
+    
+    # Transfer all parameters from in.json to parms.json
+    # Core processing parameters
+    # max_topo_err comes from project config processing_parameters, fallback to in.json
+    max_topo_err = project_config.get('processing_parameters', {}).get('max_topo_err')
+    if max_topo_err is None:
+        max_topo_err = in_json.get('max_topo_err', 20.0)  # Default fallback
+    parms.set('max_topo_err', max_topo_err)
     parms.set('gamma_change_convergence', in_json['gamma_change_convergence'])
     parms.set('filter_grid_size', in_json['filter_grid_size'])
     parms.set('select_method', in_json['select_method'])
     parms.set('percent_rand', in_json['percent_rand'])
     parms.set('quick_est_gamma_flag', in_json['quick_est_gamma_flag'])
-    parms.set('reest_gamma_flag', in_json['reest_gamma_flag'])
+    
+    # Reestimation parameters
+    if 'reest_gamma_flag' in in_json:
+        parms.set('reest_gamma_flag', in_json['reest_gamma_flag'])
+    if 'reest_smoothing_flag' in in_json:
+        parms.set('reest_smoothing_flag', in_json['reest_smoothing_flag'])
+    
+    # Weeding parameters
     parms.set('weed_zero_elevation', in_json['weed_zero_elevation'])
     parms.set('weed_neighbours', in_json['weed_neighbours'])
+    
+    # Merge parameters
     parms.set('merge_resample_size', in_json['merge_resample_size'])
+    
+    # CLAP parameters
+    if 'clap_win' in in_json:
+        parms.set('clap_win', in_json['clap_win'])
+    if 'clap_low_pass_wavelength' in in_json:
+        parms.set('clap_low_pass_wavelength', in_json['clap_low_pass_wavelength'])
+    if 'clap_alpha' in in_json:
+        parms.set('clap_alpha', in_json['clap_alpha'])
+    if 'clap_beta' in in_json:
+        parms.set('clap_beta', in_json['clap_beta'])
+    
+    # Unwrapping parameters
     parms.set('unwrap_method', in_json['unwrap_method'])
-    parms.set('unwrap_prefilter_flag', in_json['unwrap_prefilter_flag'])
-    parms.set('unwrap_lowfilt_flag', in_json['unwrap_lowfilt_flag'])
+    # goldfilt_flag and unwrap_prefilter_flag are the same - use goldfilt_flag if available
+    if 'goldfilt_flag' in in_json:
+        # Convert boolean to 'y'/'n' format
+        parms.set('unwrap_prefilter_flag', 'y' if in_json['goldfilt_flag'] else 'n')
+    elif 'unwrap_prefilter_flag' in in_json:
+        parms.set('unwrap_prefilter_flag', in_json['unwrap_prefilter_flag'])
+    if 'unwrap_lowfilt_flag' in in_json:
+        parms.set('unwrap_lowfilt_flag', in_json['unwrap_lowfilt_flag'])
     parms.set('unwrap_grid_size', in_json['unwrap_grid_size'])
     parms.set('unwrap_time_win', in_json['unwrap_time_win'])
     parms.set('unwrap_gold_n_win', in_json['unwrap_gold_n_win'])
     parms.set('unwrap_spatial_cost_func_flag', "n")
+    if 'unwrap_patch_phase' in in_json:
+        parms.set('unwrap_patch_phase', in_json['unwrap_patch_phase'])
+    if 'unwrap_strategy' in in_json:
+        parms.set('unwrap_strategy', in_json['unwrap_strategy'])
+    if 'unwrap_snaphu' in in_json:
+        # Convert boolean to 'y'/'n' format
+        parms.set('unwrap_snaphu', 'y' if in_json['unwrap_snaphu'] else 'n')
+    
     # Temporal IRLS smoothing options (mandatory for IRLS unwrapping)
     parms.set('temporal_irls_lambda', in_json.get('temporal_irls_lambda', 1.0))
     parms.set('temporal_irls_max_iter', int(in_json.get('temporal_irls_max_iter', 10)))
     parms.set('temporal_irls_tol', in_json.get('temporal_irls_tol', 0.001))
+    
+    # SCLA parameters
     parms.set('scla_deramp', in_json['scla_deramp'])
+    
+    # APS/Tropospheric parameters
+    if 'subtr_tropo' in in_json:
+        parms.set('subtr_tropo', in_json['subtr_tropo'])
+    
+    # SCN parameters
     parms.set('scn_time_win', in_json['scn_time_win'])
+    
     parms.save()
     parms.load()
     stamps_step = StaMPSStep(parms)
