@@ -152,7 +152,13 @@ class Manager:
                 print(f"-> Dual-direction mode: Will search both ASCENDING and DESCENDING")
                 
                 # Get config for storing frame information (but don't persist direction=None)
+                # Reload config first to get latest values
+                self.config_parser.reload_config()
                 verify_config = self.config_parser.get_project_config(self.project_name)
+                
+                # Preserve existing important values
+                preserved_max_topo_err = verify_config.get('processing_parameters', {}).get('max_topo_err')
+                preserved_current_result = verify_config.get('processing_parameters', {}).get('current_result')
                 
                 # Store frame information in config for search to use
                 verify_config['search_parameters']['frame_desc'] = frame_desc
@@ -160,6 +166,13 @@ class Manager:
                 # Don't set direction=None - keep existing direction or default to DESCENDING
                 if 'direction' not in verify_config.get('search_parameters', {}):
                     verify_config.setdefault('search_parameters', {})['direction'] = 'DESCENDING'
+                
+                # Restore preserved values
+                if preserved_max_topo_err is not None:
+                    verify_config.setdefault('processing_parameters', {})['max_topo_err'] = preserved_max_topo_err
+                if preserved_current_result is not None:
+                    verify_config.setdefault('processing_parameters', {})['current_result'] = preserved_current_result
+                
                 self.config_parser.update_project_config(self.project_name, verify_config)
                 time.sleep(0.5)
                 
@@ -185,18 +198,39 @@ class Manager:
                 time.sleep(2)
             
             # Ensure sub-project configs have correct direction and frame set
+            # Reload config first to get latest values
+            self.config_parser.reload_config()
+            
             desc_config = self.config_parser.get_project_config(f"{self.project_name}_DESC")
+            # Preserve existing important values
+            preserved_desc_max_topo_err = desc_config.get('processing_parameters', {}).get('max_topo_err')
+            preserved_desc_current_result = desc_config.get('processing_parameters', {}).get('current_result')
+            # Update search parameters
             desc_config['search_parameters']['direction'] = 'DESCENDING'
             desc_config['search_parameters']['frame_desc'] = frame_desc
             desc_config['search_parameters']['frame_asc'] = frame_asc  # Keep both for reference
             desc_config['search_parameters']['frame'] = frame_desc  # Set main frame for DESC
+            # Restore preserved values
+            if preserved_desc_max_topo_err is not None:
+                desc_config.setdefault('processing_parameters', {})['max_topo_err'] = preserved_desc_max_topo_err
+            if preserved_desc_current_result is not None:
+                desc_config.setdefault('processing_parameters', {})['current_result'] = preserved_desc_current_result
             self.config_parser.update_project_config(f"{self.project_name}_DESC", desc_config)
             
             asc_config = self.config_parser.get_project_config(f"{self.project_name}_ASC")
+            # Preserve existing important values
+            preserved_asc_max_topo_err = asc_config.get('processing_parameters', {}).get('max_topo_err')
+            preserved_asc_current_result = asc_config.get('processing_parameters', {}).get('current_result')
+            # Update search parameters
             asc_config['search_parameters']['direction'] = 'ASCENDING'
             asc_config['search_parameters']['frame_desc'] = frame_desc  # Keep both for reference
             asc_config['search_parameters']['frame_asc'] = frame_asc
             asc_config['search_parameters']['frame'] = frame_asc  # Set main frame for ASC
+            # Restore preserved values
+            if preserved_asc_max_topo_err is not None:
+                asc_config.setdefault('processing_parameters', {})['max_topo_err'] = preserved_asc_max_topo_err
+            if preserved_asc_current_result is not None:
+                asc_config.setdefault('processing_parameters', {})['current_result'] = preserved_asc_current_result
             self.config_parser.update_project_config(f"{self.project_name}_ASC", asc_config)
             
             # Get control settings
@@ -257,12 +291,14 @@ class Manager:
                 time.sleep(2)
             
             # Skip splitting, master selection, coreg_ifg, stamps_export, and stamps_prep for sub-projects since they're already done
+            original_initialize_run = control.get("initialize_run", False)
             original_master_split_run = control.get("master_split_run", False)
             original_slave_split_run = control.get("slave_split_run", False)
             original_master_select_run = control.get("master_select_run", False)
             original_coreg_ifg_run = control.get("coreg_ifg_run", False)
             original_stamps_export_run = control.get("stamps_export_run", False)
             original_stamps_prep_run = control.get("stamps_prep_run", False)
+            control["initialize_run"] = False  # Skip initialize for sub-projects
             control["master_split_run"] = False  # Skip splitting for sub-projects
             control["slave_split_run"] = False  # Skip splitting for sub-projects
             control["master_select_run"] = False  # Skip master selection for sub-projects
@@ -415,8 +451,19 @@ class Manager:
                 # Export DESCENDING (will create _v1)
                 print("\n-> Exporting DESCENDING direction...")
                 desc_project_name = f"{self.project_name}_DESC" if not self.project_name.endswith("_DESC") else self.project_name
+                # Reload config first to get latest values
+                self.config_parser.reload_config()
                 desc_config = self.config_parser.get_project_config(desc_project_name)
+                # Preserve existing important values
+                preserved_desc_max_topo_err = desc_config.get('processing_parameters', {}).get('max_topo_err')
+                preserved_desc_current_result = desc_config.get('processing_parameters', {}).get('current_result')
+                # Update direction
                 desc_config['search_parameters']['direction'] = 'DESCENDING'
+                # Restore preserved values
+                if preserved_desc_max_topo_err is not None:
+                    desc_config.setdefault('processing_parameters', {})['max_topo_err'] = preserved_desc_max_topo_err
+                if preserved_desc_current_result is not None:
+                    desc_config.setdefault('processing_parameters', {})['current_result'] = preserved_desc_current_result
                 self.config_parser.update_project_config(desc_project_name, desc_config)
                 StaMPSExporter(self.stamps_flag, self.result_folder, self.renew_flag, None, desc_project_name).process()
                 print('\n')
@@ -425,8 +472,19 @@ class Manager:
                 # Export ASCENDING (will create _v2)
                 print("\n-> Exporting ASCENDING direction...")
                 asc_project_name = f"{self.project_name}_ASC" if not self.project_name.endswith("_ASC") else self.project_name
+                # Reload config first to get latest values
+                self.config_parser.reload_config()
                 asc_config = self.config_parser.get_project_config(asc_project_name)
+                # Preserve existing important values
+                preserved_asc_max_topo_err = asc_config.get('processing_parameters', {}).get('max_topo_err')
+                preserved_asc_current_result = asc_config.get('processing_parameters', {}).get('current_result')
+                # Update direction
                 asc_config['search_parameters']['direction'] = 'ASCENDING'
+                # Restore preserved values
+                if preserved_asc_max_topo_err is not None:
+                    asc_config.setdefault('processing_parameters', {})['max_topo_err'] = preserved_asc_max_topo_err
+                if preserved_asc_current_result is not None:
+                    asc_config.setdefault('processing_parameters', {})['current_result'] = preserved_asc_current_result
                 self.config_parser.update_project_config(asc_project_name, asc_config)
                 StaMPSExporter(self.stamps_flag, self.result_folder, self.renew_flag, None, asc_project_name).process()
                 print('\n')

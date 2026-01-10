@@ -972,17 +972,27 @@ class StaMPSExporter:
         # Get the correct config for the sub-project
         if project_name_to_update != self.project_name:
             # Need to update sub-project config, not base project config
+            # Reload config to get the latest max_topo_err value that was just set
+            self.config_parser.reload_config()
             sub_project_config = self.config_parser.get_project_config(project_name_to_update)
+            # Preserve max_topo_err if it exists in the sub-project config (don't overwrite it)
+            preserved_max_topo_err = sub_project_config.get("processing_parameters", {}).get("max_topo_err")
             # Update current_result in sub-project config
             sub_project_config["processing_parameters"]["current_result"] = normalized_result
-            # Also update max_topo_err if it was computed
-            if "max_topo_err" in self.config.get("processing_parameters", {}):
-                sub_project_config["processing_parameters"]["max_topo_err"] = self.config["processing_parameters"]["max_topo_err"]
+            # Always restore max_topo_err if it was set (preserve non-null values)
+            if preserved_max_topo_err is not None:
+                sub_project_config["processing_parameters"]["max_topo_err"] = preserved_max_topo_err
             # Update the sub-project config
             self.config_parser.update_project_config(project_name_to_update, sub_project_config)
             print(f"-> Updated current_result in {project_name_to_update}: {normalized_result}")
         else:
             # Update the current project config (single direction or sub-project already)
+            # Preserve max_topo_err if it exists
+            preserved_max_topo_err = self.config.get("processing_parameters", {}).get("max_topo_err")
+            self.config["processing_parameters"]["current_result"] = normalized_result
+            # Always restore max_topo_err if it was set (preserve non-null values)
+            if preserved_max_topo_err is not None:
+                self.config["processing_parameters"]["max_topo_err"] = preserved_max_topo_err
             self.config_parser.update_project_config(self.project_name, self.config)
             print(f"-> Updated current_result in {self.project_name}: {normalized_result}")
 
@@ -1066,10 +1076,26 @@ class StaMPSExporter:
                         project_name_to_update = f"{self.project_name}_ASC"
             
             try:
-                if 'processing_parameters' not in self.config:
-                    self.config['processing_parameters'] = {}
-                self.config['processing_parameters']['max_topo_err'] = max_topo_err
-                self.config_parser.update_project_config(project_name_to_update, self.config)
+                # Get the correct config for the project to update (sub-project if needed)
+                if project_name_to_update != self.project_name:
+                    # Get sub-project config
+                    target_config = self.config_parser.get_project_config(project_name_to_update)
+                else:
+                    # Use current config
+                    target_config = self.config
+                
+                # Update max_topo_err in the target config
+                if 'processing_parameters' not in target_config:
+                    target_config['processing_parameters'] = {}
+                target_config['processing_parameters']['max_topo_err'] = max_topo_err
+                
+                # Save the updated config
+                self.config_parser.update_project_config(project_name_to_update, target_config)
+                
+                # Also update self.config if it's the same project (for consistency)
+                if project_name_to_update == self.project_name:
+                    self.config = target_config
+                
                 print(f"-> Updated max_topo_err in {project_name_to_update} config (processing_parameters): {max_topo_err:.4f} (calculated from HoA = {hoa:.2f} m)")
                 self.out_file.write(f"-> Updated max_topo_err in {project_name_to_update} config (processing_parameters): {max_topo_err:.4f} (calculated from HoA = {hoa:.2f} m)\n")
             except Exception as e:

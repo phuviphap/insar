@@ -1031,10 +1031,26 @@ class MasterSelect:
 
     def modify_master(self, master_info):
         """Modify the project.conf file with the new MASTER and OLD_MASTER values."""
-        self.config['project_definition']['master'] = str(master_info[0]).replace('\\', '/').replace('//', '/')
-        self.config['processing_parameters']['old_master'] = master_info[1][0:8]
-        self.config_parser.update_project_config(self.project_name, self.config)
-        self.config_parser._load_config()
+        # Reload config first to get latest values
+        self.config_parser.reload_config()
+        current_config = self.config_parser.get_project_config(self.project_name)
+        
+        # Preserve existing important values
+        preserved_max_topo_err = current_config.get('processing_parameters', {}).get('max_topo_err')
+        preserved_current_result = current_config.get('processing_parameters', {}).get('current_result')
+        
+        # Update master information
+        current_config['project_definition']['master'] = str(master_info[0]).replace('\\', '/').replace('//', '/')
+        current_config['processing_parameters']['old_master'] = master_info[1][0:8]
+        
+        # Restore preserved values
+        if preserved_max_topo_err is not None:
+            current_config.setdefault('processing_parameters', {})['max_topo_err'] = preserved_max_topo_err
+        if preserved_current_result is not None:
+            current_config.setdefault('processing_parameters', {})['current_result'] = preserved_current_result
+        
+        self.config_parser.update_project_config(self.project_name, current_config)
+        self.config_parser.reload_config()
         self.config = self.config_parser.get_project_config(self.project_name)
 
     def get_files_in_directory(self, directory, extension=None):
