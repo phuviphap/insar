@@ -1068,6 +1068,156 @@
         "cpu": 13,
         "cache": "24G"
       }
+    },
+    "london_DESC": {
+      "project_definition": {
+        "project_folder": "D:/projects/insar",
+        "graphs_folder": "D:/projects/insar/modules/snap2stamps/graphs/",
+        "log_folder": "D:/projects/insar/logs/",
+        "data_folder": "D:/projects/insar/data/",
+        "master_folder": "D:/projects/insar/data/master/DESCENDING/",
+        "slaves_folder": "D:/projects/insar/data/slaves/DESCENDING/",
+        "raw_data_folder": "D:/projects/insar/config/data/raw/",
+        "coreg_folder": "D:/projects/insar/process/coreg/",
+        "ifg_folder": "D:/projects/insar/process/ifg/",
+        "stamp_folder": "D:/projects/insar/results/",
+        "config_path": "D:/projects/insar/modules/snap2stamps/bin/project.conf",
+        "master": "D:/projects/insar/data/master/DESCENDING/20201120/20201120_M.dim"
+      },
+      "cache_files": {
+        "download_cache": "D:/projects/insar/data/download_cache.txt",
+        "broken_cache": "D:/projects/insar/data/broken_cache.txt",
+        "baseline_cache": "D:/projects/insar/data/baseline_cache.txt"
+      },
+      "search_parameters": {
+        "datalake": "D:/projects/insar/data/lake.json",
+        "direction": "DESCENDING",
+        "frame": 422
+      },
+      "processing_parameters": {
+        "iw1": "IW2",
+        "first_burst": 5,
+        "last_burst": 5,
+        "old_master": "20201120",
+        "max_perp": 150.0,
+        "da_threshold": 0.4,
+        "reest_flag": 1,
+        "current_result": "D:/projects/insar/results/INSAR_20201120_NORMAL_v1",
+        "ministack": 5,
+        "unified": 0,
+        "ptype": 0,
+        "psds_optimization": {
+          "max_mle_iterations": 10,
+          "early_stopping_tolerance": 0.0001,
+          "block_processing_size": 1,
+          "adaptive_coherence_threshold": 0.6
+        },
+        "coherence_optimization": {
+          "vectorized_processing": true,
+          "parallel_chunks": true,
+          "n_coherence_workers": 12,
+          "use_stride_tricks": true,
+          "chunk_size_lines": 50
+        },
+        "max_topo_err": 33.63376808166504
+      },
+      "aoi_bbox": {
+        "lon_min": -0.0687,
+        "lat_min": 51.4683,
+        "lon_max": 0.0451,
+        "lat_max": 51.5334
+      },
+      "snap_gpt": {
+        "gptbin_path": "C:/Program Files/snap/bin/gpt.exe"
+      },
+      "api_flags": {
+        "comsar": 0
+      },
+      "gnss": {
+        "remote_gnssfile": "C:/Users/ViphapCom2/Documents/GNSS_Viphap/gnss/data/output.csv",
+        "server_name": "ViphapCom2",
+        "server_ip": "192.168.101.100",
+        "nrovers": 2
+      },
+      "computing_resources": {
+        "cpu": 13,
+        "cache": "25G"
+      }
+    },
+    "london_ASC": {
+      "project_definition": {
+        "project_folder": "D:/projects/insar",
+        "graphs_folder": "D:/projects/insar/modules/snap2stamps/graphs/",
+        "log_folder": "D:/projects/insar/logs/",
+        "data_folder": "D:/projects/insar/data/",
+        "master_folder": "D:/projects/insar/data/master/ASCENDING/",
+        "slaves_folder": "D:/projects/insar/data/slaves/ASCENDING/",
+        "raw_data_folder": "D:/projects/insar/config/data/raw/",
+        "coreg_folder": "D:/projects/insar/process/coreg/",
+        "ifg_folder": "D:/projects/insar/process/ifg/",
+        "stamp_folder": "D:/projects/insar/results/",
+        "config_path": "D:/projects/insar/modules/snap2stamps/bin/project.conf",
+        "master": "D:/projects/insar/data/master/ASCENDING/20201123/20201123_M.dim"
+      },
+      "cache_files": {
+        "download_cache": "D:/projects/insar/data/download_cache.txt",
+        "broken_cache": "D:/projects/insar/data/broken_cache.txt",
+        "baseline_cache": "D:/projects/insar/data/baseline_cache.txt"
+      },
+      "search_parameters": {
+        "datalake": "D:/projects/insar/data/lake.json",
+        "direction": "ASCENDING",
+        "frame": 163
+      },
+      "processing_parameters": {
+        "iw1": "IW2",
+        "first_burst": 5,
+        "last_burst": 5,
+        "old_master": "20201123",
+        "max_perp": 150.0,
+        "da_threshold": 0.4,
+        "reest_flag": 1,
+        "current_result": "D:/projects/insar/results/INSAR_20201123_NORMAL_v2",
+        "ministack": 5,
+        "unified": 0,
+        "ptype": 0,
+        "psds_optimization": {
+          "max_mle_iterations": 10,
+          "early_stopping_tolerance": 0.0001,
+          "block_processing_size": 1,
+          "adaptive_coherence_threshold": 0.6
+        },
+        "coherence_optimization": {
+          "vectorized_processing": true,
+          "parallel_chunks": true,
+          "n_coherence_workers": 12,
+          "use_stride_tricks": true,
+          "chunk_size_lines": 50
+        },
+        "max_topo_err": 62.08508110046387
+      },
+      "aoi_bbox": {
+        "lon_min": -0.0687,
+        "lat_min": 51.4683,
+        "lon_max": 0.0451,
+        "lat_max": 51.5334
+      },
+      "snap_gpt": {
+        "gptbin_path": "C:/Program Files/snap/bin/gpt.exe"
+      },
+      "api_flags": {
+        "comsar": 0
+      },
+      "gnss": {
+        "remote_gnssfile": "C:/Users/ViphapCom2/Documents/GNSS_Viphap/gnss/data/output.csv",
+        "server_name": "ViphapCom2",
+        "server_ip": "192.168.101.100",
+        "nrovers": 2
+      },
+      "computing_resources": {
+        "cpu": 13,
+        "cache": "25G"
+      }
     }
   }
 }

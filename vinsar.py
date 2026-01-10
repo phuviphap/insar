@@ -32,7 +32,6 @@ if __name__ == "__main__":
         frame_no = frame_input  # [desc_frame, asc_frame]
     else:
         frame_no = int(frame_input)  # Single frame number
-    sub_swath = str(config["IW1"])
     max_date = int(config["MAX_DATE"])
     download_range = list(config["DOWNLOAD_RANGE"])
     reest_flag = int(config["REEST"])
@@ -54,7 +53,7 @@ if __name__ == "__main__":
     with open("control.json", "r") as control_file:
         control = json.load(control_file)
     if control["mamanger_run"]:
-        session = Manager(bbox, direction, frame_no, sub_swath, download_range, max_date, reest_flag, identity_master,
+        session = Manager(bbox, direction, frame_no, download_range, max_date, reest_flag, identity_master,
                         max_perp, da_threshold, renew_flag=renew_flag, process_range=process_range,
                         stamps_flag=stamps_flag, ptype=ptype,
                         stack_size=ministack_size, uni=unified_flag, project_name=project_name).run_stages()

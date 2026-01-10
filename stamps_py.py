@@ -842,7 +842,15 @@ class StaMPSEXE:
         xy = ps2_data['xy']
         coh_ps = sio.loadmat(os.path.join(self.config["processing_parameters"]["current_result"], "process", identity, 'step4/pm2.mat'))['coh_ps'].flatten()
         hgt = sio.loadmat(os.path.join(self.config["processing_parameters"]["current_result"], "process", identity, 'step4/hgt2.mat'))['hgt'].flatten()
-        ph_mm = np.hstack((ph_mm[:, :ps2_data["master_ix"][0][0]], np.zeros((ph_mm.shape[0], 1)), ph_mm[:, ps2_data["master_ix"][0][0]:]))
+        # Load incidence angle from la2.mat
+        la_data = sio.loadmat(os.path.join(self.config["processing_parameters"]["current_result"], "process", identity, 'step4/la2.mat'), squeeze_me=True)['la']
+        # Convert look angle to incidence angle (incidence angle ≈ look angle + 3 degrees)
+        # la is typically in radians, so we add 3 degrees in radians, then convert to degrees
+        # If la is 2D, take first column; if 1D, use as is
+        inc_rad = la_data.flatten()
+        # Convert look angle (radians) to incidence angle (degrees)
+        # Incidence angle ≈ look angle + 3 degrees
+        inc = np.rad2deg(inc_rad)
         
         # Filter data based on region of interest
         if lon_rg and lat_rg:
@@ -859,6 +867,12 @@ class StaMPSEXE:
         coh_ps = coh_ps[mask]
         ph_disp = ph_disp[mask]
         ph_mm = ph_mm[mask]
+        inc = inc[mask]
+        
+        # Add master column of zeros to ph_mm after applying mask
+        # ph_mm has n_ifg columns (7 IFGs, no master), we need to add master column
+        master_ix = ps2_data["master_ix"][0][0]
+        ph_mm = np.hstack((ph_mm[:, :master_ix], np.zeros((ph_mm.shape[0], 1)), ph_mm[:, master_ix:]))
 
         if ortho is not None and ortho == 'ortho':
             lonlat = lonlat - lonlat_err
@@ -871,6 +885,7 @@ class StaMPSEXE:
         hgt = [round(float(x), 8) for x in hgt.flatten()]
         coh = [round(float(x), 8) for x in coh_ps]
         vlos = [round(float(x), 8) for x in ph_disp]
+        inc = [round(float(x), 8) for x in inc]  # Incidence angle in degrees
         rslc_folder = os.path.join(self.config["processing_parameters"]["current_result"], "raw", 'rslc')
         rslc_files = [f for f in os.listdir(rslc_folder) if f.endswith('.rslc')]
         days = [f'D{f.split(".")[0]}' for f in sorted(rslc_files)]
@@ -879,10 +894,10 @@ class StaMPSEXE:
         d_mm = d_mm0.tolist()
         
         # Create DataFrame
-        header = ['CODE', 'LON', 'LAT', 'HEIGHT', 'COHERENCE', 'VLOS'] + days
-        data = list(zip(ids, lon, lat, hgt, coh, vlos, *zip(*d_mm)))
+        header = ['CODE', 'LON', 'LAT', 'HEIGHT', 'COHERENCE', 'VLOS', 'INC'] + days
+        data = list(zip(ids, lon, lat, hgt, coh, vlos, inc, *zip(*d_mm)))
         gis_data = pd.DataFrame(data, columns=header)
-        gis_data = gis_data[['CODE', 'LON', 'LAT', 'HEIGHT', 'COHERENCE', 'VLOS'] + list(sorted(days, key=lambda x: int(x[1:])))]
+        gis_data = gis_data[['CODE', 'LON', 'LAT', 'HEIGHT', 'COHERENCE', 'VLOS', 'INC'] + list(sorted(days, key=lambda x: int(x[1:])))]
         gis_data = gis_data.dropna(subset=["LON", "LAT"])
         # Drop rows where all values from column 6 onwards are zero
         cols_to_check = gis_data.columns[6:]  # Get columns from VLOS onwards

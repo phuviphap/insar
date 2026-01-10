@@ -397,7 +397,7 @@ class StaMPSStep:
 
         # Find master index
         master_ix = np.sum(day < master_day)
-        if day[master_ix-1] != master_day:
+        if day[master_ix] != master_day:
             master_master_flag = False  # no null master-master ifg provided
             day = np.concatenate([day[:master_ix], [master_day], day[master_ix:]])
         else:
@@ -4438,7 +4438,7 @@ class StaMPSStep:
                         'n_ifg': n_ifg,
                         'subtr_tropo': current_subtr_tropo  # Save subtr_tropo value
                     }, do_compression=True)
-                    print(f"         -> Saved edge reestimation checkpoint to {checkpoint_file} (subtr_tropo={current_subtr_tropo})")
+                    # print(f"         -> Saved edge reestimation checkpoint to {checkpoint_file} (subtr_tropo={current_subtr_tropo})")
                 except Exception as e:
                     print(f"         -> Warning: Failed to save checkpoint: {e}")
                 
@@ -6521,7 +6521,7 @@ class StaMPSStep:
                 'temporal_irls_lambda': temporal_irls_lambda,
                 'temporal_irls_applied': True
             })
-            print(f"            -> Saved corrected unwrapped phase to: {corrected_filename}")
+            # print(f"            -> Saved corrected unwrapped phase to: {corrected_filename}")
         
         return ph_uw_all, np.zeros((n_ifg, 1))
     
@@ -6788,6 +6788,7 @@ class StaMPSStep:
 
         # Set non-unwrapped interferograms to zero
         ph_uw[:, np.setdiff1d(np.arange(ps['n_ifg'][0][0]), unwrap_ifg_index)] = 0
+        ph_uw = np.delete(ph_uw, ps['master_ix'][0][0], axis=1)
 
         # Save results
         uuw = sio.loadmat(os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'step6/uw_phaseuw.mat'))
@@ -6930,6 +6931,7 @@ class StaMPSStep:
         # Load lonlat data
         ll_file = os.path.join(save_path, f'step4/ps{psver}.mat')
         ps_data = sio.loadmat(ll_file)
+        master_ix = ps_data['master_ix'][0][0]
         lonlat = ps_data['lonlat'] if 'lonlat' in ps_data else None
 
         # Load weights (NEW)
@@ -7010,6 +7012,8 @@ class StaMPSStep:
             
             # Set NaN phases back to NaN
             ph_tropo_linear[np.isnan(phuw[:, k]), k] = np.nan
+        
+        ph_tropo_linear = np.hstack((ph_tropo_linear[:, :master_ix], np.zeros((n_points, 1)), ph_tropo_linear[:, master_ix:]))
             
         # Save the results
         save_name = os.path.join(save_path, f'step6/tca{psver}.mat' if small_baseline_flag != 'y' else f'step6/tca_sb{psver}.mat')
@@ -7133,6 +7137,17 @@ class StaMPSStep:
             apsname_old = os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'step6/aps_sb{self.psver}.mat')
             apsname = os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'step6/tca_sb{self.psver}.mat')
         
+        # Check if tca2.mat exists, if not, trigger _aps_linear() to compute it
+        # This is useful for step7(n), step6(y), and step7(y)
+        if not os.path.exists(apsname):
+            print(f"         -> APS linear correction file ({apsname}) not found, computing it now...")
+            self._aps_linear()
+            # Verify file was created
+            if os.path.exists(apsname):
+                print(f"         -> APS linear correction file created successfully")
+            else:
+                print(f"         -> Warning: APS linear correction file was not created at {apsname}")
+        
         if not use_small_baselines:
             if os.path.exists(meanvname):
                 os.unlink(meanvname)
@@ -7204,14 +7219,28 @@ class StaMPSStep:
             uw["ph_uw"] = uw["ph_uw"] - np.tile(np.nanmean(uw["ph_uw"][ref_ps,:], axis=0), (ps["n_ps"][0][0], 1))
 
         if not use_small_baselines:
-            bperp_mat = np.hstack((bp["bperp_mat"][:,:ps["master_ix"][0][0]], 
-                                    np.zeros((ps["n_ps"][0][0],1), dtype='float32'),
-                                    bp["bperp_mat"][:,ps["master_ix"][0][0]:]))
+            master_ix = ps["master_ix"][0][0]
+            bperp_mat = bp["bperp_mat"]
             
-            day = np.diff(ps["day"][0][unwrap_ifg_index])
-            ph = np.diff(uw["ph_uw"][:,unwrap_ifg_index], axis=1).astype('float64')
-            bperp = np.diff(bperp_mat[:, unwrap_ifg_index], axis=1)
+            # unwrap_ifg_index maps to IFG indices (0 to n_ifg-1), which correspond to slave images
+            # In non-small-baseline mode, IFG i maps to:
+            #   - image i if i < master_ix (slaves before master)
+            #   - image i+1 if i >= master_ix (slaves after master, because master is at master_ix)
+            # So we need to map IFG indices to image indices
+            image_indices = np.zeros(len(unwrap_ifg_index), dtype=int)
+            for j, ifg_idx in enumerate(unwrap_ifg_index):
+                if ifg_idx < master_ix:
+                    image_indices[j] = ifg_idx
+                else:
+                    image_indices[j] = ifg_idx + 1  # Skip master at master_ix
+            
+            master_day = ps["day"][0][master_ix]
+            day = ps["day"][0][image_indices] - master_day
+            ph = uw["ph_uw"][:, unwrap_ifg_index]
+            bperp = bperp_mat[:, unwrap_ifg_index]
         else:
+            unwrap_ifg_index = np.setdiff1d(np.arange(ps['n_ifg'][0][0]), drop_ifg_index)
+            unwrap_ifg_index = np.setdiff1d(unwrap_ifg_index, scla_drop_index)
             bperp_mat = bp["bperp_mat"]
             bperp = bperp_mat[:,unwrap_ifg_index]
             day = ps["ifgday"][unwrap_ifg_index,1] - ps["ifgday"][unwrap_ifg_index,0]
@@ -7225,7 +7254,22 @@ class StaMPSStep:
             if use_small_baselines:
                 print(f"         {ps['ifgday'][unwrap_ifg_index[i],0]} to {ps['ifgday'][unwrap_ifg_index[i],1]} {day[i]:5d} days {round(bprint[i]):5d} m")
             else:
-                print(f"         {datetime.fromordinal(ps['day'][0][unwrap_ifg_index[i]]).strftime('%Y/%m/%d')} to {datetime.fromordinal(ps['day'][0][unwrap_ifg_index[i]+1]).strftime('%Y/%m/%d')} {day[i]:5d} days {round(bprint[i]):5d} m")
+                # Use image_indices to access ps['day'] correctly
+                ifg_date_ordinal = float(ps["day"][0][image_indices[i]])
+                master_date_ordinal = float(ps["day"][0][master_ix])
+                
+                # Ensure ordinal is valid (>= 1) and not NaN before converting
+                if not np.isnan(ifg_date_ordinal) and ifg_date_ordinal >= 1:
+                    ifg_date = datetime.fromordinal(int(ifg_date_ordinal)).strftime('%Y/%m/%d')
+                else:
+                    ifg_date = f"Invalid({ifg_date_ordinal})"
+                
+                if not np.isnan(master_date_ordinal) and master_date_ordinal >= 1:
+                    master_date = datetime.fromordinal(int(master_date_ordinal)).strftime('%Y/%m/%d')
+                else:
+                    master_date = f"Invalid({master_date_ordinal})"
+                
+                print(f"         {ifg_date} (from master {master_date}) {day[i]:5d} days {round(bprint[i]):5d} m")
 
         K_ps_uw = np.zeros((ps["n_ps"][0][0], 1))
 
@@ -7234,14 +7278,15 @@ class StaMPSStep:
         else:
             G = np.column_stack((np.ones(ph.shape[1]), bprint, day))
 
-        unwrap_ifg_index = np.setdiff1d(unwrap_ifg_index, ps["master_ix"][0][0])
-
         if os.path.exists(ifgstdname):
             ifgstd = sio.loadmat(ifgstdname)["ifg_std"].ravel()
             ifg_vcm = np.diag(1 / (ifgstd * np.pi/180) ** 2).astype('float64')
         else:
             ifg_vcm = np.eye(ps["n_ifg"][0][0])
-        W = ifg_vcm[np.ix_(unwrap_ifg_index, unwrap_ifg_index)]
+        
+        # Save original unwrap_ifg_index before modifying it for C_ps_uw
+        unwrap_ifg_index_original = unwrap_ifg_index.copy()
+        W = ifg_vcm[np.ix_(unwrap_ifg_index_original, unwrap_ifg_index_original)]
 
         # Normal matrix
         GTWG = G.T @ W @ G        # (3, 3)
@@ -7264,16 +7309,22 @@ class StaMPSStep:
         ph_scla = np.tile(K_ps_uw.reshape(-1,1), (1,bperp_mat.shape[1])) * bperp_mat
 
         if not use_small_baselines:
-            unwrap_ifg_index = np.setdiff1d(unwrap_ifg_index, ps["master_ix"][0][0])
+            # Exclude master IFG from unwrap_ifg_index for C_ps_uw calculation
+            # Note: ph was computed using ph_uw directly (all 7 IFGs including master)
+            # but for C_ps_uw we need to exclude the master IFG
+            
+            # Recompute W for C_ps_uw calculation (without master)
+            W_c = ifg_vcm[np.ix_(unwrap_ifg_index, unwrap_ifg_index)]
+            
             if not coest_mean_vel:
                 C_ps_uw = np.mean(uw["ph_uw"][:,unwrap_ifg_index] - ph_scla[:,unwrap_ifg_index], axis=1)
             else:
-                G = np.column_stack((np.ones(len(unwrap_ifg_index)), 
+                G_c = np.column_stack((np.ones(len(unwrap_ifg_index)), 
                                 ps["day"][0][unwrap_ifg_index] - ps["day"][0][ps["master_ix"][0][0]]))
                 
                 # Weighted Least Squares for C_ps_uw
-                d_w = G.T @ W @ (uw["ph_uw"][:,unwrap_ifg_index] - ph_scla[:,unwrap_ifg_index]).T
-                G_w = G.T @ W @ G
+                d_w = G_c.T @ W_c @ (uw["ph_uw"][:,unwrap_ifg_index] - ph_scla[:,unwrap_ifg_index]).T
+                G_w = G_c.T @ W_c @ G_c
                 m = np.linalg.solve(G_w, d_w)
                 C_ps_uw = m[1,:]
         else:
@@ -7381,13 +7432,7 @@ class StaMPSStep:
         C_ps_uw[ix2] = Cneigh_min[ix2]
 
         bp = sio.loadmat(bpname)
-        if not use_small_baselines:
-            master_ix = ps['master_ix'][0][0]
-            bperp_mat = np.hstack((bp['bperp_mat'][:,:master_ix],
-                                    np.zeros((ps['n_ps'][0][0],1)),
-                                    bp['bperp_mat'][:,master_ix:]))
-        else:
-            bperp_mat = bp['bperp_mat']
+        bperp_mat = bp['bperp_mat']
 
         with np.errstate(invalid='ignore'):
             ph_scla = np.multiply(bperp_mat.T, K_ps_uw).T
@@ -7654,6 +7699,8 @@ class StaMPSStep:
         fig_name = f'v-dao{fig_name_tca}'
         
         # Apply corrections
+        master_ix = ps['master_ix'][0][0]
+        aps_corr = np.delete(aps_corr, master_ix, axis=1)
         ph_uw = ph_uw - scla['ph_scla'] - aps_corr
         
         # Deramp interferograms
@@ -7663,21 +7710,20 @@ class StaMPSStep:
             ph_uw = ph_uw - np.tile(scla['C_ps_uw'].astype('float32'), (ph_uw.shape[1], 1)).T
         v_dao = np.zeros((ps['n_ps'][0][0], 1))
         ref_ps = self._ps_setref(ps)
-        unwrap_ifg_index = np.setdiff1d(np.arange(ps['n_ifg'][0][0]), ps['master_ix'][0])
-        ph_uw = ph_uw[:, unwrap_ifg_index]
         ph_uw = ph_uw - np.tile(np.nanmean(ph_uw[ref_ps,:],1), (ph_uw.shape[1], 1)).T
 
         if not os.path.exists(os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'step5/ifg_std{self.psver}.mat')):
-            sm_cov = np.eye(len(unwrap_ifg_index))
+            sm_cov = np.eye(ps['n_ifg'][0][0])
         else:
             ifg_std = sio.loadmat(os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'step5/ifg_std{self.psver}.mat'))['ifg_std']
             if 'ifg_std' in ifg_std:
                 ifg_std = 1 / (ifg_std['ifg_std'] * np.pi/180)
-                sm_cov = np.diag(ifg_std[unwrap_ifg_index])
+                sm_cov = np.diag(ifg_std)
             else:
-                sm_cov = np.eye(len(unwrap_ifg_index))
+                sm_cov = np.eye(ps['n_ifg'][0][0])
 
-        G = np.column_stack((ps['day'][0][unwrap_ifg_index]-ps['day'][0][ps['master_ix'][0][0]], np.ones((len(ps['day'][0][unwrap_ifg_index]),1))))
+        image_indices = np.setdiff1d(np.arange(ps['n_image'][0][0]), ps['master_ix'][0][0])
+        G = np.column_stack((ps['day'][0][image_indices]-ps['day'][0][ps['master_ix'][0][0]], np.ones((len(image_indices),1))))
         disp = -ph_uw.astype('float64')
         GTWG = G.T @ sm_cov @ G        # (2, 2)
         GTWd = G.T @ sm_cov @ disp.T  # (2, n_ps)
@@ -7691,7 +7737,7 @@ class StaMPSStep:
         sio.savemat(os.path.join(self.config["processing_parameters"]["current_result"],
                                 self.patch_dir, 'step7/ps_plot_ts_v-dao.mat'),
                    {'ph_mm': disp,
-                    'day': ps['day'][0][unwrap_ifg_index]-ps['day'][0][ps['master_ix'][0][0]]})
+                    'day': ps['day'][0]})
         
         return v_dao, fig_name
 
@@ -7785,17 +7831,36 @@ class StaMPSStep:
 
     def _stamps_6(self, aps_flag=False):
         if self.start_step <= 6 and self.end_step >= 6:
-            if aps_flag:
-                try:
-                    os.remove(os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'step7/scla_smooth2.mat'))
-                except:
-                    pass
+            # Check subtr_tropo from parms to determine if APS should be handled
+            self.parms.load()
+            subtr_tropo = self.parms.get('subtr_tropo', 'n')
+            
+            # Do NOT remove scla_smooth2.mat here - it's needed for step6(y) to subtract SCLA
+            # The smoothed SCLA file from step7(n) should be kept for step6(y) to use
             self._ps_unwrap()
-            if aps_flag:
-                self._aps_linear()
+            # Do NOT call _aps_linear() here - it's called after step6(n) in run_normal()
+            
+            # For step6(y), check if tca2.mat exists, if not, trigger _aps_linear()
+            if subtr_tropo == 'y':
+                small_baseline_flag = self.parms.get('small_baseline_flag', 'n')
+                if small_baseline_flag != 'y':
+                    tca_file = os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'step6/tca{self.psver}.mat')
+                else:
+                    tca_file = os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'step6/tca_sb{self.psver}.mat')
+                
+                if not os.path.exists(tca_file):
+                    print(f"   -> APS linear correction file ({tca_file}) not found, computing it now...")
+                    self._aps_linear()
+                    if os.path.exists(tca_file):
+                        print(f"   -> APS linear correction file created successfully")
+                    else:
+                        print(f"   -> Warning: APS linear correction file was not created at {tca_file}")
 
     def _stamps_7(self):
         if self.start_step <= 7 and self.end_step >= 7:
+            # Check subtr_tropo from parms
+            self.parms.load()
+            
             if self.small_baseline_flag == 'y':
                 self._ps_calc_scla(True, True)
                 self._ps_smooth_scla(True)
@@ -7884,7 +7949,12 @@ class StaMPSStep:
         def signal_handler(signum, frame):
             if self.current_patch_dir and self.current_step:
                 print(f"\n-> Interrupted! Saving progress to left-off.txt...")
-                self._save_left_off(self.current_patch_dir, self.current_step)
+                # Get subtr_tropo for steps 6 and 7
+                subtr_tropo = None
+                if self.current_step in [6, 7]:
+                    self.parms.load()
+                    subtr_tropo = self.parms.get('subtr_tropo', 'n')
+                self._save_left_off(self.current_patch_dir, self.current_step, subtr_tropo=subtr_tropo)
                 print(f"-> Progress saved. Resume from step {self.current_step} in {self.current_patch_dir}")
             sys.exit(0)
         
@@ -7937,7 +8007,7 @@ class StaMPSStep:
                 check_left_off = (start_step is None or start_step == 0) and (self.start_step == 0 or self.start_step == 1)
                 
                 if check_left_off:
-                    saved_patch_dir, saved_step = self._load_left_off(patch_dir)
+                    saved_patch_dir, saved_step, saved_subtr_tropo = self._load_left_off(patch_dir)
                     if saved_step > 0:
                         # Resume from the saved step, but cap it at end_step
                         self.start_step = min(saved_step, self.end_step)
@@ -7946,6 +8016,14 @@ class StaMPSStep:
                             # Don't clear left-off.txt - it will be used for next end_step
                             continue  # Skip this patch for this end_step
                         else:
+                            # If resuming from step 6 or 7, restore subtr_tropo to match the saved pass
+                            if saved_step in [6, 7] and saved_subtr_tropo is not None:
+                                self.parms.load()
+                                current_subtr_tropo = self.parms.get('subtr_tropo', 'n')
+                                if current_subtr_tropo != saved_subtr_tropo:
+                                    print(f"   -> {patch_dir}: Found left-off.txt at step {saved_step} with subtr_tropo='{saved_subtr_tropo}', updating parms...")
+                                    self.parms.set('subtr_tropo', saved_subtr_tropo)
+                                    self.parms.save()
                             print(f"   -> {patch_dir}: Found left-off.txt, resuming from step {self.start_step}")
                     else:
                         self.start_step = 1
@@ -7972,8 +8050,14 @@ class StaMPSStep:
                     self.current_patch_dir = patch_dir
                     self.current_step = step
                     
+                    # Get subtr_tropo for steps 6 and 7 to save in left-off.txt
+                    subtr_tropo = None
+                    if step in [6, 7]:
+                        self.parms.load()
+                        subtr_tropo = self.parms.get('subtr_tropo', 'n')
+                    
                     # Save progress before each step
-                    self._save_left_off(patch_dir, step)
+                    self._save_left_off(patch_dir, step, subtr_tropo=subtr_tropo)
                     
                     if step == 3:
                         self.control_flow[step](plot_flag)
@@ -8027,8 +8111,14 @@ class StaMPSStep:
                         self.current_patch_dir = patch_dir
                         self.current_step = step
                         
+                        # Get subtr_tropo for steps 6 and 7 to save in left-off.txt
+                        subtr_tropo = None
+                        if step in [6, 7]:
+                            self.parms.load()
+                            subtr_tropo = self.parms.get('subtr_tropo', 'n')
+                        
                         # Save progress before each step
-                        self._save_left_off(patch_dir, step)
+                        self._save_left_off(patch_dir, step, subtr_tropo=subtr_tropo)
                         
                         if step == 6:
                             self.control_flow[step](aps_flag)
@@ -8067,6 +8157,14 @@ class StaMPSStep:
                 saved_patch_dir, saved_step, saved_subtr_tropo = self._load_left_off(self.patch_dir)
                 if saved_step > 0:
                     self.start_step = saved_step
+                    # If resuming from step 6 or 7, restore subtr_tropo to match the saved pass
+                    if saved_step in [6, 7] and saved_subtr_tropo is not None:
+                        self.parms.load()
+                        current_subtr_tropo = self.parms.get('subtr_tropo', 'n')
+                        if current_subtr_tropo != saved_subtr_tropo:
+                            print(f"   -> {self.patch_dir}: Found left-off.txt at step {saved_step} with subtr_tropo='{saved_subtr_tropo}', updating parms...")
+                            self.parms.set('subtr_tropo', saved_subtr_tropo)
+                            self.parms.save()
                     print(f"   -> {self.patch_dir}: Found left-off.txt, resuming from step {self.start_step}")
                 
                 # Set up signal handlers
@@ -8080,6 +8178,7 @@ class StaMPSStep:
                     # Get subtr_tropo value for steps 6 and 7
                     subtr_tropo = None
                     if step in [6, 7]:
+                        self.parms.load()
                         subtr_tropo = self.parms.get("subtr_tropo", "n")
                     
                     # Save progress before each step
@@ -8151,7 +8250,18 @@ def run_normal(project_name=None):
     config_parser = ConfigParser(os.path.join(project_path, 'config', 'config.json'))
     project_config = config_parser.get_project_config(project_name)
     
-    parms = Parms(project_name, project_path)
+    # Get current_result from config to ensure parms.json is saved to the correct result folder
+    current_result = project_config.get('processing_parameters', {}).get('current_result')
+    if not current_result:
+        # Fallback to project_path if current_result is not set
+        current_result = project_path
+    else:
+        # Remove '/process' suffix if present (Parms.save() will add it back)
+        if current_result.endswith('/process') or current_result.endswith('\\process'):
+            current_result = os.path.dirname(current_result)
+    
+    # Create Parms with the result folder (not project_path) so parms.json is saved correctly
+    parms = Parms(project_name, current_result)
     parms.initialize()
     parms.load()
     
@@ -8228,9 +8338,23 @@ def run_normal(project_name=None):
     # SCN parameters
     parms.set('scn_time_win', in_json['scn_time_win'])
     
+    # Save parms.json with all updated values from in.json and config
     parms.save()
     parms.load()
+    
+    # Create StaMPSStep - this may modify current_result, so update parms.work_dir if needed
     stamps_step = StaMPSStep(parms)
+    
+    # Ensure parms.work_dir matches the actual current_result used by StaMPSStep
+    # Remove '/process' suffix from current_result for parms.work_dir (Parms.save() adds it back)
+    actual_result = stamps_step.config["processing_parameters"]["current_result"]
+    if actual_result.endswith('/process') or actual_result.endswith('\\process'):
+        actual_result = os.path.dirname(actual_result)
+    
+    # Update parms.work_dir if it changed, and save again to ensure parms.json is in the correct location
+    if parms.work_dir != actual_result:
+        parms.work_dir = actual_result
+        parms.save()
     
     # Load left-off.txt once at the beginning to determine where to resume
     # Check all patch directories for left-off.txt
@@ -8254,6 +8378,15 @@ def run_normal(project_name=None):
             resume_subtr_tropo = saved_subtr_tropo
             tropo_info = f" (subtr_tropo={resume_subtr_tropo})" if resume_subtr_tropo else ""
             print(f"-> Found left-off.txt in {first_patch}, will resume from step {resume_step}{tropo_info}")
+            
+            # If resuming from step 6 or 7, restore subtr_tropo to match the saved pass
+            if resume_step in [6, 7] and resume_subtr_tropo is not None:
+                current_subtr_tropo = parms.get('subtr_tropo', 'n')
+                if current_subtr_tropo != resume_subtr_tropo:
+                    print(f"-> Updating parms.subtr_tropo to '{resume_subtr_tropo}' to match saved state...")
+                    parms.set('subtr_tropo', resume_subtr_tropo)
+                    parms.save()
+                    parms.load()
     
     # Determine the starting step and which pass to resume from
     if resume_step is None:
@@ -8332,37 +8465,120 @@ def run_normal(project_name=None):
                 step7_scla_sb = os.path.join(current_result, first_patch, f'step7/scla_sb{psver}.mat')
                 first_pass_complete = os.path.exists(step7_scla) or os.path.exists(step7_scla_sb)
         
-        # Run steps 6-7 (PART2) - first pass without tropo
-        # Run if: resuming from first pass AND first pass is not complete
-        if start_from_step <= 6 and resume_from_first_pass and not first_pass_complete:
-            print("-> Running Step 6 (first pass, without tropo)...")
-            parms.set('subtr_tropo', 'n')
-            stamps_step.run(6, 6, True, aps_flag=True)  # Step 6 (first pass)
-        if start_from_step <= 7 and resume_from_first_pass and not first_pass_complete:
-            print("-> Running Step 7 (first pass, without tropo)...")
-            parms.set('subtr_tropo', 'n')
-            stamps_step.run(7, 7, False)  # Step 7 (first pass)
+        # Run steps 6-7 (PART2) - Sequence: Step 6 (first pass) -> Step 7 (first pass) -> Step 6 (second pass) -> Step 7 (second pass)
         
-        # After first pass completes, check again if it's complete before running second pass
-        if resume_from_first_pass and not first_pass_complete:
-            # Re-check if first pass is now complete
-            first_patch = patch_dirs[0] if patch_dirs else None
-            if first_patch:
-                psver = stamps_step.psver
-                step7_scla = os.path.join(current_result, first_patch, f'step7/scla{psver}.mat')
-                step7_scla_sb = os.path.join(current_result, first_patch, f'step7/scla_sb{psver}.mat')
-                first_pass_complete = os.path.exists(step7_scla) or os.path.exists(step7_scla_sb)
+        # Determine which pass and step to start from based on resume state
+        should_run_first_pass = False
+        should_run_second_pass = False
+        first_pass_start_step = 6
+        second_pass_start_step = 6
         
-        # Run steps 6-7 (PART2) - second pass with tropo
-        # Run if: resuming from second pass OR (resuming from first pass and it's now complete) OR (first pass was already complete)
-        if start_from_step <= 6 and (resume_from_second_pass or (resume_from_first_pass and first_pass_complete) or (first_pass_complete and not resume_from_first_pass)):
-            print("-> Running Step 6 (second pass, with tropo)...")
-            parms.set('subtr_tropo', 'y')
-            stamps_step.run(6, 6, True)  # Step 6 (second pass)
-        if start_from_step <= 7 and (resume_from_second_pass or (resume_from_first_pass and first_pass_complete) or (first_pass_complete and not resume_from_first_pass)):
-            print("-> Running Step 7 (second pass, with tropo)...")
-            parms.set('subtr_tropo', 'y')
-            stamps_step.run(7, 7, True)  # Step 7 (second pass)
+        if resume_step in [6, 7]:
+            if resume_subtr_tropo == 'n':
+                # Resuming from first pass
+                should_run_first_pass = True
+                first_pass_start_step = resume_step
+                # After first pass completes, run second pass
+                should_run_second_pass = True
+            elif resume_subtr_tropo == 'y':
+                # Resuming from second pass
+                should_run_second_pass = True
+                second_pass_start_step = resume_step
+            else:
+                # subtr_tropo not saved, check if first pass is complete
+                if first_pass_complete:
+                    should_run_second_pass = True
+                    second_pass_start_step = 6
+                else:
+                    should_run_first_pass = True
+                    first_pass_start_step = 6
+                    should_run_second_pass = True  # After first pass completes
+        else:
+            # Not resuming from step 6 or 7, check flags
+            if resume_from_first_pass and not first_pass_complete:
+                should_run_first_pass = True
+                first_pass_start_step = 6
+                should_run_second_pass = True  # After first pass completes
+            elif resume_from_second_pass or (first_pass_complete and resume_from_first_pass) or (first_pass_complete and not resume_from_first_pass):
+                should_run_second_pass = True
+                second_pass_start_step = 6
+        
+        # Run first pass (without tropo): Step 6 -> Step 7
+        if should_run_first_pass and start_from_step <= 7:
+            # Step 6 (first pass)
+            step6_first_ran = False
+            if first_pass_start_step <= 6 and start_from_step <= 6:
+                print("-> Running Step 6 (first pass, without tropo)...")
+                parms.set('subtr_tropo', 'n')
+                parms.save()
+                parms.load()
+                stamps_step.run(6, 6, True, aps_flag=True)
+                step6_first_ran = True
+                # Call _aps_linear() after step6(n) completes
+                print("-> Computing APS linear correction after step6(n)...")
+                stamps_step._aps_linear()
+            
+            # Step 7 (first pass) - only run if step 6 completed (or we're resuming from step 7)
+            if start_from_step <= 7:
+                # Check if step 7 output exists (first pass complete)
+                first_patch = patch_dirs[0] if patch_dirs else None
+                if first_patch:
+                    psver = stamps_step.psver
+                    step7_scla = os.path.join(current_result, first_patch, f'step7/scla{psver}.mat')
+                    step7_scla_sb = os.path.join(current_result, first_patch, f'step7/scla_sb{psver}.mat')
+                    first_pass_complete_check = os.path.exists(step7_scla) or os.path.exists(step7_scla_sb)
+                    
+                    # Only run step 7 if: (step 6 just ran OR resuming from step 7) AND step 7 is not complete
+                    if (step6_first_ran or first_pass_start_step == 7) and not first_pass_complete_check:
+                        print("-> Running Step 7 (first pass, without tropo)...")
+                        parms.set('subtr_tropo', 'n')
+                        parms.save()
+                        parms.load()
+                        stamps_step.run(7, 7, False)
+        
+        # Re-check if first pass is complete before running second pass
+        first_patch = patch_dirs[0] if patch_dirs else None
+        if first_patch:
+            psver = stamps_step.psver
+            step7_scla = os.path.join(current_result, first_patch, f'step7/scla{psver}.mat')
+            step7_scla_sb = os.path.join(current_result, first_patch, f'step7/scla_sb{psver}.mat')
+            first_pass_complete = os.path.exists(step7_scla) or os.path.exists(step7_scla_sb)
+        
+        # Run second pass (with tropo): Step 6 -> Step 7
+        # Run if: should_run_second_pass is True AND (first pass is complete OR resuming from second pass)
+        if should_run_second_pass and (first_pass_complete or resume_subtr_tropo == 'y') and start_from_step <= 7:
+            # Step 6 (second pass)
+            step6_second_ran = False
+            # Run step 6 if: starting from step 6 OR (first pass just completed and we need to start second pass)
+            if (second_pass_start_step <= 6 and start_from_step <= 6) or (first_pass_complete and resume_step == 7 and resume_subtr_tropo == 'n'):
+                print("-> Running Step 6 (second pass, with tropo)...")
+                parms.set('subtr_tropo', 'y')
+                parms.save()
+                parms.load()
+                stamps_step.run(6, 6, True)
+                step6_second_ran = True
+            
+            # Step 7 (second pass) - run if step 6 completed OR resuming from step 7
+            if start_from_step <= 7:
+                # Check if step 7 output exists (second pass complete)
+                first_patch = patch_dirs[0] if patch_dirs else None
+                if first_patch:
+                    psver = stamps_step.psver
+                    step7_scla = os.path.join(current_result, first_patch, f'step7/scla{psver}.mat')
+                    step7_scla_sb = os.path.join(current_result, first_patch, f'step7/scla_sb{psver}.mat')
+                    second_pass_complete_check = os.path.exists(step7_scla) or os.path.exists(step7_scla_sb)
+                    
+                    # Run step 7 if:
+                    # 1. Step 6 just ran (always run step 7 after step 6 completes), OR
+                    # 2. Resuming from step 7 in second pass, AND step 7 is not complete
+                    # Note: If step 6(y) just ran, always run step 7(y) even if file exists (it's from first pass)
+                    should_run_step7_second = step6_second_ran or (second_pass_start_step == 7 and not second_pass_complete_check)
+                    if should_run_step7_second:
+                        print("-> Running Step 7 (second pass, with tropo)...")
+                        parms.set('subtr_tropo', 'y')
+                        parms.save()
+                        parms.load()
+                        stamps_step.run(7, 7, True)
         # stamps_step.run(8, 8, True)  # Step 8 if needed
         
         print("-> StaMPS flow completed successfully")
