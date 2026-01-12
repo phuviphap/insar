@@ -193,6 +193,26 @@ class ConfigParser:
             aoi_bbox['lon_max'] = bbox_from_json[2]
             aoi_bbox['lat_max'] = bbox_from_json[3]
         
+        # Update snap_gpt path based on platform
+        plf = platform.system()
+        snap_gpt = config.get('snap_gpt', {})
+        if plf == "Windows":
+            gpt = "C:/Program Files/snap/bin/gpt.exe"
+        elif plf == "Linux":
+            ubuntu_version = distro.version()
+            if ubuntu_version.startswith("18."):
+                gpt = os.path.split(os.path.abspath(__file__))[0].split('insar')[0] + 'snap/bin/gpt'
+            elif not os.path.exists("/usr/local/snap/bin/gpt"):
+                username = subprocess.check_output(["whoami"]).decode('utf-8').strip()
+                gpt = f"/home/{username}/snap/bin/gpt"
+            else:
+                gpt = "/usr/local/snap/bin/gpt"
+        else:
+            # Default fallback (macOS or other)
+            gpt = "/usr/local/snap/bin/gpt"
+        snap_gpt['gptbin_path'] = gpt.replace('\\', '/')
+        config['snap_gpt'] = snap_gpt
+        
         # Save updated config
         self.config['projects'][project_name] = config
         self._save_config()
