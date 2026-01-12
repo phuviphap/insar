@@ -6710,22 +6710,31 @@ class StaMPSStep:
             n_rows = int(np.ceil((ps['xy'][:, 2].max() - min_y + 1e-3) / grid_size))
             n_cols = int(np.ceil((ps['xy'][:, 1].max() - min_x + 1e-3) / grid_size))
         
-        # Auto-select IRLS if grid size >= 3000 in any dimension, otherwise fallback to SNAPHU
-        auto_select_irls = (n_rows >= 3000) and (n_cols >= 3000)
-        auto_select_irls = True
+        # Handle user's unwrap_method setting
+        user_method = options.get('unwrap_method', '').upper()
         
-        if auto_select_irls:
-            # Grid is large, auto-select IRLS
-            print(f"      -> Auto-selecting IRLS unwrapping (grid size: {n_rows} x {n_cols} >= 3000)")
-            options['unwrap_method'] = 'IRLS'
-        else:
-            # Grid is small, fallback to SNAPHU
-            if options['unwrap_method'] == 'IRLS':
-                print(f"      -> Grid size ({n_rows} x {n_cols}) < 3000, falling back to SNAPHU")
+        # If user explicitly set SNAPHU, map it to appropriate method and respect their choice
+        if user_method == 'SNAPHU':
             if small_baseline_flag != 'y':
                 options['unwrap_method'] = '3D_FULL'
             else:
                 options['unwrap_method'] = '3D'
+            print(f"      -> Using SNAPHU unwrapping as specified by user")
+        else:
+            # Auto-select IRLS if grid size >= 3000 in any dimension, otherwise keep user's choice or use defaults
+            auto_select_irls = (n_rows >= 3000) and (n_cols >= 3000)
+            
+            if auto_select_irls and user_method != 'IRLS':
+                # Grid is large, auto-select IRLS (only if user hasn't explicitly chosen a method)
+                print(f"      -> Auto-selecting IRLS unwrapping (grid size: {n_rows} x {n_cols} >= 3000)")
+                options['unwrap_method'] = 'IRLS'
+            elif not auto_select_irls and options['unwrap_method'] == 'IRLS':
+                # User chose IRLS but grid is too small, fallback to SNAPHU
+                print(f"      -> Grid size ({n_rows} x {n_cols}) < 3000, falling back to SNAPHU")
+                if small_baseline_flag != 'y':
+                    options['unwrap_method'] = '3D_FULL'
+                else:
+                    options['unwrap_method'] = '3D'
 
         # Perform unwrapping (IRLS/SNAPHU selection is handled in _uw_3d)
         ph_uw_some, msd_some = self._uw_3d(ph_w[:, unwrap_ifg_index], ps['xy'], day,
@@ -7191,6 +7200,29 @@ class StaMPSStep:
                 
                 aps = sio.loadmat(apsname)
                 aps_corr, fig_name_tca, tropo_method = self._ps_plot_tca(aps, tropo_method)
+                
+                # Align master column between uw["ph_uw"] and aps_corr
+                # IRLS removes master column before saving, SNAPHU keeps it
+                # aps_corr typically has n_ifg columns (includes master)
+                n_ifg_total = ps['n_ifg'][0][0]
+                master_ix = ps['master_ix'][0][0]
+                
+                # Check if uw["ph_uw"] has master column
+                uw_has_master = uw["ph_uw"].shape[1] == n_ifg_total
+                aps_has_master = aps_corr.shape[1] == n_ifg_total
+                
+                if uw_has_master and not aps_has_master:
+                    # uw has master but aps doesn't - add zero column to aps at master position
+                    aps_corr = np.hstack([aps_corr[:, :master_ix],
+                                         np.zeros((aps_corr.shape[0], 1)),
+                                         aps_corr[:, master_ix:]])
+                elif not uw_has_master and aps_has_master:
+                    # uw doesn't have master but aps does - remove master column from aps
+                    aps_corr = np.delete(aps_corr, master_ix, axis=1)
+                elif uw["ph_uw"].shape[1] != aps_corr.shape[1]:
+                    # Shape mismatch that we can't resolve
+                    raise ValueError(f"Cannot align APS correction: uw['ph_uw'] has {uw['ph_uw'].shape[1]} columns, aps_corr has {aps_corr.shape[1]} columns")
+                
                 uw["ph_uw"] = uw["ph_uw"] - aps_corr
             else:
                 print('         -> Warning: APS file not found, skipping APS subtraction')
@@ -7621,7 +7653,7 @@ class StaMPSStep:
         scnname = os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'step8/scn{psver}.mat')
         sio.savemat(scnname, {'ph_scn_slave': ph_scn_slave, 'ph_hpt': ph_hpt, 'ph_ramp': ph_ramp})
 
-    def _ps_setref(self, ps2):
+    def _ps_setref(self, ps2=None):
         """Find reference PS.
         
         Parameters
