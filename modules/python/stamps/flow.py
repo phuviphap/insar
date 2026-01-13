@@ -4910,9 +4910,22 @@ class StaMPSStep:
         if subset_ifg_index is None:
             subset_ifg_index = list([int(i) for i in range(ph.shape[1])])
 
+        # Convert sparse matrices from COO to CSC format if needed (scipy.io.loadmat may load as sparse COO)
+        # CSC format supports efficient column slicing ([:, i1])
+        from scipy.sparse import issparse, csc_matrix
+        if issparse(ut['dph_space_uw']):
+            dph_space_uw_dense = csc_matrix(ut['dph_space_uw'])
+        else:
+            dph_space_uw_dense = np.asarray(ut['dph_space_uw'])
+        
         predef_flag = False
+        predef_ix_dense = None
         if 'predef_ix' in ut and ut['predef_ix'].shape[0] > 0:
             predef_flag = True
+            if issparse(ut['predef_ix']):
+                predef_ix_dense = csc_matrix(ut['predef_ix'])
+            else:
+                predef_ix_dense = np.asarray(ut['predef_ix'])
 
         nrow, ncol = nzix.shape
         y, x = np.where(nzix)
@@ -4938,7 +4951,7 @@ class StaMPSStep:
             aps_range = 20000
             sigsq_noise += sigsq_aps * (1 - np.exp(-edge_length * pix_size * 3 / aps_range))
             sigsq_noise /= 10
-            dph_smooth = ut['dph_space_uw']
+            dph_smooth = dph_space_uw_dense
         else:
             with np.errstate(divide='ignore', invalid='ignore'):
                 dph_noise = ut['dph_noise']  # (nedges, nifg)
@@ -4979,7 +4992,12 @@ class StaMPSStep:
                 sigsq_noise[nan_edges] = global_med
                 sigsq_noise = alpha * sigsq_noise + (1.0 - alpha) * global_med
                 sigsq_noise = np.maximum(sigsq_noise, 1e-3)
-            dph_smooth = ut['dph_space_uw'] - ut['dph_noise']
+            # Convert dph_noise from COO to CSC if needed
+            if issparse(ut['dph_noise']):
+                dph_noise_dense = csc_matrix(ut['dph_noise'])
+            else:
+                dph_noise_dense = np.asarray(ut['dph_noise'])
+            dph_smooth = dph_space_uw_dense - dph_noise_dense
 
         # Clean up memory
         if 'dph_noise' in ut:
@@ -5124,7 +5142,14 @@ class StaMPSStep:
             for i1 in pbar:
                 try:
                     # Calculate spread and total cost - standard MATLAB approach
-                    spread_raw = ut['spread'][:, i1].toarray()  # keep 2D
+                    # Convert spread from COO to CSC if needed for column slicing
+                    if issparse(ut['spread']):
+                        spread_csc = csc_matrix(ut['spread'])
+                        spread_raw = spread_csc[:, i1].toarray()  # keep 2D
+                    else:
+                        spread_raw = ut['spread'][:, i1] if ut['spread'].ndim == 2 else ut['spread'][:, i1:i1+1]
+                    if spread_raw.ndim == 1:
+                        spread_raw = spread_raw[:, np.newaxis]  # ensure 2D
                     n_ps, n_ifg = spread_raw.shape
 
                     # Standard spread calculation (no temporal smoothing)
@@ -5135,7 +5160,13 @@ class StaMPSStep:
                     sigsqtot = sigsq + spread
                     
                     if predef_flag:
-                        sigsqtot[ut['predef_ix'][:, i1]] = 1
+                        # Extract column from CSC matrix and convert to boolean array for indexing
+                        predef_col = predef_ix_dense[:, i1]
+                        if issparse(predef_col):
+                            predef_col = predef_col.toarray().flatten().astype(bool)
+                        else:
+                            predef_col = np.asarray(predef_col).flatten().astype(bool)
+                        sigsqtot[predef_col] = 1
 
                     # Vectorized cost grid assignment with bounds checking and NaN handling
                     # Filter out NaN values before casting to avoid warnings
@@ -5160,7 +5191,20 @@ class StaMPSStep:
                     colcost[:, 1::4] = colstdgrid  # sigsq
 
                     # Calculate offset cycles - standard MATLAB approach
-                    phase_diff = ut['dph_space_uw'][:, i1] - dph_smooth[:, i1]
+                    # Extract columns from CSC matrices and convert to numpy arrays
+                    dph_col = dph_space_uw_dense[:, i1]
+                    if issparse(dph_col):
+                        dph_col = dph_col.toarray().flatten()
+                    else:
+                        dph_col = np.asarray(dph_col).flatten()
+                    
+                    dph_smooth_col = dph_smooth[:, i1]
+                    if issparse(dph_smooth_col):
+                        dph_smooth_col = dph_smooth_col.toarray().flatten()
+                    else:
+                        dph_smooth_col = np.asarray(dph_smooth_col).flatten()
+                    
+                    phase_diff = dph_col - dph_smooth_col
                     offset_cycle = phase_diff / (2 * np.pi)
                     offset_cycle = np.nan_to_num(offset_cycle, nan=0.0, posinf=0.0, neginf=0.0)
                     
@@ -6609,11 +6653,10 @@ class StaMPSStep:
             unwrap_hold_good_values = 'n'
             print('      -> Code to hold good values skipped')
 
-        # Handle SCLA subtraction
-        # For PS mode: subtract SCLA and master AOE (regardless of subtr_tropo)
-        # In second trigger (subtr_tropo='y'), ensure SCLA/master AOE are subtracted along with slave APS
+        # Handle SCLA and master AOE subtraction (ONLY in step6(y), i.e., when subtr_tropo='y')
+        # These subtractions should ONLY happen in step 6(y), not in step 6(n)
         scla_file_path = os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, sclaname)
-        if small_baseline_flag != 'y' and os.path.exists(scla_file_path):
+        if small_baseline_flag != 'y' and os.path.exists(scla_file_path) and subtr_tropo == 'y':
             print('      -> Subtracting SCLA and Master AOE...')
             scla = sio.loadmat(scla_file_path)
             if scla['K_ps_uw'].shape[1] == ps['n_ps'][0][0]:
@@ -6643,8 +6686,8 @@ class StaMPSStep:
             else:
                 print('      -> Wrong number of PS in SCLA - subtraction skipped...')
         
-        # Handle APS subtraction (only when subtr_tropo='y', i.e., second trigger of step6)
-        # In second trigger, subtract slave APS after SCLA and master AOE have been subtracted
+        # Handle slave APS subtraction (ONLY in step6(y), i.e., when subtr_tropo='y')
+        # Subtract slave APS after SCLA and master AOE have been subtracted
         if os.path.exists(f'{os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, apsname)}') and subtr_tropo == 'y':
             print('      -> Subtracting Slave APS...')
             aps = sio.loadmat(f'{os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, apsname)}')
@@ -8096,8 +8139,28 @@ class StaMPSStep:
                     else:
                         self.control_flow[step]()
                 
-                # Clear left-off.txt when patch completes successfully
-                self._clear_left_off(patch_dir)
+                # Clear left-off.txt only if both passes are complete
+                # After step7(n), left-off.txt should NOT be cleared (need to continue with step6(y)+step7(y))
+                # Only clear after step7(y) completes (both passes done)
+                should_clear_left_off = True
+                if self.end_step == 7:
+                    # Check if this is step7(n) (first pass) or step7(y) (second pass)
+                    # Get the subtr_tropo value that was used for step 7
+                    self.parms.load()
+                    current_subtr_tropo = self.parms.get('subtr_tropo', 'n')
+                    # Normalize to string and lowercase for comparison
+                    if isinstance(current_subtr_tropo, np.ndarray):
+                        current_subtr_tropo = current_subtr_tropo.item()
+                    current_subtr_tropo = str(current_subtr_tropo).lower()
+                    
+                    if current_subtr_tropo == 'n':
+                        # This is step7(n) - don't clear left-off.txt, need to continue with second pass
+                        should_clear_left_off = False
+                        print(f"   -> {patch_dir}: Step 7 (first pass) completed. Keeping left-off.txt for second pass.")
+                
+                if should_clear_left_off:
+                    # Clear left-off.txt when patch completes successfully (both passes done)
+                    self._clear_left_off(patch_dir)
                 self.current_patch_dir = None
                 self.current_step = None
 
@@ -8157,8 +8220,28 @@ class StaMPSStep:
                         else:
                             self.control_flow[step]()
                     
-                    # Clear left-off.txt when patch completes successfully
-                    self._clear_left_off(patch_dir)
+                    # Clear left-off.txt only if both passes are complete
+                    # After step7(n), left-off.txt should NOT be cleared (need to continue with step6(y)+step7(y))
+                    # Only clear after step7(y) completes (both passes done)
+                    should_clear_left_off = True
+                    if self.end_step == 7:
+                        # Check if this is step7(n) (first pass) or step7(y) (second pass)
+                        # Get the subtr_tropo value that was used for step 7
+                        self.parms.load()
+                        current_subtr_tropo = self.parms.get('subtr_tropo', 'n')
+                        # Normalize to string and lowercase for comparison
+                        if isinstance(current_subtr_tropo, np.ndarray):
+                            current_subtr_tropo = current_subtr_tropo.item()
+                        current_subtr_tropo = str(current_subtr_tropo).lower()
+                        
+                        if current_subtr_tropo == 'n':
+                            # This is step7(n) - don't clear left-off.txt, need to continue with second pass
+                            should_clear_left_off = False
+                            print(f"   -> {patch_dir}: Step 7 (first pass) completed. Keeping left-off.txt for second pass.")
+                    
+                    if should_clear_left_off:
+                        # Clear left-off.txt when patch completes successfully (both passes done)
+                        self._clear_left_off(patch_dir)
                     self.current_patch_dir = None
                     self.current_step = None
             else:
@@ -8185,19 +8268,27 @@ class StaMPSStep:
                 time.sleep(1)
                 os.rename(os.path.join(self.current_result.replace("process", "input"), 'patch.list_new'), os.path.join(self.current_result.replace("process", "input"), 'patch.list'))
 
-                # Check for left-off.txt
-                saved_patch_dir, saved_step, saved_subtr_tropo = self._load_left_off(self.patch_dir)
-                if saved_step > 0:
-                    self.start_step = saved_step
-                    # If resuming from step 6 or 7, restore subtr_tropo to match the saved pass
-                    if saved_step in [6, 7] and saved_subtr_tropo is not None:
-                        self.parms.load()
-                        current_subtr_tropo = self.parms.get('subtr_tropo', 'n')
-                        if current_subtr_tropo != saved_subtr_tropo:
-                            print(f"   -> {self.patch_dir}: Found left-off.txt at step {saved_step} with subtr_tropo='{saved_subtr_tropo}', updating parms...")
-                            self.parms.set('subtr_tropo', saved_subtr_tropo)
-                            self.parms.save()
-                    print(f"   -> {self.patch_dir}: Found left-off.txt, resuming from step {self.start_step}")
+                # Check for left-off.txt only if start_step was not explicitly provided
+                # If explicit start_step was provided, use it directly (don't check left-off.txt)
+                if start_step is None or start_step == 0:
+                    # Auto-detect: check left-off.txt
+                    saved_patch_dir, saved_step, saved_subtr_tropo = self._load_left_off(self.patch_dir)
+                    if saved_step > 0:
+                        self.start_step = saved_step
+                        # If resuming from step 6 or 7, restore subtr_tropo to match the saved pass
+                        if saved_step in [6, 7] and saved_subtr_tropo is not None:
+                            self.parms.load()
+                            current_subtr_tropo = self.parms.get('subtr_tropo', 'n')
+                            if current_subtr_tropo != saved_subtr_tropo:
+                                print(f"   -> {self.patch_dir}: Found left-off.txt at step {saved_step} with subtr_tropo='{saved_subtr_tropo}', updating parms...")
+                                self.parms.set('subtr_tropo', saved_subtr_tropo)
+                                self.parms.save()
+                        print(f"   -> {self.patch_dir}: Found left-off.txt, resuming from step {self.start_step}")
+                else:
+                    # Explicit start_step provided, use it directly (ignore left-off.txt)
+                    self.start_step = start_step
+                    if self.start_step > self.end_step:
+                        print(f"   -> {self.patch_dir}: Requested step {self.start_step} exceeds end_step {self.end_step}, skipping")
                 
                 # Set up signal handlers
                 self._setup_signal_handlers()
@@ -8221,8 +8312,28 @@ class StaMPSStep:
                     else:
                         self.control_flow[step]()
                 
-                # Clear left-off.txt when processing completes successfully
-                self._clear_left_off(self.patch_dir)
+                # Clear left-off.txt only if both passes are complete
+                # After step7(n), left-off.txt should NOT be cleared (need to continue with step6(y)+step7(y))
+                # Only clear after step7(y) completes (both passes done)
+                should_clear_left_off = True
+                if self.end_step == 7:
+                    # Check if this is step7(n) (first pass) or step7(y) (second pass)
+                    # Get the subtr_tropo value that was used for step 7
+                    self.parms.load()
+                    current_subtr_tropo = self.parms.get('subtr_tropo', 'n')
+                    # Normalize to string and lowercase for comparison
+                    if isinstance(current_subtr_tropo, np.ndarray):
+                        current_subtr_tropo = current_subtr_tropo.item()
+                    current_subtr_tropo = str(current_subtr_tropo).lower()
+                    
+                    if current_subtr_tropo == 'n':
+                        # This is step7(n) - don't clear left-off.txt, need to continue with second pass
+                        should_clear_left_off = False
+                        print(f"   -> {self.patch_dir}: Step 7 (first pass) completed. Keeping left-off.txt for second pass.")
+                
+                if should_clear_left_off:
+                    # Clear left-off.txt when processing completes successfully (both passes done)
+                    self._clear_left_off(self.patch_dir)
                 self.current_patch_dir = None
                 self.current_step = None
 
@@ -8569,6 +8680,7 @@ def run_normal(project_name=None):
                         stamps_step.run(7, 7, False)
         
         # Re-check if first pass is complete before running second pass
+        # IMPORTANT: First pass must be fully complete (step6(n) + step7(n)) before starting second pass
         first_patch = patch_dirs[0] if patch_dirs else None
         if first_patch:
             psver = stamps_step.psver
@@ -8577,41 +8689,124 @@ def run_normal(project_name=None):
             first_pass_complete = os.path.exists(step7_scla) or os.path.exists(step7_scla_sb)
         
         # Run second pass (with tropo): Step 6 -> Step 7
-        # Run if: should_run_second_pass is True AND (first pass is complete OR resuming from second pass)
-        if should_run_second_pass and (first_pass_complete or resume_subtr_tropo == 'y') and start_from_step <= 7:
-            # Step 6 (second pass)
-            step6_second_ran = False
-            # Run step 6 if: starting from step 6 OR (first pass just completed and we need to start second pass)
-            if (second_pass_start_step <= 6 and start_from_step <= 6) or (first_pass_complete and resume_step == 7 and resume_subtr_tropo == 'n'):
-                print("-> Running Step 6 (second pass, with tropo)...")
-                parms.set('subtr_tropo', 'y')
-                parms.save()
-                parms.load()
-                stamps_step.run(6, 6, True)
-                step6_second_ran = True
-            
-            # Step 7 (second pass) - run if step 6 completed OR resuming from step 7
-            if start_from_step <= 7:
-                # Check if step 7 output exists (second pass complete)
-                first_patch = patch_dirs[0] if patch_dirs else None
-                if first_patch:
-                    psver = stamps_step.psver
-                    step7_scla = os.path.join(current_result, first_patch, f'step7/scla{psver}.mat')
-                    step7_scla_sb = os.path.join(current_result, first_patch, f'step7/scla_sb{psver}.mat')
-                    second_pass_complete_check = os.path.exists(step7_scla) or os.path.exists(step7_scla_sb)
-                    
-                    # Run step 7 if:
-                    # 1. Step 6 just ran (always run step 7 after step 6 completes), OR
-                    # 2. Resuming from step 7 in second pass, AND step 7 is not complete
-                    # Note: If step 6(y) just ran, always run step 7(y) even if file exists (it's from first pass)
-                    should_run_step7_second = step6_second_ran or (second_pass_start_step == 7 and not second_pass_complete_check)
-                    if should_run_step7_second:
-                        print("-> Running Step 7 (second pass, with tropo)...")
-                        parms.set('subtr_tropo', 'y')
-                        parms.save()
-                        parms.load()
-                        stamps_step.run(7, 7, True)
+        # CRITICAL: Only run second pass if first pass is COMPLETE (step6(n) + step7(n) both done)
+        # OR if explicitly resuming from second pass (resume_subtr_tropo == 'y')
+        # This ensures correct flow: step6(n) > step7(n) > step6(y) > step7(y)
+        if should_run_second_pass and start_from_step <= 7:
+            # Only proceed if first pass is complete OR explicitly resuming from second pass
+            if first_pass_complete or resume_subtr_tropo == 'y':
+                # Step 6 (second pass)
+                step6_second_ran = False
+                # Run step 6(y) if:
+                # 1. First pass is complete (normal flow: step7(n) just finished), OR
+                # 2. Starting from step 6 in second pass (resuming), OR
+                # 3. Resuming from step 7 in second pass (but step 6(y) needs to run first)
+                # The key is: if first_pass_complete is True, we should run step6(y) regardless of start_from_step
+                should_run_step6_second = False
+                if first_pass_complete:
+                    # First pass completed, run second pass
+                    should_run_step6_second = True
+                elif resume_subtr_tropo == 'y':
+                    # Explicitly resuming from second pass
+                    if second_pass_start_step <= 6:
+                        should_run_step6_second = True
+                    elif second_pass_start_step == 7:
+                        # Resuming from step7(y), but step6(y) needs to run first
+                        should_run_step6_second = True
+                elif second_pass_start_step <= 6 and start_from_step <= 6:
+                    # Starting from step 6 in second pass
+                    should_run_step6_second = True
+                
+                if should_run_step6_second:
+                    print("-> Running Step 6 (second pass, with tropo)...")
+                    parms.set('subtr_tropo', 'y')
+                    parms.save()
+                    parms.load()
+                    # Update left-off.txt to step 6 with subtr_tropo='y' before running step6(y)
+                    # This prevents the run() method from resuming from step 7 (from first pass)
+                    for patch_dir in patch_dirs:
+                        stamps_step._save_left_off(patch_dir, 6, subtr_tropo='y')
+                    stamps_step.run(6, 6, True)
+                    step6_second_ran = True
+                
+                # Step 7 (second pass) - run if step 6 completed OR resuming from step 7
+                if start_from_step <= 7:
+                    # Check if step 7 output exists (second pass complete)
+                    first_patch = patch_dirs[0] if patch_dirs else None
+                    if first_patch:
+                        psver = stamps_step.psver
+                        step7_scla = os.path.join(current_result, first_patch, f'step7/scla{psver}.mat')
+                        step7_scla_sb = os.path.join(current_result, first_patch, f'step7/scla_sb{psver}.mat')
+                        second_pass_complete_check = os.path.exists(step7_scla) or os.path.exists(step7_scla_sb)
+                        
+                        # Run step 7 if:
+                        # 1. Step 6 just ran (always run step 7 after step 6 completes), OR
+                        # 2. Resuming from step 7 in second pass, AND step 7 is not complete
+                        # Note: If step 6(y) just ran, always run step 7(y) even if file exists (it's from first pass)
+                        should_run_step7_second = step6_second_ran or (second_pass_start_step == 7 and not second_pass_complete_check)
+                        if should_run_step7_second:
+                            print("-> Running Step 7 (second pass, with tropo)...")
+                            parms.set('subtr_tropo', 'y')
+                            parms.save()
+                            parms.load()
+                            stamps_step.run(7, 7, True)
         # stamps_step.run(8, 8, True)  # Step 8 if needed
+        
+        # Verify both passes are complete before allowing export GIS
+        # Check completion status at the end of processing
+        # left-off.txt existence indicates whether we're still mid-processing
+        both_passes_complete = False
+        
+        # Check if left-off.txt still exists (indicates processing not fully complete)
+        # If it doesn't exist, processing completed and we can check export GIS readiness
+        left_off_still_exists = False
+        if patch_dirs:
+            first_patch = patch_dirs[0]
+            saved_patch_dir, saved_step, saved_subtr_tropo = stamps_step._load_left_off(first_patch)
+            if saved_step > 0:
+                left_off_still_exists = True
+        
+        # Only verify completion if left-off.txt doesn't exist (processing completed)
+        # OR if we've completed all steps in this run (left-off.txt will be cleared)
+        # This ensures the check works correctly with resume functionality
+        if not left_off_still_exists and patch_dirs:
+            first_patch = patch_dirs[0]
+            psver = stamps_step.psver
+            
+            # Re-check first pass completion (step7(n))
+            step7_scla = os.path.join(current_result, first_patch, f'step7/scla{psver}.mat')
+            step7_scla_sb = os.path.join(current_result, first_patch, f'step7/scla_sb{psver}.mat')
+            first_pass_completed = os.path.exists(step7_scla) or os.path.exists(step7_scla_sb)
+            
+            # Check second pass completion (step7(y))
+            # Since step 7(y) may overwrite step 7(n) files, we check if second pass step 7 ran
+            # by verifying the flow executed step 7(y)
+            second_pass_completed = False
+            if 'step6_second_ran' in locals() and step6_second_ran:
+                if 'should_run_step7_second' in locals() and should_run_step7_second:
+                    # Second pass step 7 should have run, verify output exists
+                    step7_scla_smooth = os.path.join(current_result, first_patch, f'step7/scla_smooth{psver}.mat')
+                    step7_scla_smooth_sb = os.path.join(current_result, first_patch, f'step7/scla_smooth_sb{psver}.mat')
+                    second_pass_completed = (os.path.exists(step7_scla) or os.path.exists(step7_scla_sb) or
+                                            os.path.exists(step7_scla_smooth) or os.path.exists(step7_scla_smooth_sb))
+            
+            # Both passes are complete only if both completed
+            both_passes_complete = first_pass_completed and second_pass_completed
+            
+            if both_passes_complete:
+                print("-> Both first pass (step6(n)+step7(n)) and second pass (step6(y)+step7(y)) completed successfully.")
+                print("-> Export GIS can now proceed.")
+            else:
+                if not first_pass_completed:
+                    print("-> Warning: First pass (step6(n)+step7(n)) not completed. Export GIS should wait.")
+                if not second_pass_completed:
+                    print("-> Warning: Second pass (step6(y)+step7(y)) not completed. Export GIS should wait.")
+                print("-> IMPORTANT: Export GIS should ONLY run after BOTH passes complete.")
+        elif left_off_still_exists:
+            # left-off.txt still exists, meaning processing is not fully complete yet
+            # This happens when resuming or when processing was interrupted
+            # Export GIS check will be performed when processing completes and left-off.txt is cleared
+            print("-> Processing not fully complete (left-off.txt exists). Export GIS check will be performed when processing completes.")
         
         print("-> StaMPS flow completed successfully")
     except Exception as e:
