@@ -205,9 +205,6 @@ class Parms:
             
             with open(parmfile, 'w') as f:
                 json.dump(parms_dict, f, indent=4)
-            
-            # Debug: print where parms.json is being saved
-            print(f"   -> Saved parms.json to: {parmfile}")
                 
             # Log new parameters
             for key, value in self.parms.items():

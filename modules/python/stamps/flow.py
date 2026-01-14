@@ -6764,16 +6764,16 @@ class StaMPSStep:
                 options['unwrap_method'] = '3D'
             print(f"      -> Using SNAPHU unwrapping as specified by user")
         else:
-            # Auto-select IRLS if grid size >= 3000 in any dimension, otherwise keep user's choice or use defaults
-            auto_select_irls = (n_rows >= 3000) and (n_cols >= 3000)
+            # Auto-select IRLS if grid size >= 1000 in any dimension, otherwise keep user's choice or use defaults
+            auto_select_irls = (n_rows >= 1000) and (n_cols >= 1000)
             
             if auto_select_irls and user_method != 'IRLS':
                 # Grid is large, auto-select IRLS (only if user hasn't explicitly chosen a method)
-                print(f"      -> Auto-selecting IRLS unwrapping (grid size: {n_rows} x {n_cols} >= 3000)")
+                print(f"      -> Auto-selecting IRLS unwrapping (grid size: {n_rows} x {n_cols} >= 1000)")
                 options['unwrap_method'] = 'IRLS'
             elif not auto_select_irls and options['unwrap_method'] == 'IRLS':
                 # User chose IRLS but grid is too small, fallback to SNAPHU
-                print(f"      -> Grid size ({n_rows} x {n_cols}) < 3000, falling back to SNAPHU")
+                print(f"      -> Grid size ({n_rows} x {n_cols}) < 1000, falling back to SNAPHU")
                 if small_baseline_flag != 'y':
                     options['unwrap_method'] = '3D_FULL'
                 else:
@@ -6960,7 +6960,6 @@ class StaMPSStep:
         Compute the tropospheric delay map from a linear relation between phase and topography.
         The computed tropospheric delay is in the same units as the input interferogram phases.
         """
-        print("   -> Computing linear tropospheric correction...")
         self._aps_parms()
         
         # Get parameters
@@ -7157,7 +7156,6 @@ class StaMPSStep:
         return ph_all, ph_ramp
     
     def _ps_calc_scla(self, use_small_baselines = False, coest_mean_vel=False):
-        print("   -> Calculating SCLA...")
         small_baseline_flag = self.parms['small_baseline_flag']
         scla_method = self.parms['scla_method']
         subtr_tropo = self.parms['subtr_tropo']
@@ -7517,7 +7515,6 @@ class StaMPSStep:
                                     'ph_scla': ph_scla, 'ph_ramp': ph_ramp})
 
     def _ps_scn_filt(self):
-        print("   -> Estimating other spatially-correlated noise...")
         # Get parameters
         psver = 2
         time_win = self.parms['scn_time_win']
@@ -7818,7 +7815,6 @@ class StaMPSStep:
 
     ##################### STEPS #####################    
     def _stamps_1(self):
-        print("-> Loading PS candidates...")
         self.parms.load()
         self.small_baseline_flag = self.parms.get('small_baseline_flag')
         if self.start_step >= 1 and self.end_step < 2:
@@ -7833,7 +7829,6 @@ class StaMPSStep:
             self._update_psver(1, self.patch_dir)
         
     def _stamps_2(self, est_gamma_flag=None):
-        print("-> Estimating coherence of PS candidates...")
         self.parms.load()
         self.quick_est_gamma_flag = self.parms.get('quick_est_gamma_flag')
         if self.start_step <= 2 and self.end_step >= 2:
@@ -8096,25 +8091,22 @@ class StaMPSStep:
                                 self.parms.load()
                                 current_subtr_tropo = self.parms.get('subtr_tropo', 'n')
                                 if current_subtr_tropo != saved_subtr_tropo:
-                                    print(f"   -> {patch_dir}: Found left-off.txt at step {saved_step} with subtr_tropo='{saved_subtr_tropo}', updating parms...")
                                     self.parms.set('subtr_tropo', saved_subtr_tropo)
                                     self.parms.save()
-                            print(f"   -> {patch_dir}: Found left-off.txt, resuming from step {self.start_step}")
+                            # Only print resume message if resuming from a step > 1
+                            if self.start_step > 1:
+                                print(f"   -> {patch_dir}: Resuming from step {self.start_step}")
                     else:
                         self.start_step = 1
-                        print(f"   -> {patch_dir}: No left-off.txt found, starting from step 1")
                     
                     if self.start_step > self.end_step:
                         print(f"   -> {patch_dir}: Already completed up to end stage {self.end_step}")
                         # Don't clear left-off.txt here - it might be needed for next end_step
                         continue  # Skip this patch for this end_step
-                    elif self.start_step > 1:
-                        print(f"   -> {patch_dir}: Resuming from step {self.start_step}")
                 elif start_step is not None and start_step > 0:
                     # Explicit start_step provided, use it directly
                     self.start_step = start_step
                     if self.start_step > self.end_step:
-                        print(f"   -> {patch_dir}: Requested step {self.start_step} exceeds end_step {self.end_step}, skipping")
                         continue
 
                 # Set up signal handlers for this patch
@@ -8156,7 +8148,6 @@ class StaMPSStep:
                     if current_subtr_tropo == 'n':
                         # This is step7(n) - don't clear left-off.txt, need to continue with second pass
                         should_clear_left_off = False
-                        print(f"   -> {patch_dir}: Step 7 (first pass) completed. Keeping left-off.txt for second pass.")
                 
                 if should_clear_left_off:
                     # Clear left-off.txt when patch completes successfully (both passes done)
@@ -8237,7 +8228,6 @@ class StaMPSStep:
                         if current_subtr_tropo == 'n':
                             # This is step7(n) - don't clear left-off.txt, need to continue with second pass
                             should_clear_left_off = False
-                            print(f"   -> {patch_dir}: Step 7 (first pass) completed. Keeping left-off.txt for second pass.")
                     
                     if should_clear_left_off:
                         # Clear left-off.txt when patch completes successfully (both passes done)
@@ -8280,15 +8270,16 @@ class StaMPSStep:
                             self.parms.load()
                             current_subtr_tropo = self.parms.get('subtr_tropo', 'n')
                             if current_subtr_tropo != saved_subtr_tropo:
-                                print(f"   -> {self.patch_dir}: Found left-off.txt at step {saved_step} with subtr_tropo='{saved_subtr_tropo}', updating parms...")
                                 self.parms.set('subtr_tropo', saved_subtr_tropo)
                                 self.parms.save()
-                        print(f"   -> {self.patch_dir}: Found left-off.txt, resuming from step {self.start_step}")
+                        # Only print resume message if resuming from a step > 1
+                        if self.start_step > 1:
+                            print(f"   -> {self.patch_dir}: Resuming from step {self.start_step}")
                 else:
                     # Explicit start_step provided, use it directly (ignore left-off.txt)
                     self.start_step = start_step
                     if self.start_step > self.end_step:
-                        print(f"   -> {self.patch_dir}: Requested step {self.start_step} exceeds end_step {self.end_step}, skipping")
+                        return
                 
                 # Set up signal handlers
                 self._setup_signal_handlers()
@@ -8520,13 +8511,10 @@ def run_normal(project_name=None):
             resume_step = saved_step
             resume_subtr_tropo = saved_subtr_tropo
             tropo_info = f" (subtr_tropo={resume_subtr_tropo})" if resume_subtr_tropo else ""
-            print(f"-> Found left-off.txt in {first_patch}, will resume from step {resume_step}{tropo_info}")
-            
             # If resuming from step 6 or 7, restore subtr_tropo to match the saved pass
             if resume_step in [6, 7] and resume_subtr_tropo is not None:
                 current_subtr_tropo = parms.get('subtr_tropo', 'n')
                 if current_subtr_tropo != resume_subtr_tropo:
-                    print(f"-> Updating parms.subtr_tropo to '{resume_subtr_tropo}' to match saved state...")
                     parms.set('subtr_tropo', resume_subtr_tropo)
                     parms.save()
                     parms.load()
@@ -8578,7 +8566,6 @@ def run_normal(project_name=None):
             resume_from_first_pass = True
             resume_from_second_pass = False
         
-        print(f"-> Resuming from step {start_from_step}, will continue through all remaining steps")
     
     try:
         # Run steps 1-5 (PART1) - run if start_from_step <= target step
@@ -8658,7 +8645,6 @@ def run_normal(project_name=None):
                 stamps_step.run(6, 6, True, aps_flag=True)
                 step6_first_ran = True
                 # Call _aps_linear() after step6(n) completes
-                print("-> Computing APS linear correction after step6(n)...")
                 stamps_step._aps_linear()
             
             # Step 7 (first pass) - only run if step 6 completed (or we're resuming from step 7)
@@ -8794,7 +8780,6 @@ def run_normal(project_name=None):
             both_passes_complete = first_pass_completed and second_pass_completed
             
             if both_passes_complete:
-                print("-> Both first pass (step6(n)+step7(n)) and second pass (step6(y)+step7(y)) completed successfully.")
                 print("-> Export GIS can now proceed.")
             else:
                 if not first_pass_completed:
@@ -8805,10 +8790,8 @@ def run_normal(project_name=None):
         elif left_off_still_exists:
             # left-off.txt still exists, meaning processing is not fully complete yet
             # This happens when resuming or when processing was interrupted
-            # Export GIS check will be performed when processing completes and left-off.txt is cleared
-            print("-> Processing not fully complete (left-off.txt exists). Export GIS check will be performed when processing completes.")
+            pass
         
-        print("-> StaMPS flow completed successfully")
     except Exception as e:
         import traceback
         print(f"-> ERROR: StaMPS flow failed: {e}")
