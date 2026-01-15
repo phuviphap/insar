@@ -5,7 +5,7 @@ import sys
 import warnings
 
 from scipy import linalg
-from scipy.interpolate import CubicSpline
+from scipy.interpolate import CubicSpline, LinearNDInterpolator, NearestNDInterpolator
 from scipy.signal import savgol_filter
 from scipy.spatial import cKDTree
 
@@ -1086,58 +1086,900 @@ class StaMPSEXE:
         
         return all_complete
     
-    def run(self):
-        self.csv_files = []
-
-        # Process each detected result folder
-        for result_folder in self.result_folders:
-            print(f"\n-> Processing result folder: {result_folder}")
+    def _find_latest_result_folders(self):
+        """
+        Find the latest result folders for both DESCENDING and ASCENDING tracks.
+        Returns tuple (descending_folder, ascending_folder) or (None, None) if not found.
+        """
+        import re
+        from pathlib import Path
+        
+        # Get results directory from config
+        stamp_folder = self.config.get('project_definition', {}).get('stamp_folder', '')
+        if not stamp_folder or not os.path.exists(stamp_folder):
+            # Fallback: try to find results folder relative to project root
+            project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+            stamp_folder = os.path.join(project_root, 'results')
+        
+        if not os.path.exists(stamp_folder):
+            print(f"-> Warning: Results folder not found: {stamp_folder}")
+            return None, None
+        
+        # Pattern: INSAR_YYYYMMDD_<anything>_v<number>
+        pattern = re.compile(
+            r"INSAR_(\d{8})_.*_v(\d+)$",
+            re.IGNORECASE
+        )
+        
+        valid_folders = []
+        
+        for subdir in Path(stamp_folder).iterdir():
+            if not subdir.is_dir():
+                continue
             
-            # Check if StaMPS processing is already complete
-            if self._is_stamps_complete(result_folder):
-                print(f"-> StaMPS processing already complete for {os.path.dirname(result_folder)}, skipping...")
-                # Still export CSV/shapefiles - jump to export section
-                result_folder_skipped = result_folder
-                # Set flag to skip processing but continue to export
-                skip_processing = True
-            else:
-                skip_processing = False
-                result_folder_skipped = None
+            m = pattern.match(subdir.name)
+            if not m:
+                continue
             
-            if not skip_processing:
-                # Run StaMPS flow for this result folder
-                print(f"-> Running StaMPS flow for {os.path.dirname(result_folder)}...")
+            master_date, version = m.groups()
+            version = int(version)
+            
+            # Check for orbit.txt to validate it's a complete result folder
+            orbit_files = list(subdir.rglob("orbit.txt"))
+            if not orbit_files:
+                continue
+            
+            # Check for output folder with CSV files
+            output_folder = subdir / "output"
+            if not output_folder.exists():
+                continue
+            
+            csv_files = list(output_folder.glob("*_cr.csv"))
+            if not csv_files:
+                continue
+            
+            valid_folders.append({
+                "path": str(subdir),
+                "version": version,
+                "master_date": master_date
+            })
+        
+        if len(valid_folders) < 2:
+            print(f"-> Warning: Less than two valid INSAR folders found. Found {len(valid_folders)} folders.")
+            return None, None
+        
+        # Sort by version (ascending)
+        valid_folders.sort(key=lambda x: x["version"])
+        
+        # Take first two (lowest versions)
+        latest_descending = valid_folders[0]
+        latest_ascending = valid_folders[1]
+        
+        return latest_descending['path'], latest_ascending['path']
+    
+    def _build_time_vector_from_displacement(self, df, label=None, date_format='%Y%m%d', year_factor=365.25, verbose=True):
+        """Build a time vector (in years) from displacement columns DYYYYMMDD."""
+        time_cols = [col for col in df.columns if col.startswith('D')]
+        if not time_cols:
+            raise ValueError("No displacement columns starting with 'D' found")
+        
+        dates = pd.to_datetime([col[1:] for col in time_cols], format=date_format)
+        ref_date = dates[0]
+        time_years = (dates - ref_date).days / year_factor
+        time_map = dict(zip(time_cols, time_years))
+        
+        return time_cols, time_years, time_map
+    
+    def _extract_scalar_from_vector(self, series, index=0):
+        """Extract scalar value from vector column (handles both list/tuple and string formats)."""
+        result = []
+        for val in series:
+            if isinstance(val, (list, tuple)) and len(val) > index:
+                result.append(float(val[index]))
+            elif isinstance(val, str) and val.startswith('['):
                 try:
-
-                    # Store original current_result
-                    original_current_result = self.config["processing_parameters"]["current_result"]
-
-                    # Update config for this result folder so run_normal uses the correct path
-                    if "PART" in result_folder:
-                        self.config["processing_parameters"]["current_result"] = os.path.dirname(result_folder)
-
-                    # Temporarily save config so run_normal() can read the updated current_result
-                    self.config_parser.update_project_config(self.project_name, self.config)
-
-                    # Run the complete StaMPS workflow using run_normal function
-                    # Pass the project_name to ensure it uses the correct direction-specific config
-                    run_normal(project_name=self.project_name)
-
-                    # Restore the original config after processing
-                    original_config = self.config_parser.get_project_config(self.project_name)
-                    # Keep the current_result as the base path, not the PART-specific path
-                    # Normalize to ensure it's always the main folder
-                    original_config["processing_parameters"]["current_result"] = self._normalize_to_main_folder(self.current_result_base)
-                    self.config_parser.update_project_config(self.project_name, original_config)
-
-                    print(f"-> StaMPS flow completed for {os.path.dirname(result_folder)}")
-
-                except Exception as e:
-                    print(f"-> Error running StaMPS flow for {os.path.dirname(result_folder)}: {e}")
+                    import ast
+                    parsed = ast.literal_eval(val)
+                    if isinstance(parsed, (list, tuple)) and len(parsed) > index:
+                        result.append(float(parsed[index]))
+                    else:
+                        result.append(float(val) if not np.isnan(float(val)) else np.nan)
+                except:
+                    try:
+                        result.append(float(val))
+                    except:
+                        result.append(np.nan)
+            else:
+                try:
+                    result.append(float(val))
+                except:
+                    result.append(np.nan)
+        return np.array(result)
+    
+    def _compute_ps_residuals(self, df, time_years, verbose=True):
+        """Fast, vectorized computation of PS residuals."""
+        if verbose:
+            print("=" * 80)
+            print("FAST residual computation (vectorized)")
+            print("=" * 80)
+        
+        time_years = np.asarray(time_years, dtype=float)
+        static_cols = ['CODE', 'LON', 'LAT', 'VLOS', 'INC', 'HEIGHT', 'COHERENCE']
+        time_cols = [c for c in df.columns if c.startswith('D')]
+        
+        if len(time_cols) != len(time_years):
+            raise ValueError("time_years length mismatch")
+        
+        D = df[time_cols].to_numpy(dtype=float)
+        # Extract scalar VLOS (first element if vector, otherwise use as-is)
+        V = self._extract_scalar_from_vector(df['VLOS'], index=0)[:, None]
+        t = time_years[None, :]
+        
+        N, T = D.shape
+        
+        t_mean = t.mean()
+        d_mean = D.mean(axis=1)
+        denom = ((t - t_mean) ** 2).sum()
+        slope = ((t - t_mean) * (D - d_mean[:, None])).sum(axis=1) / denom
+        intercept = d_mean - slope * t_mean
+        
+        D_model = V * t + intercept[:, None]
+        E = D - D_model
+        
+        ss_tot = ((D - d_mean[:, None]) ** 2).sum(axis=1)
+        ss_res = ((D - (slope[:, None] * t + intercept[:, None])) ** 2).sum(axis=1)
+        r_squared = 1.0 - ss_res / ss_tot
+        velocity_std_err = np.sqrt(ss_res / (T - 2) / denom)
+        mean_residual_mag = np.mean(np.abs(E), axis=1)
+        
+        result = df[static_cols].copy()
+        result['REGRESSED_INTERCEPT_b'] = intercept
+        # Store scalar VLOS (extract first element if vector)
+        vlos_scalar = self._extract_scalar_from_vector(df['VLOS'], index=0)
+        result['VLOS_USED_FOR_EPSILON'] = vlos_scalar
+        result['R_SQUARED_OF_FIT'] = r_squared
+        result['VELOCITY_STD_ERR'] = velocity_std_err
+        result['MEAN_RESIDUAL_MAG'] = mean_residual_mag
+        
+        for i, col in enumerate(time_cols):
+            result['E' + col[1:]] = E[:, i]
+        
+        if verbose:
+            print(f"✅ Processed {N} PS points × {T} epochs (vectorized)")
+        
+        return result
+    
+    def _compute_residual_sigma(self, results_df, epsilon_prefix='E', verbose=True):
+        """Compute residual uncertainty (sigma) for each PS point."""
+        if verbose:
+            print("=" * 80)
+            print("Calculating sigma (uncertainty) of residuals")
+            print("=" * 80)
+        
+        epsilon_cols = [col for col in results_df.columns if col.startswith(epsilon_prefix)]
+        k = len(epsilon_cols)
+        
+        if k == 0:
+            raise ValueError("No residual columns found")
+        
+        degrees_of_freedom = k - 2
+        if degrees_of_freedom <= 0:
+            raise ValueError(f"Degrees of freedom <= 0 (k={k}). Need k >= 3.")
+        
+        results_df_out = results_df.copy()
+        ssr = (results_df_out[epsilon_cols] ** 2).sum(axis=1)
+        results_df_out['SUM_SQUARED_EPSILON'] = ssr
+        sigma = np.sqrt(ssr / degrees_of_freedom)
+        results_df_out['SIGMA_RESIDUALS'] = sigma
+        
+        if verbose:
+            print(f"✅ Calculated sigma of residuals")
+            print(f"   Mean sigma: {sigma.mean():.4f} mm")
+        
+        return results_df_out
+    
+    def _extract_heading_from_result_folder(self, result_folder, rslc_subpath="raw/rslc", verbose=True):
+        """Extract heading angles from Gamma .rslc.par files."""
+        import re
+        
+        rslc_dir = os.path.join(result_folder, rslc_subpath)
+        if not os.path.isdir(rslc_dir):
+            raise FileNotFoundError(f"RSLC directory not found: {rslc_dir}")
+        
+        heading_data = []
+        for root, _, files in os.walk(rslc_dir):
+            for fname in files:
+                if not fname.endswith(".rslc.par"):
                     continue
+                
+                par_path = os.path.join(root, fname)
+                try:
+                    with open(par_path, "r") as f:
+                        for line in f:
+                            if "heading" in line.lower():
+                                parts = line.split(":")
+                                if len(parts) < 2:
+                                    continue
+                                
+                                match = re.search(r"([-+]?\d*\.\d+|\d+)", parts[1])
+                                if not match:
+                                    continue
+                                
+                                heading = float(match.group(1))
+                                date_match = re.search(r"\d{8}", fname)
+                                date = date_match.group(0) if date_match else "unknown"
+                                
+                                heading_data.append({
+                                    "date": date,
+                                    "heading_angle": heading,
+                                    "file": fname
+                                })
+                                break
+                except Exception as e:
+                    if verbose:
+                        print(f"Warning: failed to read {par_path} ({e})")
+        
+        if not heading_data:
+            return pd.DataFrame(columns=["date", "heading_angle", "file"])
+        
+        df = pd.DataFrame(heading_data)
+        df = df.sort_values("date").reset_index(drop=True)
+        return df
+    
+    def _compute_has_matrix_eu(self, df, heading_df, heading_row=0):
+        """Compute HAS matrix coefficients (East, Up) for an E–U deformation model."""
+        df_incidence = df.set_index('CODE')
+        theta = np.deg2rad(df_incidence['INC'].values)
+        heading_deg = heading_df.loc[heading_row, 'heading_angle']
+        alpha_rad = np.deg2rad(heading_deg)
+        
+        A_E = -np.sin(theta) * np.cos(alpha_rad)
+        A_U = np.cos(theta)
+        
+        df_incidence['HAS_A_E'] = A_E
+        df_incidence['HAS_A_U'] = A_U
+        return df_incidence
+    
+    def _fast_interpolate(self, src_x, src_y, src_v, target_x, target_y, max_distance_km=5.0, power=2):
+        """Interpolate values from source grid to target grid.
+        
+        Uses:
+        - Linear interpolation (Delaunay triangulation) for points inside convex hull
+        - Inverse Distance Weighting (IDW) for edge points with distance threshold
+        - Points beyond threshold remain NaN (excluded from decomposition)
+        
+        Parameters
+        ----------
+        src_x, src_y : array-like
+            Source grid coordinates (longitude, latitude)
+        src_v : array-like
+            Source values to interpolate
+        target_x, target_y : array-like
+            Target grid coordinates
+        max_distance_km : float, optional
+            Maximum distance (in km) for IDW interpolation at edges. Default: 5.0 km
+        power : float, optional
+            Power parameter for IDW (higher = more weight to closer points). Default: 2
+        
+        Returns
+        -------
+        result : ndarray
+            Interpolated values on target grid
+        n_nans : int
+            Number of points that remain NaN (beyond threshold)
+        """
+        points_src = list(zip(src_x, src_y))
+        
+        # Step 1: Linear interpolation (high accuracy inside convex hull)
+        lin_interp = LinearNDInterpolator(points_src, src_v)
+        result = lin_interp(target_x, target_y)
+        
+        # Step 2: Handle edge points (NaNs) with IDW
+        nan_mask = np.isnan(result)
+        n_nans_before = np.sum(nan_mask)
+        
+        if n_nans_before > 0:
+            # Convert lat/lon to approximate km for distance calculation
+            # 1 degree lat ≈ 111 km, 1 degree lon ≈ 111 km * cos(lat)
+            from scipy.spatial.distance import cdist
+            
+            # Use approximate km conversion (good enough for distance threshold)
+            # For more accuracy, could use geopy or similar, but this is faster
+            src_coords_km = np.column_stack([
+                src_y * 111.0,  # latitude to km
+                src_x * 111.0 * np.cos(np.radians(np.mean(src_y)))  # longitude to km
+            ])
+            target_coords_km = np.column_stack([
+                target_y[nan_mask] * 111.0,
+                target_x[nan_mask] * 111.0 * np.cos(np.radians(np.mean(target_y[nan_mask])))
+            ])
+            
+            # Calculate distances from each NaN point to all source points
+            distances = cdist(target_coords_km, src_coords_km)  # shape: (n_nans, n_src)
+            
+            # Apply IDW for points within threshold
+            max_distance_km_val = max_distance_km
+            for i, (tgt_idx, dist_row) in enumerate(zip(np.where(nan_mask)[0], distances)):
+                # Find source points within threshold
+                within_threshold = dist_row < max_distance_km_val
+                
+                if np.any(within_threshold):
+                    # Get distances and values for points within threshold
+                    valid_distances = dist_row[within_threshold]
+                    valid_values = src_v[within_threshold]
+                    
+                    # Avoid division by zero (if distance is exactly 0, use that value)
+                    zero_dist_mask = valid_distances < 1e-6
+                    if np.any(zero_dist_mask):
+                        result[tgt_idx] = valid_values[zero_dist_mask][0]
+                    else:
+                        # IDW: weighted average where weight = 1 / distance^power
+                        weights = 1.0 / (valid_distances ** power)
+                        result[tgt_idx] = np.average(valid_values, weights=weights)
+                # else: remains NaN (beyond threshold)
+        
+        n_nans_after = np.sum(np.isnan(result))
+        
+        return result, n_nans_after
+    
+    def _decompose_vlos_and_displacement(self, df_desc, df_asc, df_out, heading_df_desc, output_path, descending_color_schema=None):
+        """Decompose VLOS and displacement into East and Up components."""
+        print("=" * 80)
+        print("COMBINED VLOS + DISPLACEMENT DECOMPOSITION")
+        print("=" * 80)
+        
+        # Geometry
+        HEADING_DESC = heading_df_desc["heading_angle"].min()
+        theta = np.radians(df_desc["INC"].values)
+        alpha = np.radians(HEADING_DESC)
+        
+        A2_E = -np.sin(theta) * np.cos(alpha)
+        A2_U = np.cos(theta)
+        
+        A1_E = df_out["HAS_E_ASC_INTERP"].values
+        A1_U = df_out["HAS_U_ASC_INTERP"].values
+        
+        # Velocity decomposition
+        print("🧮 Solving VLOS velocity decomposition...")
+        
+        # Extract scalar VLOS values (first element if vector)
+        u1 = self._extract_scalar_from_vector(df_out["VLOS_ASC_INTERP"], index=0)
+        u2 = self._extract_scalar_from_vector(df_desc["VLOS"], index=0)
+        
+        s1 = df_out["SIGMA_ASC_INTERP"].values
+        s2 = df_desc["SIGMA_RESIDUALS"].values
+        
+        w1 = np.where(s1 > 1e-6, 1 / s1**2, 0.0)
+        w2 = np.where(s2 > 1e-6, 1 / s2**2, 0.0)
+        
+        M11 = A1_E*w1*A1_E + A2_E*w2*A2_E
+        M12 = A1_E*w1*A1_U + A2_E*w2*A2_U
+        M22 = A1_U*w1*A1_U + A2_U*w2*A2_U
+        
+        V1 = A1_E*w1*u1 + A2_E*w2*u2
+        V2 = A1_U*w1*u1 + A2_U*w2*u2
+        
+        Det = M11*M22 - M12*M12
+        valid = np.abs(Det) > 1e-9
+        
+        vlos_global = np.full_like(u2, np.nan)
+        vE = np.full_like(vlos_global, np.nan)
+        vU = np.full_like(vlos_global, np.nan)
+        vN = np.full_like(vlos_global, np.nan)
+        
+        vE[valid] = (M22[valid]*V1[valid] - M12[valid]*V2[valid]) / Det[valid]
+        vU[valid] = (-M12[valid]*V1[valid] + M11[valid]*V2[valid]) / Det[valid]
+        
+        errE = np.full_like(vE, np.nan)
+        errU = np.full_like(vU, np.nan)
+        errN = np.full_like(vE, np.nan)
+        
+        errE[valid] = np.sqrt(M22[valid] / Det[valid])
+        errU[valid] = np.sqrt(M11[valid] / Det[valid])
+        
+        df_desc["VLOS"] = [[vlos_global[i], vE[i], vN[i], vU[i]] for i in range(len(df_desc))]
+        df_desc["SIGMA_VLOS"] = [[np.nan, errE[i], errN[i], errU[i]] for i in range(len(df_desc))]
+        
+        print(f"   ✔ Velocity solved for {valid.sum()}/{len(df_desc)} points")
+        
+        # Displacement decomposition
+        print("\n🧮 Decomposing displacement residuals...")
+        
+        e_cols_desc = [c for c in df_desc.columns if c.startswith("E")]
+        e_cols_asc = [c for c in df_asc.columns if c.startswith("E")]
+        
+        lon_asc, lat_asc = df_asc["LON"].values, df_asc["LAT"].values
+        lon_desc, lat_desc = df_desc["LON"].values, df_desc["LAT"].values
+        pts_asc = np.column_stack([lon_asc, lat_asc])
+        
+        for col_d in e_cols_desc:
+            date = col_d[1:]
+            col_a = min(e_cols_asc, key=lambda c: abs(
+                pd.to_datetime(c[1:], format='%Y%m%d', errors='coerce') - pd.to_datetime(date, format='%Y%m%d', errors='coerce')
+            ))
+            
+            u_desc = df_desc[col_d].values
+            u_asc = df_asc[col_a].values
+            
+            # Use the same interpolation approach as _fast_interpolate
+            # First try linear interpolation
+            lin = LinearNDInterpolator(pts_asc, u_asc)
+            u_asc_i = lin(lon_desc, lat_desc)
+            
+            # Fill edge points with IDW (same approach as _fast_interpolate)
+            nan = np.isnan(u_asc_i)
+            if nan.any():
+                from scipy.spatial.distance import cdist
+                
+                # Convert to approximate km
+                src_coords_km = np.column_stack([
+                    lat_asc * 111.0,
+                    lon_asc * 111.0 * np.cos(np.radians(np.mean(lat_asc)))
+                ])
+                target_coords_km = np.column_stack([
+                    lat_desc[nan] * 111.0,
+                    lon_desc[nan] * 111.0 * np.cos(np.radians(np.mean(lat_desc[nan])))
+                ])
+                
+                distances = cdist(target_coords_km, src_coords_km)
+                max_distance_km = 5.0
+                power = 2
+                
+                for i, (tgt_idx, dist_row) in enumerate(zip(np.where(nan)[0], distances)):
+                    within_threshold = dist_row < max_distance_km
+                    if np.any(within_threshold):
+                        valid_distances = dist_row[within_threshold]
+                        valid_values = u_asc[within_threshold]
+                        
+                        zero_dist_mask = valid_distances < 1e-6
+                        if np.any(zero_dist_mask):
+                            u_asc_i[tgt_idx] = valid_values[zero_dist_mask][0]
+                        else:
+                            weights = 1.0 / (valid_distances ** power)
+                            u_asc_i[tgt_idx] = np.average(valid_values, weights=weights)
+                # Points beyond threshold remain NaN
+            
+            d_global = np.full_like(u_desc, np.nan)
+            
+            V1d = A1_E*w1*u_asc_i + A2_E*w2*u_desc
+            V2d = A1_U*w1*u_asc_i + A2_U*w2*u_desc
+            
+            dE = np.full_like(d_global, np.nan)
+            dU = np.full_like(d_global, np.nan)
+            dN = np.full_like(d_global, np.nan)
+            
+            dE[valid] = (M22[valid]*V1d[valid] - M12[valid]*V2d[valid]) / Det[valid]
+            dU[valid] = (-M12[valid]*V1d[valid] + M11[valid]*V2d[valid]) / Det[valid]
+            
+            errE = np.full_like(dE, np.nan)
+            errU = np.full_like(dU, np.nan)
+            errN = np.full_like(dE, np.nan)
+            err_global = np.full_like(d_global, np.nan)
+            
+            df_desc[f"D{date}"] = [
+                [d_global[i], dE[i], dN[i], dU[i], err_global[i], errE[i], errN[i], errU[i]]
+                for i in range(len(df_desc))
+            ]
+            
+            df_desc.drop(columns=[col_d], inplace=True)
+            print(f"   ✔ {date}: decomposed")
+        
+        # Apply time-series decomposition
+        print("\n🧮 Applying time-series decomposition to 3D result...")
+        df_desc = self._apply_ts_decomposition_to_3d(df_desc, descending_color_schema)
+        
+        # Save
+        os.makedirs(os.path.dirname(output_path), exist_ok=True)
+        df_desc.to_csv(output_path, index=False)
+        
+        print("\n" + "=" * 80)
+        print("✅ COMBINED DECOMPOSITION COMPLETE")
+        print(f"Saved to: {output_path}")
+        print("=" * 80)
+        
+        return df_desc
+    
+    def _extract_vector_component(self, series, index):
+        """Extract component from vector column (handles both list/tuple and string formats)."""
+        result = []
+        for val in series:
+            if isinstance(val, (list, tuple)) and len(val) > index:
+                result.append(val[index])
+            elif isinstance(val, str) and val.startswith('['):
+                try:
+                    import ast
+                    parsed = ast.literal_eval(val)
+                    if isinstance(parsed, (list, tuple)) and len(parsed) > index:
+                        result.append(parsed[index])
+                    else:
+                        result.append(np.nan)
+                except:
+                    result.append(np.nan)
+            else:
+                result.append(np.nan)
+        return result
+    
+    def _apply_ts_decomposition_to_3d(self, df_3d, descending_color_schema=None):
+        """Apply time-series decomposition to 3D decomposition result and apply color schema.
+        
+        Parameters
+        ----------
+        df_3d : pd.DataFrame
+            3D decomposition result DataFrame
+        descending_color_schema : dict, optional
+            Color schema from descending orbit CSV COLOR column (already computed during export)
+        """
+        # Extract D columns (displacement time series)
+        d_cols = [c for c in df_3d.columns if c.startswith('D') and len(c) == 9]  # DYYYYMMDD format
+        
+        if not d_cols:
+            print("   -> Warning: No displacement columns found for time-series decomposition")
+            return df_3d
+        
+        # Extract East and Up components from vector columns
+        # D columns are vectors: [d_global, dE, dN, dU, err_global, errE, errN, errU]
+        # VLOS is also vector: [vlos_global, vE, vN, vU]
+        east_cols = {}
+        up_cols = {}
+        
+        for col in d_cols:
+            # Extract East (index 1) and Up (index 3) components from vector
+            east_vals = self._extract_vector_component(df_3d[col], index=1)  # dE
+            up_vals = self._extract_vector_component(df_3d[col], index=3)     # dU
+            east_cols[f'E{col[1:]}'] = east_vals
+            up_cols[f'U{col[1:]}'] = up_vals
+        
+        # Create temporary DataFrames for time-series decomposition
+        df_east = df_3d[['CODE', 'LON', 'LAT']].copy()
+        df_up = df_3d[['CODE', 'LON', 'LAT']].copy()
+        
+        for col_name, values in east_cols.items():
+            df_east[col_name] = values
+        for col_name, values in up_cols.items():
+            df_up[col_name] = values
+        
+        # Apply time-series decomposition to East component
+        print("   -> Extracting seasonal components for East component...")
+        try:
+            season_df_east = self.extract_seasonal(df_east)
+            df_east = self.update_ts_auto(df_east, season_df_east, residual_threshold=0.5, 
+                                         master_date_str=sorted(d_cols, key=lambda x: int(x[1:]))[0][1:9])
+            
+            # Update D columns with decomposed East values
+            for col in d_cols:
+                date = col[1:]
+                east_col = f'E{date}'
+                if east_col in df_east.columns:
+                    # Update the East component (index 1) in the vector
+                    updated_vectors = []
+                    for i, val in enumerate(df_3d[col]):
+                        if isinstance(val, (list, tuple)) and len(val) >= 4:
+                            new_val = list(val)
+                            new_val[1] = df_east[east_col].iloc[i]  # Update dE
+                            updated_vectors.append(new_val)
+                        elif isinstance(val, str) and val.startswith('['):
+                            try:
+                                import ast
+                                parsed = ast.literal_eval(val)
+                                if isinstance(parsed, (list, tuple)) and len(parsed) >= 4:
+                                    new_val = list(parsed)
+                                    new_val[1] = df_east[east_col].iloc[i]
+                                    updated_vectors.append(new_val)
+                                else:
+                                    updated_vectors.append(val)
+                            except:
+                                updated_vectors.append(val)
+                        else:
+                            updated_vectors.append(val)
+                    df_3d[col] = updated_vectors
+            print("   -> ✅ East component time-series decomposition complete")
+        except Exception as e:
+            print(f"   -> Warning: Could not apply time-series decomposition to East component: {e}")
+        
+        # Apply time-series decomposition to Up component
+        print("   -> Extracting seasonal components for Up component...")
+        try:
+            season_df_up = self.extract_seasonal(df_up)
+            df_up = self.update_ts_auto(df_up, season_df_up, residual_threshold=0.5, 
+                                        master_date_str=sorted(d_cols, key=lambda x: int(x[1:]))[0][1:9])
+            
+            # Update D columns with decomposed Up values
+            for col in d_cols:
+                date = col[1:]
+                up_col = f'U{date}'
+                if up_col in df_up.columns:
+                    # Update the Up component (index 3) in the vector
+                    updated_vectors = []
+                    for i, val in enumerate(df_3d[col]):
+                        if isinstance(val, (list, tuple)) and len(val) >= 4:
+                            new_val = list(val)
+                            new_val[3] = df_up[up_col].iloc[i]  # Update dU
+                            updated_vectors.append(new_val)
+                        elif isinstance(val, str) and val.startswith('['):
+                            try:
+                                import ast
+                                parsed = ast.literal_eval(val)
+                                if isinstance(parsed, (list, tuple)) and len(parsed) >= 4:
+                                    new_val = list(parsed)
+                                    new_val[3] = df_up[up_col].iloc[i]
+                                    updated_vectors.append(new_val)
+                                else:
+                                    updated_vectors.append(val)
+                            except:
+                                updated_vectors.append(val)
+                        else:
+                            updated_vectors.append(val)
+                    df_3d[col] = updated_vectors
+            print("   -> ✅ Up component time-series decomposition complete")
+        except Exception as e:
+            print(f"   -> Warning: Could not apply time-series decomposition to Up component: {e}")
+        
+        # Use descending color schema from COLOR column (already computed during export)
+        if descending_color_schema is not None:
+            # Use the color schema directly from descending result COLOR column
+            legend_values = descending_color_schema
+        else:
+            # Fallback: if color schema not found, create a simple default one
+            print("   -> Warning: Color schema not found in descending result, using default")
+            legend_values = {"legend_settings": [{"upper_threshold": 0, "color": "#000000"}]}
+        
+        # Add COLOR column to result
+        df_3d["COLOR"] = None
+        df_3d.at[0, "COLOR"] = legend_values
+        
+        print("   ✅ Time-series decomposition (East and Up) and color schema applied")
+        
+        return df_3d
+    
+    def _run_3d_decomposition(self):
+        """Run 3D decomposition pipeline once after both orbits are complete."""
+        print("\n" + "=" * 80)
+        print("STARTING 3D DECOMPOSITION PIPELINE")
+        print("=" * 80)
+        
+        try:
+            # Find latest result folders
+            desc_folder, asc_folder = self._find_latest_result_folders()
+            if desc_folder is None or asc_folder is None:
+                print("-> Skipping 3D decomposition: Could not find both DESCENDING and ASCENDING folders")
+                return
+            
+            print(f"-> Both orbits complete - proceeding with 3D decomposition")
+            print(f"   DESCENDING: {os.path.basename(desc_folder)}")
+            print(f"   ASCENDING: {os.path.basename(asc_folder)}")
+            
+            # Check if output already exists (avoid re-running)
+            base_desc_name = os.path.basename(desc_folder).split("_")[1]
+            base_asc_name = os.path.basename(asc_folder).split("_")[1]
+            output_filename = f"INSAR_{base_desc_name}{base_asc_name}_3D.csv"
+            
+            # Save to data/output folder
+            data_folder = self.config['project_definition']['data_folder']
+            output_dir = os.path.join(data_folder, "output")
+            os.makedirs(output_dir, exist_ok=True)
+            output_path = os.path.join(output_dir, output_filename)
+            
+            if os.path.exists(output_path):
+                print(f"-> 3D decomposition output already exists: {output_filename}")
+                print("-> Skipping 3D decomposition (already complete)")
+                return
+            
+            # Verify both orbits have completed exports
+            desc_output = os.path.join(desc_folder, "output")
+            asc_output = os.path.join(asc_folder, "output")
+            
+            if not os.path.exists(desc_output) or not os.path.exists(asc_output):
+                print("-> Skipping 3D decomposition: Output folders not found")
+                return
+            
+            desc_csv_files = [f for f in os.listdir(desc_output) if f.endswith('_cr.csv')]
+            asc_csv_files = [f for f in os.listdir(asc_output) if f.endswith('_cr.csv')]
+            
+            if not desc_csv_files or not asc_csv_files:
+                print("-> Skipping 3D decomposition: No CSV files found")
+                return
+            
+            # Verify both orbits have final CSV files (not just _cr.csv)
+            desc_final_csv_files = [f for f in os.listdir(desc_output) if f.endswith('.csv') and not f.endswith('_cr.csv')]
+            asc_final_csv_files = [f for f in os.listdir(asc_output) if f.endswith('.csv') and not f.endswith('_cr.csv')]
+            
+            if not desc_final_csv_files or not asc_final_csv_files:
+                print("-> Skipping 3D decomposition: Final CSV files (with color schema) not found")
+                return
+            
+            # Use first CSV file from each (or match by patch name if possible)
+            desc_csv = os.path.join(desc_output, desc_csv_files[0])
+            asc_csv = os.path.join(asc_output, asc_csv_files[0])
+            
+            print(f"-> Loading DESCENDING CSV: {os.path.basename(desc_csv)}")
+            print(f"-> Loading ASCENDING CSV: {os.path.basename(asc_csv)}")
+            
+            df_desc = pd.read_csv(desc_csv)
+            df_asc = pd.read_csv(asc_csv)
+            
+            # Parse vector columns if they were saved as strings
+            # VLOS and D columns may be vectors: VLOS=[vlos_global, vE, vN, vU], D=[d_global, dE, dN, dU, ...]
+            def parse_vector_column(series):
+                """Parse vector columns that may be stored as strings."""
+                result = []
+                for val in series:
+                    if isinstance(val, (list, tuple)):
+                        result.append(val)
+                    elif isinstance(val, str) and val.startswith('['):
+                        try:
+                            import ast
+                            parsed = ast.literal_eval(val)
+                            result.append(parsed if isinstance(parsed, (list, tuple)) else val)
+                        except:
+                            result.append(val)
+                    else:
+                        result.append(val)
+                return result
+            
+            # Parse VLOS if it's a vector (for compatibility with previously saved 3D results)
+            if 'VLOS' in df_desc.columns:
+                df_desc['VLOS'] = parse_vector_column(df_desc['VLOS'])
+            if 'VLOS' in df_asc.columns:
+                df_asc['VLOS'] = parse_vector_column(df_asc['VLOS'])
+            
+            # Parse D columns if they're vectors
+            d_cols_desc = [c for c in df_desc.columns if c.startswith('D')]
+            d_cols_asc = [c for c in df_asc.columns if c.startswith('D')]
+            for col in d_cols_desc:
+                df_desc[col] = parse_vector_column(df_desc[col])
+            for col in d_cols_asc:
+                df_asc[col] = parse_vector_column(df_asc[col])
+            
+            # Build time vectors
+            time_cols_desc, time_years_desc, _ = self._build_time_vector_from_displacement(df_desc, label="DESCENDING")
+            time_cols_asc, time_years_asc, _ = self._build_time_vector_from_displacement(df_asc, label="ASCENDING")
+            
+            # Compute residuals
+            residual_df_desc = self._compute_ps_residuals(df_desc, time_years_desc)
+            residual_df_asc = self._compute_ps_residuals(df_asc, time_years_asc)
+            
+            # Compute sigma
+            results_sigma_desc = self._compute_residual_sigma(residual_df_desc)
+            results_sigma_asc = self._compute_residual_sigma(residual_df_asc)
+            
+            # Extract headings
+            heading_df_desc = self._extract_heading_from_result_folder(desc_folder)
+            heading_df_asc = self._extract_heading_from_result_folder(asc_folder)
+            
+            if heading_df_desc.empty or heading_df_asc.empty:
+                print("-> Warning: Could not extract heading angles")
+                return
+            
+            # Compute HAS matrices
+            df_desc_has = self._compute_has_matrix_eu(results_sigma_desc, heading_df_desc)
+            df_desc_has.reset_index(inplace=True)
+            df_asc_has = self._compute_has_matrix_eu(results_sigma_asc, heading_df_asc)
+            df_asc_has.reset_index(inplace=True)
+            
+            # Ensure incidence angles are in degrees
+            if df_desc_has["INC"].mean() < 1.6:
+                df_desc_has["INC"] = np.degrees(df_desc_has["INC"])
+            if df_asc_has["INC"].mean() < 1.6:
+                df_asc_has["INC"] = np.degrees(df_asc_has["INC"])
+            
+            # Interpolate ascending data to descending grid
+            print("\n🔄 Interpolating ascending data to descending grid...")
+            cols_to_interpolate = {
+                "VLOS": "VLOS_ASC_INTERP",
+                "SIGMA_RESIDUALS": "SIGMA_ASC_INTERP",
+                "HAS_A_E": "HAS_E_ASC_INTERP",
+                "HAS_A_U": "HAS_U_ASC_INTERP"
+            }
+            
+            src_x = df_asc_has["LON"].values
+            src_y = df_asc_has["LAT"].values
+            target_x = df_desc_has["LON"].values
+            target_y = df_desc_has["LAT"].values
+            
+            df_out = df_desc_has.copy()
+            
+            for src_col, target_col_name in cols_to_interpolate.items():
+                if src_col not in df_asc_has.columns:
+                    continue
+                
+                values_to_interp = df_asc_has[src_col].values
+                interpolated_vals, n_nans = self._fast_interpolate(
+                    src_x, src_y, values_to_interp, target_x, target_y
+                )
+                df_out[target_col_name] = interpolated_vals
+                if n_nans > 0:
+                    print(f"   ✔ Interpolated {src_col} -> {target_col_name} ({n_nans} points beyond threshold remain NaN)")
+                else:
+                    print(f"   ✔ Interpolated {src_col} -> {target_col_name} (all points interpolated)")
+            
+            # Get descending color schema from exported CSV if available
+            descending_color_schema = None
+            desc_final_csv = desc_csv.replace('_cr.csv', '.csv')
+            if os.path.exists(desc_final_csv):
+                try:
+                    df_desc_final = pd.read_csv(desc_final_csv)
+                    if 'COLOR' in df_desc_final.columns:
+                        # Find first non-null COLOR value
+                        for idx in range(len(df_desc_final)):
+                            color_val = df_desc_final['COLOR'].iloc[idx]
+                            if pd.notna(color_val) and color_val is not None:
+                                import ast
+                                import json
+                                if isinstance(color_val, str):
+                                    # Try JSON first, then ast.literal_eval
+                                    try:
+                                        descending_color_schema = json.loads(color_val)
+                                    except:
+                                        try:
+                                            descending_color_schema = ast.literal_eval(color_val)
+                                        except:
+                                            pass
+                                else:
+                                    descending_color_schema = color_val
+                                break
+                except Exception as e:
+                    print(f"   -> Warning: Could not load color schema: {e}")
+            
+            # Decompose (output_path already computed above)
+            # Note: descending_color_schema is already loaded from COLOR column above
+            final_result = self._decompose_vlos_and_displacement(
+                df_desc_has, df_asc_has, df_out, heading_df_desc, output_path, descending_color_schema
+            )
+            
+            print(f"\n✅ 3D decomposition complete: {output_filename}")
+            
+        except Exception as e:
+            import traceback
+            print(f"-> Error in 3D decomposition: {e}")
+            print(f"-> Traceback: {traceback.format_exc()}")
+            # Don't raise - allow processing to continue
+    
+    def _process_single_orbit(self, result_folder, orbit_name="ORBIT"):
+        """Process a single orbit folder (StaMPS processing and export)."""
+        main_folder_name = os.path.basename(os.path.dirname(result_folder))
+        print(f"\n-> Processing {orbit_name} result folder: {result_folder}")
+        print(f"   Folder name: {main_folder_name}")
+            
+        # Check if StaMPS processing is already complete
+        if self._is_stamps_complete(result_folder):
+            print(f"-> StaMPS processing already complete for {main_folder_name}, skipping...")
+            skip_processing = True
+        else:
+            skip_processing = False
+        
+        if not skip_processing:
+            # Run StaMPS flow for this result folder
+            print(f"-> Running StaMPS flow for {main_folder_name}...")
+            try:
+                # Store original current_result
+                original_current_result = self.config["processing_parameters"]["current_result"]
+
+                # Update config for this result folder so run_normal uses the correct path
+                if "PART" in result_folder:
+                    self.config["processing_parameters"]["current_result"] = os.path.dirname(result_folder)
+
+                # Temporarily save config so run_normal() can read the updated current_result
+                self.config_parser.update_project_config(self.project_name, self.config)
+
+                # Run the complete StaMPS workflow using run_normal function
+                # Pass the project_name to ensure it uses the correct direction-specific config
+                run_normal(project_name=self.project_name)
+
+                # Restore the original config after processing
+                original_config = self.config_parser.get_project_config(self.project_name)
+                # Keep the current_result as the base path, not the PART-specific path
+                # Normalize to ensure it's always the main folder
+                original_config["processing_parameters"]["current_result"] = self._normalize_to_main_folder(self.current_result_base)
+                self.config_parser.update_project_config(self.project_name, original_config)
+
+                print(f"-> StaMPS flow completed for {main_folder_name}")
+
+            except Exception as e:
+                print(f"-> Error running StaMPS flow for {main_folder_name}: {e}")
+                raise
 
             # Export CSV data and Shapefiles for this result folder
-            print(f'-> Exporting CSV data and Shapefiles for {os.path.dirname(result_folder)}...')
+            print(f'-> Exporting CSV data and Shapefiles for {main_folder_name}...')
             try:
                 patch_paths = [os.path.join(os.path.dirname(result_folder), "process", f)
                                 for f in os.listdir(os.path.join(os.path.dirname(result_folder), "process"))
@@ -1146,8 +1988,8 @@ class StaMPSEXE:
                                     if f.startswith('PATCH_')]
 
                 if not patch_paths or not patch_identifier:
-                    print(f"   -> Warning: No PATCH folders found in {os.path.dirname(result_folder)}/process")
-                    continue
+                    print(f"   -> Warning: No PATCH folders found in {main_folder_name}/process")
+                    return
 
                 for path, identity in zip(patch_paths, patch_identifier):
                     try:
@@ -1182,14 +2024,53 @@ class StaMPSEXE:
                         # Continue with next patch instead of failing completely
                         continue
 
-                print(f"-> CSV and Shapefile export completed for {os.path.dirname(result_folder)}")
+                print(f"-> CSV and Shapefile export completed for {main_folder_name}")
 
             except Exception as e:
                 import traceback
-                print(f"-> Error exporting CSV/Shapefiles for {os.path.dirname(result_folder)}: {e}")
+                print(f"-> Error exporting CSV/Shapefiles for {main_folder_name}: {e}")
                 print(f"-> Traceback: {traceback.format_exc()}")
-                # Don't continue - let the error propagate so it's visible
                 raise
+    
+    def run(self):
+        self.csv_files = []
+        
+        # Check if we have both DESCENDING and ASCENDING orbits
+        desc_folder, asc_folder = self._find_latest_result_folders()
+        has_dual_orbits = desc_folder is not None and asc_folder is not None
+        
+        if has_dual_orbits:
+            print("\n" + "=" * 80)
+            print("DUAL ORBIT MODE DETECTED")
+            print("=" * 80)
+            print(f"-> DESCENDING orbit: {os.path.basename(desc_folder)}")
+            print(f"-> ASCENDING orbit: {os.path.basename(asc_folder)}")
+            print("-> Will process both orbits before running 3D decomposition")
+            print("=" * 80)
+            
+            # Process DESCENDING orbit
+            desc_raw_folder = os.path.join(desc_folder, "raw")
+            if os.path.exists(desc_raw_folder):
+                self._process_single_orbit(desc_raw_folder, "DESCENDING")
+            else:
+                print(f"-> Warning: DESCENDING raw folder not found: {desc_raw_folder}")
+            
+            # Process ASCENDING orbit
+            asc_raw_folder = os.path.join(asc_folder, "raw")
+            if os.path.exists(asc_raw_folder):
+                self._process_single_orbit(asc_raw_folder, "ASCENDING")
+            else:
+                print(f"-> Warning: ASCENDING raw folder not found: {asc_raw_folder}")
+            
+            # Run 3D decomposition after both orbits are complete
+            self._run_3d_decomposition()
+        else:
+            # Single orbit mode - process folders from self.result_folders
+            print("\n-> Single orbit mode - processing detected result folders")
+            for result_folder in self.result_folders:
+                self._process_single_orbit(result_folder)
+            
+            print("\n-> Skipping 3D decomposition: Both DESCENDING and ASCENDING orbits required")
 
         return self.csv_files
 
