@@ -947,6 +947,30 @@ class StaMPSEXE:
             for c in d_cols:
                 interpolated_data[c] = interpolated_data[c] - first_vals
         
+        # Compute residual sigma for original time-series
+        print("   -> Computing residual sigma for original time-series...")
+        try:
+            # Build time vector from D columns
+            time_cols, time_years, _ = self._build_time_vector_from_displacement(interpolated_data, verbose=False)
+            
+            # Compute residuals (creates E columns)
+            residual_df = self._compute_ps_residuals(interpolated_data, time_years, verbose=False)
+            
+            # Compute sigma (creates SIGMA_RESIDUALS column)
+            results_sigma_df = self._compute_residual_sigma(residual_df, verbose=False)
+            
+            # Extract SIGMA_RESIDUALS values
+            sigma_residuals = results_sigma_df['SIGMA_RESIDUALS'].values
+            
+            # Store sigma for later use when converting D columns
+            interpolated_data['_SIGMA_RESIDUALS'] = sigma_residuals
+            
+            print(f"   -> ✅ Residual sigma computed (mean: {sigma_residuals.mean():.4f} mm)")
+        except Exception as e:
+            print(f"   -> Warning: Could not compute residual sigma: {e}")
+            # Set default sigma values (NaN) if computation fails
+            interpolated_data['_SIGMA_RESIDUALS'] = np.nan
+        
         del gis_data
         del gdf
         print("   -> Adding color schema...")
@@ -954,7 +978,25 @@ class StaMPSEXE:
         n_classes = 10  # adjust based on how much detail you want
 
         # Compute Jenks natural breaks
-        vlos_values = interpolated_data['VLOS_UPDATED'].values
+        # Extract scalar VLOS_UPDATED values (handle both scalar and vector formats)
+        def extract_scalar_for_color(val):
+            """Extract scalar value for color computation."""
+            if isinstance(val, (list, tuple)) and len(val) > 0:
+                return float(val[0]) if not np.isnan(val[0]) else np.nan
+            elif isinstance(val, str) and val.startswith('['):
+                try:
+                    import ast
+                    parsed = ast.literal_eval(val)
+                    if isinstance(parsed, (list, tuple)) and len(parsed) > 0:
+                        return float(parsed[0]) if not np.isnan(parsed[0]) else np.nan
+                except:
+                    pass
+            try:
+                return float(val) if not np.isnan(float(val)) else np.nan
+            except:
+                return np.nan
+        
+        vlos_values = interpolated_data['VLOS_UPDATED'].apply(extract_scalar_for_color).values
         
         breaks = jenkspy.jenks_breaks(vlos_values, n_classes=n_classes)
 
@@ -991,18 +1033,92 @@ class StaMPSEXE:
         # interpolated_data['LON'] = interpolated_data['LON'] + lon_shift
         # interpolated_data['LAT'] = interpolated_data['LAT'] + lat_shift
         
-        # Save to CSV
-        gis_data = pd.DataFrame(interpolated_data.drop(columns=["geometry"]))
-        gis_data.to_csv(csv_filename.replace('_cr', ''), index=False)
-        print(f"   -> CSV data saved to {csv_filename.replace('_cr', '')}")
+        # Save CSV with scalar values (before vector conversion) for QGIS time-series plotting
+        print("   -> Saving CSV with scalar values for GIS plotting...")
+        scalar_csv_path = csv_filename.replace('_cr', '')
+        # Create a copy for scalar CSV with SIGMA_RESIDUALS (remove temporary _SIGMA_RESIDUALS)
+        interpolated_data_scalar_for_csv = interpolated_data.copy()
+        if '_SIGMA_RESIDUALS' in interpolated_data_scalar_for_csv.columns:
+            interpolated_data_scalar_for_csv['SIGMA_RESIDUALS'] = interpolated_data_scalar_for_csv['_SIGMA_RESIDUALS']
+            # Remove temporary column before saving scalar CSV
+            interpolated_data_scalar_for_csv = interpolated_data_scalar_for_csv.drop(columns=['_SIGMA_RESIDUALS'])
+        gis_data_scalar = pd.DataFrame(interpolated_data_scalar_for_csv.drop(columns=["geometry"]))
+        gis_data_scalar.to_csv(scalar_csv_path, index=False)
+        print(f"   -> Scalar CSV saved to {scalar_csv_path}")
         
-        # Convert to Shapefile
+        # Save shapefile with scalar values (before vector conversion)
+        print("   -> Saving shapefile with scalar values...")
+        interpolated_data_scalar = interpolated_data.copy()
+        interpolated_data_scalar = interpolated_data_scalar.to_crs(epsg=4326)
+        # Create a copy without COLOR for shapefile (shapefiles don't support complex types well)
+        interpolated_data_scalar_shp = interpolated_data_scalar.drop(columns=["COLOR"]).copy()
+        interpolated_data_scalar_shp.geometry = [Point(x, y) for x, y in zip(interpolated_data_scalar['LON'], interpolated_data_scalar['LAT'])]
+        interpolated_data_scalar_shp.drop(columns=["LON", "LAT"], inplace=True)
+        interpolated_data_scalar_shp.to_file(shapefile_name, driver='ESRI Shapefile')
+        print(f"   -> Scalar shapefile saved to {shapefile_name}")
+        
+        # Convert VLOS, VLOS_UPDATED, and D columns to vector format [global_value, NaN, NaN, NaN]
+        # This is for single orbit mode (not dual mode with 3D decomposition)
+        print("   -> Converting VLOS, VLOS_UPDATED, and D columns to vector format for single orbit mode...")
+        
+        # Helper function to extract scalar value (handles both scalar and vector formats)
+        def extract_scalar_value(val):
+            """Extract scalar value from potentially vector-formatted column."""
+            if isinstance(val, (list, tuple)) and len(val) > 0:
+                return float(val[0]) if not np.isnan(val[0]) else np.nan
+            elif isinstance(val, str) and val.startswith('['):
+                try:
+                    import ast
+                    parsed = ast.literal_eval(val)
+                    if isinstance(parsed, (list, tuple)) and len(parsed) > 0:
+                        return float(parsed[0]) if not np.isnan(parsed[0]) else np.nan
+                except:
+                    pass
+            try:
+                return float(val) if not np.isnan(float(val)) else np.nan
+            except:
+                return np.nan
+        
+        # Convert VLOS to vector format [vlos_value, NaN, NaN, NaN]
+        if 'VLOS' in interpolated_data.columns:
+            vlos_values = interpolated_data['VLOS'].apply(extract_scalar_value)
+            interpolated_data['VLOS'] = [[v, np.nan, np.nan, np.nan] for v in vlos_values]
+        
+        # Convert VLOS_UPDATED to vector format [vlos_updated_value, NaN, NaN, NaN]
+        if 'VLOS_UPDATED' in interpolated_data.columns:
+            vlos_updated_values = interpolated_data['VLOS_UPDATED'].apply(extract_scalar_value)
+            interpolated_data['VLOS_UPDATED'] = [[v, np.nan, np.nan, np.nan] for v in vlos_updated_values]
+        
+        # Convert all D columns to vector format [d_value, NaN, NaN, NaN, global_err, NaN, NaN, NaN]
+        # Format matches 3D decomposition: [global_value, E, N, U, global_err, errE, errN, errU]
+        d_cols = [c for c in interpolated_data.columns if c.startswith('D') and len(c) == 9]  # DYYYYMMDD format
+        sigma_residuals = interpolated_data.get('_SIGMA_RESIDUALS', pd.Series([np.nan] * len(interpolated_data))).values
+        for col in d_cols:
+            d_values = interpolated_data[col].apply(extract_scalar_value)
+            # Format: [global_value, NaN, NaN, NaN, global_err, NaN, NaN, NaN]
+            interpolated_data[col] = [[d, np.nan, np.nan, np.nan, sigma, np.nan, np.nan, np.nan] 
+                                     for d, sigma in zip(d_values, sigma_residuals)]
+        
+        # Remove temporary sigma column
+        if '_SIGMA_RESIDUALS' in interpolated_data.columns:
+            interpolated_data.drop(columns=['_SIGMA_RESIDUALS'], inplace=True)
+        
+        # Save CSV with vector format (for consistency with 3D decomposition)
+        print("   -> Saving CSV with vector format...")
+        vector_csv_path = csv_filename.replace('_cr', '_vector')
+        gis_data = pd.DataFrame(interpolated_data.drop(columns=["geometry"]))
+        gis_data.to_csv(vector_csv_path, index=False)
+        print(f"   -> Vector CSV saved to {vector_csv_path}")
+        
+        # Save shapefile with vector format (for consistency with 3D decomposition)
+        print("   -> Saving shapefile with vector format...")
+        vector_shp_path = shapefile_name.replace('.shp', '_vector.shp')
         interpolated_data = interpolated_data.to_crs(epsg=4326)
         interpolated_data = interpolated_data.drop(columns=["COLOR"])
         interpolated_data.geometry = [Point(x, y) for x, y in zip(interpolated_data['LON'], interpolated_data['LAT'])]
         interpolated_data.drop(columns=["LON", "LAT"], inplace=True)
-        interpolated_data.to_file(shapefile_name, driver='ESRI Shapefile')
-        print(f"   -> Shapefile saved to {shapefile_name}")
+        interpolated_data.to_file(vector_shp_path, driver='ESRI Shapefile')
+        print(f"   -> Vector shapefile saved to {vector_shp_path}")
         
         # Clean up temporary files
         temp_files = ['temp_cr.shp', 'temp_cr.shx', 'temp_cr.dbf', 'temp_cr.prj', 'temp_cr.cpg']
@@ -1779,13 +1895,12 @@ class StaMPSEXE:
                 print("-> Skipping 3D decomposition: No CSV files found")
                 return
             
-            # Verify both orbits have final CSV files (not just _cr.csv)
-            desc_final_csv_files = [f for f in os.listdir(desc_output) if f.endswith('.csv') and not f.endswith('_cr.csv')]
-            asc_final_csv_files = [f for f in os.listdir(asc_output) if f.endswith('.csv') and not f.endswith('_cr.csv')]
+            # Check for final CSV files (with color schema) - optional, only needed for color schema
+            desc_final_csv_files = [f for f in os.listdir(desc_output) if f.endswith('.csv') and not f.endswith('_cr.csv') and not f.endswith('_vector.csv')]
+            asc_final_csv_files = [f for f in os.listdir(asc_output) if f.endswith('.csv') and not f.endswith('_cr.csv') and not f.endswith('_vector.csv')]
             
             if not desc_final_csv_files or not asc_final_csv_files:
-                print("-> Skipping 3D decomposition: Final CSV files (with color schema) not found")
-                return
+                print("-> Warning: Final CSV files (with color schema) not found - proceeding without color schema")
             
             # Use first CSV file from each (or match by patch name if possible)
             desc_csv = os.path.join(desc_output, desc_csv_files[0])
@@ -1978,59 +2093,59 @@ class StaMPSEXE:
                 print(f"-> Error running StaMPS flow for {main_folder_name}: {e}")
                 raise
 
-            # Export CSV data and Shapefiles for this result folder
-            print(f'-> Exporting CSV data and Shapefiles for {main_folder_name}...')
-            try:
-                patch_paths = [os.path.join(os.path.dirname(result_folder), "process", f)
-                                for f in os.listdir(os.path.join(os.path.dirname(result_folder), "process"))
+        # Export CSV data and Shapefiles for this result folder (always run, even if StaMPS was skipped)
+        print(f'-> Exporting CSV data and Shapefiles for {main_folder_name}...')
+        try:
+            patch_paths = [os.path.join(os.path.dirname(result_folder), "process", f)
+                            for f in os.listdir(os.path.join(os.path.dirname(result_folder), "process"))
+                            if f.startswith('PATCH_')]
+            patch_identifier = [f for f in os.listdir(os.path.join(os.path.dirname(result_folder), "process"))
                                 if f.startswith('PATCH_')]
-                patch_identifier = [f for f in os.listdir(os.path.join(os.path.dirname(result_folder), "process"))
-                                    if f.startswith('PATCH_')]
 
-                if not patch_paths or not patch_identifier:
-                    print(f"   -> Warning: No PATCH folders found in {main_folder_name}/process")
-                    return
+            if not patch_paths or not patch_identifier:
+                print(f"   -> Warning: No PATCH folders found in {main_folder_name}/process")
+                return
 
-                for path, identity in zip(patch_paths, patch_identifier):
-                    try:
-                        # Extract the main folder path for consistent naming
-                        main_folder_path = os.path.dirname(result_folder)
-                        main_folder_name = os.path.basename(main_folder_path)
+            for path, identity in zip(patch_paths, patch_identifier):
+                try:
+                    # Extract the main folder path for consistent naming
+                    main_folder_path = os.path.dirname(result_folder)
+                    main_folder_name = os.path.basename(main_folder_path)
 
-                        # Create output folder inside main result folder
-                        output_folder = os.path.join(main_folder_path, "output")
-                        os.makedirs(output_folder, exist_ok=True)
+                    # Create output folder inside main result folder
+                    output_folder = os.path.join(main_folder_path, "output")
+                    os.makedirs(output_folder, exist_ok=True)
 
-                        csv_filename = os.path.join(output_folder, f"{main_folder_name}_{identity}_cr.csv")
-                        shp_filename = os.path.join(output_folder, f"{main_folder_name}_{identity}.shp")
-                        
-                        # Check if CSV already exists - skip export if it does
-                        if os.path.exists(csv_filename):
-                            print(f"   -> CSV file already exists: {os.path.basename(csv_filename)}, skipping export...")
-                            self.csv_files.append(csv_filename)
-                            continue
-                        
-                        # Export only if CSV doesn't exist
-                        print(f"   -> Exporting CSV for {identity}...")
+                    csv_filename = os.path.join(output_folder, f"{main_folder_name}_{identity}_cr.csv")
+                    shp_filename = os.path.join(output_folder, f"{main_folder_name}_{identity}.shp")
+                    
+                    # Check if CSV already exists - skip export if it does
+                    if os.path.exists(csv_filename):
+                        print(f"   -> CSV file already exists: {os.path.basename(csv_filename)}, skipping export...")
                         self.csv_files.append(csv_filename)
-                        self.ps_dem_err(identity)
-                        self.ps_lonlat_err(identity)
-                        self.ps_export_gis(csv_filename, shp_filename, None, None, 'ortho', identity)
-                        print(f"   -> Successfully exported CSV for {identity}")
-                    except Exception as e:
-                        import traceback
-                        print(f"   -> Error exporting CSV for {identity}: {e}")
-                        print(f"   -> Traceback: {traceback.format_exc()}")
-                        # Continue with next patch instead of failing completely
                         continue
+                    
+                    # Export only if CSV doesn't exist
+                    print(f"   -> Exporting CSV for {identity}...")
+                    self.csv_files.append(csv_filename)
+                    self.ps_dem_err(identity)
+                    self.ps_lonlat_err(identity)
+                    self.ps_export_gis(csv_filename, shp_filename, None, None, 'ortho', identity)
+                    print(f"   -> Successfully exported CSV for {identity}")
+                except Exception as e:
+                    import traceback
+                    print(f"   -> Error exporting CSV for {identity}: {e}")
+                    print(f"   -> Traceback: {traceback.format_exc()}")
+                    # Continue with next patch instead of failing completely
+                    continue
 
-                print(f"-> CSV and Shapefile export completed for {main_folder_name}")
+            print(f"-> CSV and Shapefile export completed for {main_folder_name}")
 
-            except Exception as e:
-                import traceback
-                print(f"-> Error exporting CSV/Shapefiles for {main_folder_name}: {e}")
-                print(f"-> Traceback: {traceback.format_exc()}")
-                raise
+        except Exception as e:
+            import traceback
+            print(f"-> Error exporting CSV/Shapefiles for {main_folder_name}: {e}")
+            print(f"-> Traceback: {traceback.format_exc()}")
+            raise
     
     def run(self):
         self.csv_files = []
