@@ -1907,15 +1907,29 @@ class StaMPSEXE:
         
         return df_3d
     
-    def _run_3d_decomposition(self):
-        """Run 3D decomposition pipeline once after both orbits are complete."""
+    def _run_3d_decomposition(self, desc_folder=None, asc_folder=None):
+        """Run 3D decomposition pipeline once after both orbits are complete.
+        
+        Parameters
+        ----------
+        desc_folder : str, optional
+            Path to DESCENDING result folder. If None, will try to find automatically.
+        asc_folder : str, optional
+            Path to ASCENDING result folder. If None, will try to find automatically.
+        """
         print("\n" + "=" * 80)
         print("STARTING 3D DECOMPOSITION PIPELINE")
         print("=" * 80)
         
         try:
-            # Find latest result folders
-            desc_folder, asc_folder = self._find_latest_result_folders()
+            # Use provided folders or find latest result folders
+            if desc_folder is None or asc_folder is None:
+                found_desc, found_asc = self._find_latest_result_folders()
+                if desc_folder is None:
+                    desc_folder = found_desc
+                if asc_folder is None:
+                    asc_folder = found_asc
+            
             if desc_folder is None or asc_folder is None:
                 print("-> Skipping 3D decomposition: Could not find both DESCENDING and ASCENDING folders")
                 return
@@ -2239,20 +2253,33 @@ class StaMPSEXE:
             
             # Process DESCENDING orbit
             desc_raw_folder = os.path.join(desc_folder, "raw")
+            desc_processed = False
             if os.path.exists(desc_raw_folder):
                 self._process_single_orbit(desc_raw_folder, "DESCENDING")
+                desc_processed = True
             else:
                 print(f"-> Warning: DESCENDING raw folder not found: {desc_raw_folder}")
             
             # Process ASCENDING orbit
             asc_raw_folder = os.path.join(asc_folder, "raw")
+            asc_processed = False
             if os.path.exists(asc_raw_folder):
                 self._process_single_orbit(asc_raw_folder, "ASCENDING")
+                asc_processed = True
             else:
                 print(f"-> Warning: ASCENDING raw folder not found: {asc_raw_folder}")
             
             # Run 3D decomposition after both orbits are complete
-            self._run_3d_decomposition()
+            # Pass the folders directly to ensure they are used
+            if desc_processed and asc_processed:
+                print("\n-> Both orbits processed successfully, starting 3D decomposition...")
+                self._run_3d_decomposition(desc_folder=desc_folder, asc_folder=asc_folder)
+            else:
+                print("\n-> Warning: Could not process both orbits, skipping 3D decomposition")
+                if desc_processed or asc_processed:
+                    # Try to run anyway with available folders
+                    self._run_3d_decomposition(desc_folder=desc_folder if desc_processed else None,
+                                              asc_folder=asc_folder if asc_processed else None)
         else:
             # Single orbit mode - process folders from self.result_folders
             print("\n-> Single orbit mode - processing detected result folders")
