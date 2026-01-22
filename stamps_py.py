@@ -986,54 +986,55 @@ class StaMPSEXE:
         
         del gis_data
         del gdf
-        print("   -> Adding color schema...")
-        # Choose the number of classes
-        n_classes = 10  # adjust based on how much detail you want
-
-        # Compute Jenks natural breaks
-        # Extract scalar VLOS_UPDATED values (handle both scalar and vector formats)
-        def extract_scalar_for_color(val):
-            """Extract scalar value for color computation."""
-            if isinstance(val, (list, tuple)) and len(val) > 0:
-                return float(val[0]) if not np.isnan(val[0]) else np.nan
-            elif isinstance(val, str) and val.startswith('['):
-                try:
-                    import ast
-                    parsed = ast.literal_eval(val)
-                    if isinstance(parsed, (list, tuple)) and len(parsed) > 0:
-                        return float(parsed[0]) if not np.isnan(parsed[0]) else np.nan
-                except:
-                    pass
-            try:
-                return float(val) if not np.isnan(float(val)) else np.nan
-            except:
-                return np.nan
-        
-        vlos_values = interpolated_data['VLOS_UPDATED'].apply(extract_scalar_for_color).values
-        
-        breaks = jenkspy.jenks_breaks(vlos_values, n_classes=n_classes)
-
-        # Create colormap (Spectral has max 11 distinct steps)
-        cmap = plt.get_cmap('Spectral', n_classes)
-        # norm = mcolors.BoundaryNorm(breaks, cmap.N)
-
-        # Assign class index and corresponding color
-        interpolated_data['BINS'] = np.digitize(vlos_values, breaks, right=True) - 1
-        interpolated_data['COLOR'] = interpolated_data['BINS'].apply(lambda i: mcolors.to_hex(cmap(i)) if 0 <= i < cmap.N else "#000000")
-
-        group_df = interpolated_data.groupby('COLOR')
-        legend_values = {"legend_settings": []}
-        color_dict = []
-        for idx, row in group_df["VLOS_UPDATED"].describe().iterrows():
-            color_dict.append({
-                "upper_threshold": row["max"],
-                "color": idx
-            })
-        legend_values["legend_settings"] = color_dict
-        legend_values["legend_settings"] = sorted(legend_values["legend_settings"], key=lambda x: x['upper_threshold'])
-        interpolated_data = interpolated_data.drop(columns=["BINS", "COLOR"])
-        interpolated_data["COLOR"] = None
-        interpolated_data.at[0, "COLOR"] = legend_values
+        # Temporarily disabled: Adding color schema
+        # print("   -> Adding color schema...")
+        # # Choose the number of classes
+        # n_classes = 10  # adjust based on how much detail you want
+        #
+        # # Compute Jenks natural breaks
+        # # Extract scalar VLOS_UPDATED values (handle both scalar and vector formats)
+        # def extract_scalar_for_color(val):
+        #     """Extract scalar value for color computation."""
+        #     if isinstance(val, (list, tuple)) and len(val) > 0:
+        #         return float(val[0]) if not np.isnan(val[0]) else np.nan
+        #     elif isinstance(val, str) and val.startswith('['):
+        #         try:
+        #             import ast
+        #             parsed = ast.literal_eval(val)
+        #             if isinstance(parsed, (list, tuple)) and len(parsed) > 0:
+        #                 return float(parsed[0]) if not np.isnan(parsed[0]) else np.nan
+        #         except:
+        #             pass
+        #     try:
+        #         return float(val) if not np.isnan(float(val)) else np.nan
+        #     except:
+        #         return np.nan
+        #
+        # vlos_values = interpolated_data['VLOS_UPDATED'].apply(extract_scalar_for_color).values
+        #
+        # breaks = jenkspy.jenks_breaks(vlos_values, n_classes=n_classes)
+        #
+        # # Create colormap (Spectral has max 11 distinct steps)
+        # cmap = plt.get_cmap('Spectral', n_classes)
+        # # norm = mcolors.BoundaryNorm(breaks, cmap.N)
+        #
+        # # Assign class index and corresponding color
+        # interpolated_data['BINS'] = np.digitize(vlos_values, breaks, right=True) - 1
+        # interpolated_data['COLOR'] = interpolated_data['BINS'].apply(lambda i: mcolors.to_hex(cmap(i)) if 0 <= i < cmap.N else "#000000")
+        #
+        # group_df = interpolated_data.groupby('COLOR')
+        # legend_values = {"legend_settings": []}
+        # color_dict = []
+        # for idx, row in group_df["VLOS_UPDATED"].describe().iterrows():
+        #     color_dict.append({
+        #         "upper_threshold": row["max"],
+        #         "color": idx
+        #     })
+        # legend_values["legend_settings"] = color_dict
+        # legend_values["legend_settings"] = sorted(legend_values["legend_settings"], key=lambda x: x['upper_threshold'])
+        # interpolated_data = interpolated_data.drop(columns=["BINS", "COLOR"])
+        # interpolated_data["COLOR"] = None
+        # interpolated_data.at[0, "COLOR"] = legend_values
         
         # # Correct the LON and LAT coordinates
         # expected_lon_center = ll0[0][0]
@@ -1071,7 +1072,9 @@ class StaMPSEXE:
         interpolated_data_scalar = interpolated_data.copy()
         interpolated_data_scalar = interpolated_data_scalar.to_crs(epsg=4326)
         # Create a copy without COLOR for shapefile (shapefiles don't support complex types well)
-        interpolated_data_scalar_shp = interpolated_data_scalar.drop(columns=["COLOR"]).copy()
+        # Temporarily disabled: COLOR column is not created anymore
+        # interpolated_data_scalar_shp = interpolated_data_scalar.drop(columns=["COLOR"]).copy()
+        interpolated_data_scalar_shp = interpolated_data_scalar.copy()
         interpolated_data_scalar_shp.geometry = [Point(x, y) for x, y in zip(interpolated_data_scalar['LON'], interpolated_data_scalar['LAT'])]
         interpolated_data_scalar_shp.drop(columns=["LON", "LAT"], inplace=True)
         interpolated_data_scalar_shp.to_file(shapefile_name, driver='ESRI Shapefile')
@@ -1142,7 +1145,8 @@ class StaMPSEXE:
         print("   -> Saving shapefile with vector format...")
         vector_shp_path = shapefile_name.replace('.shp', '_vector.shp')
         interpolated_data = interpolated_data.to_crs(epsg=4326)
-        interpolated_data = interpolated_data.drop(columns=["COLOR"])
+        # Temporarily disabled: COLOR column is not created anymore
+        # interpolated_data = interpolated_data.drop(columns=["COLOR"])
         interpolated_data.geometry = [Point(x, y) for x, y in zip(interpolated_data['LON'], interpolated_data['LAT'])]
         interpolated_data.drop(columns=["LON", "LAT"], inplace=True)
         interpolated_data.to_file(vector_shp_path, driver='ESRI Shapefile')
@@ -1872,20 +1876,20 @@ class StaMPSEXE:
         except Exception as e:
             print(f"   -> Warning: Could not apply time-series decomposition to Up component: {e}")
         
-        # Use descending color schema from COLOR column (already computed during export)
-        if descending_color_schema is not None:
-            # Use the color schema directly from descending result COLOR column
-            legend_values = descending_color_schema
-        else:
-            # Fallback: if color schema not found, create a simple default one
-            print("   -> Warning: Color schema not found in descending result, using default")
-            legend_values = {"legend_settings": [{"upper_threshold": 0, "color": "#000000"}]}
+        # Temporarily disabled: Use descending color schema from COLOR column (already computed during export)
+        # if descending_color_schema is not None:
+        #     # Use the color schema directly from descending result COLOR column
+        #     legend_values = descending_color_schema
+        # else:
+        #     # Fallback: if color schema not found, create a simple default one
+        #     print("   -> Warning: Color schema not found in descending result, using default")
+        #     legend_values = {"legend_settings": [{"upper_threshold": 0, "color": "#000000"}]}
+        #
+        # # Add COLOR column to result
+        # df_3d["COLOR"] = None
+        # df_3d.at[0, "COLOR"] = legend_values
         
-        # Add COLOR column to result
-        df_3d["COLOR"] = None
-        df_3d.at[0, "COLOR"] = legend_values
-        
-        print("   ✅ Time-series decomposition (East and Up) and color schema applied")
+        print("   ✅ Time-series decomposition (East and Up) complete")
         
         return df_3d
     
@@ -1937,12 +1941,12 @@ class StaMPSEXE:
                 print("-> Skipping 3D decomposition: No CSV files found")
                 return
             
-            # Check for final CSV files (with color schema) - optional, only needed for color schema
-            desc_final_csv_files = [f for f in os.listdir(desc_output) if f.endswith('.csv') and not f.endswith('_cr.csv') and not f.endswith('_vector.csv')]
-            asc_final_csv_files = [f for f in os.listdir(asc_output) if f.endswith('.csv') and not f.endswith('_cr.csv') and not f.endswith('_vector.csv')]
-            
-            if not desc_final_csv_files or not asc_final_csv_files:
-                print("-> Warning: Final CSV files (with color schema) not found - proceeding without color schema")
+            # Temporarily disabled: Check for final CSV files (with color schema) - optional, only needed for color schema
+            # desc_final_csv_files = [f for f in os.listdir(desc_output) if f.endswith('.csv') and not f.endswith('_cr.csv') and not f.endswith('_vector.csv')]
+            # asc_final_csv_files = [f for f in os.listdir(asc_output) if f.endswith('.csv') and not f.endswith('_cr.csv') and not f.endswith('_vector.csv')]
+            #
+            # if not desc_final_csv_files or not asc_final_csv_files:
+            #     print("-> Warning: Final CSV files (with color schema) not found - proceeding without color schema")
             
             # Use first CSV file from each (or match by patch name if possible)
             desc_csv = os.path.join(desc_output, desc_csv_files[0])
@@ -2049,36 +2053,37 @@ class StaMPSEXE:
                 else:
                     print(f"   ✔ Interpolated {src_col} -> {target_col_name} (all points interpolated)")
             
-            # Get descending color schema from exported CSV if available
-            descending_color_schema = None
-            desc_final_csv = desc_csv.replace('_cr.csv', '.csv')
-            if os.path.exists(desc_final_csv):
-                try:
-                    df_desc_final = pd.read_csv(desc_final_csv)
-                    if 'COLOR' in df_desc_final.columns:
-                        # Find first non-null COLOR value
-                        for idx in range(len(df_desc_final)):
-                            color_val = df_desc_final['COLOR'].iloc[idx]
-                            if pd.notna(color_val) and color_val is not None:
-                                import ast
-                                import json
-                                if isinstance(color_val, str):
-                                    # Try JSON first, then ast.literal_eval
-                                    try:
-                                        descending_color_schema = json.loads(color_val)
-                                    except:
-                                        try:
-                                            descending_color_schema = ast.literal_eval(color_val)
-                                        except:
-                                            pass
-                                else:
-                                    descending_color_schema = color_val
-                                break
-                except Exception as e:
-                    print(f"   -> Warning: Could not load color schema: {e}")
+            # Temporarily disabled: Get descending color schema from exported CSV if available
+            # descending_color_schema = None
+            # desc_final_csv = desc_csv.replace('_cr.csv', '.csv')
+            # if os.path.exists(desc_final_csv):
+            #     try:
+            #         df_desc_final = pd.read_csv(desc_final_csv)
+            #         if 'COLOR' in df_desc_final.columns:
+            #             # Find first non-null COLOR value
+            #             for idx in range(len(df_desc_final)):
+            #                 color_val = df_desc_final['COLOR'].iloc[idx]
+            #                 if pd.notna(color_val) and color_val is not None:
+            #                     import ast
+            #                     import json
+            #                     if isinstance(color_val, str):
+            #                         # Try JSON first, then ast.literal_eval
+            #                         try:
+            #                             descending_color_schema = json.loads(color_val)
+            #                         except:
+            #                             try:
+            #                                 descending_color_schema = ast.literal_eval(color_val)
+            #                             except:
+            #                                 pass
+            #                     else:
+            #                         descending_color_schema = color_val
+            #                     break
+            #     except Exception as e:
+            #         print(f"   -> Warning: Could not load color schema: {e}")
             
             # Decompose (output_path already computed above)
-            # Note: descending_color_schema is already loaded from COLOR column above
+            # Note: descending_color_schema is temporarily disabled
+            descending_color_schema = None
             final_result = self._decompose_vlos_and_displacement(
                 df_desc_has, df_asc_has, df_out, heading_df_desc, output_path, descending_color_schema
             )
