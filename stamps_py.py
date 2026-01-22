@@ -395,7 +395,7 @@ class StaMPSEXE:
         self.lonlat_err = np.array([Dlon, Dlat])
         sio.savemat(os.path.join(self.config["processing_parameters"]["current_result"], identity, 'step8/lonlat_err.mat'), {"lonlat_err": self.lonlat_err})
 
-    def _hampel_filter(self, ts, window_size=3, n_sigma=3):
+    def _hampel_filter(self, ts, window_size=12, n_sigma=3):
         """
         Detect outliers in a 1D time series using a Hampel filter,
         then replace outliers with linearly interpolated values.
@@ -436,15 +436,26 @@ class StaMPSEXE:
 
         return ts_clean, is_outlier
 
-    def _adaptive_savgol(self, y):
+    def _adaptive_savgol(self, y, window_length=12, polyorder=2):
         """Adaptive Savitzky - Golay smoothing with segment handling."""
         y = np.asarray(y, dtype=float)
         n = len(y)
         if n == 0:
             return y
 
-        window_length = min(max(5, (n // 5) * 2 + 1), n if n % 2 == 1 else n - 1)
-        polyorder = 2 if n > 10 else 1
+        # Use provided window_length and polyorder, but ensure they're valid
+        # Ensure window_length is odd and not larger than n
+        if window_length > n:
+            window_length = n if n % 2 == 1 else n - 1
+        elif window_length < 3:
+            window_length = 3
+        # Ensure window_length is odd
+        if window_length % 2 == 0:
+            window_length = window_length - 1
+        
+        # Ensure polyorder is valid
+        if polyorder >= window_length:
+            polyorder = max(1, window_length - 1)
 
         out = np.full_like(y, np.nan)
         isnan = np.isnan(y)
@@ -481,12 +492,28 @@ class StaMPSEXE:
         return out
 
 
-    def extract_seasonal(self, ts_df, min_points=12):
+    def extract_seasonal(self, ts_df, min_points=6, season_period_months=3, hampel_window=12, hampel_n_sigma=3, savgol_window=12, savgol_polyorder=2):
         """
         Faster seasonal extraction:
-        - Precompute sin/cos basis (annual)
+        - Precompute sin/cos basis (with configurable period)
+        - Hampel filter for outlier detection
         - Adaptive Savitzky - Golay smoothing for trend
         - Seasonal regression only when valid points >= min_points
+        
+        Parameters
+        ----------
+        min_points : int
+            Minimum number of points required for seasonal regression (default: 6)
+        season_period_months : float
+            Seasonal period in months (default: 3)
+        hampel_window : int
+            Window size for Hampel filter (default: 12)
+        hampel_n_sigma : float
+            Number of standard deviations for Hampel filter threshold (default: 3)
+        savgol_window : int
+            Window length for Savitzky-Golay filter (default: 12)
+        savgol_polyorder : int
+            Polynomial order for Savitzky-Golay filter (default: 2)
         """
         # --- Prepare date/time basis ---
         date_cols = [c for c in ts_df.columns if c.startswith('D')]
@@ -494,9 +521,9 @@ class StaMPSEXE:
         t_months = (dates - dates.min()).days / 30.437
         n_dates = len(dates)
 
-        # Precompute sin/cos basis
-        sin_basis = np.sin(2 * np.pi * t_months / min_points)
-        cos_basis = np.cos(2 * np.pi * t_months / min_points)
+        # Precompute sin/cos basis with configurable period
+        sin_basis = np.sin(2 * np.pi * t_months / season_period_months)
+        cos_basis = np.cos(2 * np.pi * t_months / season_period_months)
         A = np.vstack((sin_basis, cos_basis)).T  # (n_dates, 2)
 
         # --- Initialize result containers ---
@@ -516,15 +543,15 @@ class StaMPSEXE:
                 residual_arr[i, :] = disp_raw
                 continue
 
-            # # 1. Hampel filter
-            # disp_hampel, _ = self._hampel_filter(disp_raw)
+            # 1. Hampel filter for outlier detection
+            disp_hampel, _ = self._hampel_filter(disp_raw, window_size=hampel_window, n_sigma=hampel_n_sigma)
 
-            # 2. Trend
-            trend = self._adaptive_savgol(disp_raw)
+            # 2. Trend using Savitzky-Golay filter
+            trend = self._adaptive_savgol(disp_hampel, window_length=savgol_window, polyorder=savgol_polyorder)
             trend_arr[i, :] = trend
 
-            # 3. Detrend
-            detrended = disp_raw - trend
+            # 3. Detrend (use hampel-filtered data)
+            detrended = disp_hampel - trend
 
             # 4. Harmonic regression (annual)
             valid_idx = np.where(valid)[0]
@@ -536,7 +563,7 @@ class StaMPSEXE:
             else:
                 seasonal_arr[i, :] = 0.0
 
-            # 5. Residual
+            # 5. Residual (use original data, not filtered)
             residual_arr[i, :] = disp_raw - trend - seasonal_arr[i, :]
 
         # --- Construct result DataFrame ---
