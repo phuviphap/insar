@@ -903,6 +903,13 @@ class StaMPSEXE:
         cols_to_check = gis_data.columns[6:]  # Get columns from VLOS onwards
         mask = ~(gis_data[cols_to_check] == 0).all(axis=1)  # Create mask where not all values are 0
         gis_data = gis_data[mask]  # Apply mask to keep only rows with some non-zero values
+        
+        # Keep only required columns: CODE, LON, LAT, HEIGHT, COHERENCE, INC, VLOS, DYYYYMMDD
+        required_cols = ['CODE', 'LON', 'LAT', 'HEIGHT', 'COHERENCE', 'INC', 'VLOS']
+        d_cols = [c for c in gis_data.columns if c.startswith('D') and len(c) == 9]
+        cols_to_keep = [col for col in required_cols if col in gis_data.columns] + d_cols
+        gis_data = gis_data[cols_to_keep]
+        
         gis_data.to_csv(csv_filename, index=False) # need to save file for CRLink
         coordinates = gpd.GeoSeries([Point(float(lon[i]), float(lat[i])) for i in range(len(lon))])
         gdf = gpd.GeoDataFrame(gis_data, geometry=coordinates, crs="EPSG:4326")
@@ -932,13 +939,19 @@ class StaMPSEXE:
         
         # Generate unique PS codes
         interpolated_data["CODE"] = [f"PS_{i}" for i in range(len(interpolated_data))]
-        interpolated_data.to_csv(f"{csv_filename.replace('_cr.csv', '_interpolated.csv')}", index=False)
+        
+        # Keep only required columns: CODE, LON, LAT, HEIGHT, COHERENCE, INC, VLOS, DYYYYMMDD
+        required_cols = ['CODE', 'LON', 'LAT', 'HEIGHT', 'COHERENCE', 'INC', 'VLOS']
+        d_cols = [c for c in interpolated_data.columns if c.startswith('D') and len(c) == 9]
+        cols_to_keep = [col for col in required_cols if col in interpolated_data.columns] + d_cols
+        interpolated_data_for_csv = interpolated_data[cols_to_keep].copy()
+        interpolated_data_for_csv.to_csv(f"{csv_filename.replace('_cr.csv', '_interpolated.csv')}", index=False)
 
         # Update VLOS column with the new VLOS values
         print("   -> Extracting time-series components...")
         season_df = self.extract_seasonal(interpolated_data)
         print("   -> Updating time-series...")
-        interpolated_data = self.update_ts_auto(interpolated_data, season_df, residual_threshold=0.5, master_date_str=os.path.basename(self.current_result_base).split('_')[1])
+        interpolated_data = self.update_ts_auto(interpolated_data, season_df, residual_threshold=0.0, master_date_str=os.path.basename(self.current_result_base).split('_')[1])
         # Re-subtract the first date column (re-reference) for all D* columns
         d_cols = [c for c in interpolated_data.columns if isinstance(c, str) and c.startswith('D')]
         if d_cols:
@@ -1043,6 +1056,13 @@ class StaMPSEXE:
             # Remove temporary column before saving scalar CSV
             interpolated_data_scalar_for_csv = interpolated_data_scalar_for_csv.drop(columns=['_SIGMA_RESIDUALS'])
         gis_data_scalar = pd.DataFrame(interpolated_data_scalar_for_csv.drop(columns=["geometry"]))
+        
+        # Keep only required columns: CODE, LON, LAT, HEIGHT, COHERENCE, INC, VLOS, VLOS_UPDATED, DYYYYMMDD
+        required_cols = ['CODE', 'LON', 'LAT', 'HEIGHT', 'COHERENCE', 'INC', 'VLOS', 'VLOS_UPDATED']
+        d_cols = [c for c in gis_data_scalar.columns if c.startswith('D') and len(c) == 9]
+        cols_to_keep = [col for col in required_cols if col in gis_data_scalar.columns] + d_cols
+        gis_data_scalar = gis_data_scalar[cols_to_keep]
+        
         gis_data_scalar.to_csv(scalar_csv_path, index=False)
         print(f"   -> Scalar CSV saved to {scalar_csv_path}")
         
@@ -1089,13 +1109,14 @@ class StaMPSEXE:
             vlos_updated_values = interpolated_data['VLOS_UPDATED'].apply(extract_scalar_value)
             interpolated_data['VLOS_UPDATED'] = [[v, np.nan, np.nan, np.nan] for v in vlos_updated_values]
         
-        # Convert all D columns to vector format [d_value, NaN, NaN, NaN, global_err, NaN, NaN, NaN]
-        # Format matches 3D decomposition: [global_value, E, N, U, global_err, errE, errN, errU]
+        # Convert all D columns to vector format [Global, NaN, NaN, NaN, sigma_residual, NaN, NaN, NaN]
+        # Format matches 3D decomposition: [Global, E, N, U, global_err, errE, errN, errU]
+        # For single orbit: E, N, U = NaN (only Global has value)
         d_cols = [c for c in interpolated_data.columns if c.startswith('D') and len(c) == 9]  # DYYYYMMDD format
         sigma_residuals = interpolated_data.get('_SIGMA_RESIDUALS', pd.Series([np.nan] * len(interpolated_data))).values
         for col in d_cols:
             d_values = interpolated_data[col].apply(extract_scalar_value)
-            # Format: [global_value, NaN, NaN, NaN, global_err, NaN, NaN, NaN]
+            # Format: [Global, NaN, NaN, NaN, sigma_residual, NaN, NaN, NaN]
             interpolated_data[col] = [[d, np.nan, np.nan, np.nan, sigma, np.nan, np.nan, np.nan] 
                                      for d, sigma in zip(d_values, sigma_residuals)]
         
@@ -1107,6 +1128,13 @@ class StaMPSEXE:
         print("   -> Saving CSV with vector format...")
         vector_csv_path = csv_filename.replace('_cr', '_vector')
         gis_data = pd.DataFrame(interpolated_data.drop(columns=["geometry"]))
+        
+        # Keep only required columns: CODE, LON, LAT, HEIGHT, COHERENCE, INC, VLOS, VLOS_UPDATED, DYYYYMMDD
+        required_cols = ['CODE', 'LON', 'LAT', 'HEIGHT', 'COHERENCE', 'INC', 'VLOS', 'VLOS_UPDATED']
+        d_cols = [c for c in gis_data.columns if c.startswith('D') and len(c) == 9]
+        cols_to_keep = [col for col in required_cols if col in gis_data.columns] + d_cols
+        gis_data = gis_data[cols_to_keep]
+        
         gis_data.to_csv(vector_csv_path, index=False)
         print(f"   -> Vector CSV saved to {vector_csv_path}")
         
@@ -1655,7 +1683,8 @@ class StaMPSEXE:
                             u_asc_i[tgt_idx] = np.average(valid_values, weights=weights)
                 # Points beyond threshold remain NaN
             
-            d_global = np.full_like(u_desc, np.nan)
+            # Global value is the DESCENDING value (ASCENDING already interpolated to DESCENDING grid)
+            d_global = u_desc.copy()
             
             V1d = A1_E*w1*u_asc_i + A2_E*w2*u_desc
             V2d = A1_U*w1*u_asc_i + A2_U*w2*u_desc
@@ -1667,10 +1696,17 @@ class StaMPSEXE:
             dE[valid] = (M22[valid]*V1d[valid] - M12[valid]*V2d[valid]) / Det[valid]
             dU[valid] = (-M12[valid]*V1d[valid] + M11[valid]*V2d[valid]) / Det[valid]
             
+            # Calculate errors for each component from covariance matrix
             errE = np.full_like(dE, np.nan)
             errU = np.full_like(dU, np.nan)
             errN = np.full_like(dE, np.nan)
-            err_global = np.full_like(d_global, np.nan)
+            # Error for East component: sqrt(M22 / Det)
+            errE[valid] = np.sqrt(M22[valid] / Det[valid])
+            # Error for Up component: sqrt(M11 / Det)
+            errU[valid] = np.sqrt(M11[valid] / Det[valid])
+            # Error for North component: NaN (not decomposed)
+            # Global error is sigma_residual of DESCENDING
+            err_global = s2.copy()
             
             df_desc[f"D{date}"] = [
                 [d_global[i], dE[i], dN[i], dU[i], err_global[i], errE[i], errN[i], errU[i]]
@@ -1683,6 +1719,12 @@ class StaMPSEXE:
         # Apply time-series decomposition
         print("\n🧮 Applying time-series decomposition to 3D result...")
         df_desc = self._apply_ts_decomposition_to_3d(df_desc, descending_color_schema)
+        
+        # Keep only required columns: CODE, LON, LAT, HEIGHT, COHERENCE, INC, VLOS, VLOS_UPDATED, DYYYYMMDD
+        required_cols = ['CODE', 'LON', 'LAT', 'HEIGHT', 'COHERENCE', 'INC', 'VLOS', 'VLOS_UPDATED']
+        d_cols = [c for c in df_desc.columns if c.startswith('D') and len(c) == 9]
+        cols_to_keep = [col for col in required_cols if col in df_desc.columns] + d_cols
+        df_desc = df_desc[cols_to_keep]
         
         # Save
         os.makedirs(os.path.dirname(output_path), exist_ok=True)
@@ -1758,7 +1800,7 @@ class StaMPSEXE:
         print("   -> Extracting seasonal components for East component...")
         try:
             season_df_east = self.extract_seasonal(df_east)
-            df_east = self.update_ts_auto(df_east, season_df_east, residual_threshold=0.5, 
+            df_east = self.update_ts_auto(df_east, season_df_east, residual_threshold=0.0, 
                                          master_date_str=sorted(d_cols, key=lambda x: int(x[1:]))[0][1:9])
             
             # Update D columns with decomposed East values
@@ -1796,7 +1838,7 @@ class StaMPSEXE:
         print("   -> Extracting seasonal components for Up component...")
         try:
             season_df_up = self.extract_seasonal(df_up)
-            df_up = self.update_ts_auto(df_up, season_df_up, residual_threshold=0.5, 
+            df_up = self.update_ts_auto(df_up, season_df_up, residual_threshold=0.0, 
                                         master_date_str=sorted(d_cols, key=lambda x: int(x[1:]))[0][1:9])
             
             # Update D columns with decomposed Up values

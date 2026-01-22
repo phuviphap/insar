@@ -88,7 +88,7 @@ def export_shapefile_from_lonlat(lons, lats, out_shapefile, crs_epsg=4326):
 
 
 if __name__ == "__main__":
-    export_shapefile_from_lonlat([105.732935], [21.008247], "dev/cr.shp")
+    export_shapefile_from_lonlat([105.732757], [21.008253], "dev/cr.shp")
     cal_xml = r"D:\projects\insar\dev\data\S1A_IW_SLC__1SDV_20251203T110622_20251203T110649_062150_07C749_EEB7.SAFE\annotation\calibration\calibration-s1a-iw2-slc-vv-20251203t110624-20251203t110649-062150-07c749-005.xml"
 
     # --- Read calibration ---
