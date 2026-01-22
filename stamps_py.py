@@ -904,6 +904,13 @@ class StaMPSEXE:
         mask = ~(gis_data[cols_to_check] == 0).all(axis=1)  # Create mask where not all values are 0
         gis_data = gis_data[mask]  # Apply mask to keep only rows with some non-zero values
         
+        # Drop duplicate points based on LON and LAT (keep first occurrence)
+        n_before = len(gis_data)
+        gis_data = gis_data.drop_duplicates(subset=['LON', 'LAT'], keep='first')
+        n_after = len(gis_data)
+        if n_before > n_after:
+            print(f"   -> Dropped {n_before - n_after} duplicate points (same LON/LAT)")
+        
         # Keep only required columns: CODE, LON, LAT, HEIGHT, COHERENCE, INC, VLOS, DYYYYMMDD
         required_cols = ['CODE', 'LON', 'LAT', 'HEIGHT', 'COHERENCE', 'INC', 'VLOS']
         d_cols = [c for c in gis_data.columns if c.startswith('D') and len(c) == 9]
@@ -936,6 +943,13 @@ class StaMPSEXE:
         interpolated_data['LAT'] = None
         interpolated_data['LON'] = interpolated_data.geometry.x
         interpolated_data['LAT'] = interpolated_data.geometry.y
+        
+        # Drop duplicate points based on LON and LAT (keep first occurrence)
+        n_before = len(interpolated_data)
+        interpolated_data = interpolated_data.drop_duplicates(subset=['LON', 'LAT'], keep='first')
+        n_after = len(interpolated_data)
+        if n_before > n_after:
+            print(f"   -> Dropped {n_before - n_after} duplicate points after snapping (same LON/LAT)")
         
         # Generate unique PS codes
         interpolated_data["CODE"] = [f"PS_{i}" for i in range(len(interpolated_data))]
@@ -1957,6 +1971,19 @@ class StaMPSEXE:
             
             df_desc = pd.read_csv(desc_csv)
             df_asc = pd.read_csv(asc_csv)
+            
+            # Drop duplicate points based on LON and LAT (keep first occurrence)
+            n_before_desc = len(df_desc)
+            df_desc = df_desc.drop_duplicates(subset=['LON', 'LAT'], keep='first')
+            n_after_desc = len(df_desc)
+            if n_before_desc > n_after_desc:
+                print(f"   -> Dropped {n_before_desc - n_after_desc} duplicate points in DESCENDING (same LON/LAT)")
+            
+            n_before_asc = len(df_asc)
+            df_asc = df_asc.drop_duplicates(subset=['LON', 'LAT'], keep='first')
+            n_after_asc = len(df_asc)
+            if n_before_asc > n_after_asc:
+                print(f"   -> Dropped {n_before_asc - n_after_asc} duplicate points in ASCENDING (same LON/LAT)")
             
             # Parse vector columns if they were saved as strings
             # VLOS and D columns may be vectors: VLOS=[vlos_global, vE, vN, vU], D=[d_global, dE, dN, dU, ...]
