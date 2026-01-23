@@ -2181,26 +2181,46 @@ class StaMPSEXE:
             # Run StaMPS flow for this result folder
             print(f"-> Running StaMPS flow for {main_folder_name}...")
             try:
+                # Determine the correct project_name for this orbit
+                # If base project name, use direction-specific sub-project name
+                if orbit_name == "DESCENDING":
+                    orbit_project_name = self.project_name if self.project_name.endswith("_DESC") else f"{self.project_name}_DESC"
+                elif orbit_name == "ASCENDING":
+                    orbit_project_name = self.project_name if self.project_name.endswith("_ASC") else f"{self.project_name}_ASC"
+                else:
+                    orbit_project_name = self.project_name
+                
+                # Get the orbit-specific config
+                orbit_config = self.config_parser.get_project_config(orbit_project_name)
+                
                 # Store original current_result
-                original_current_result = self.config["processing_parameters"]["current_result"]
+                original_current_result = orbit_config["processing_parameters"]["current_result"]
 
                 # Update config for this result folder so run_normal uses the correct path
-                if "PART" in result_folder:
-                    self.config["processing_parameters"]["current_result"] = os.path.dirname(result_folder)
+                # Always update current_result to point to the parent folder of result_folder
+                # This ensures each orbit is processed separately
+                # For raw folders: /path/to/INSAR_XXX/raw -> /path/to/INSAR_XXX
+                # For PART folders: /path/to/INSAR_XXX/PART_1 -> /path/to/INSAR_XXX
+                orbit_config["processing_parameters"]["current_result"] = os.path.dirname(result_folder)
+                
+                # Debug: Print the updated current_result
+                print(f"-> Updated current_result for {orbit_project_name} to: {orbit_config['processing_parameters']['current_result']}")
 
                 # Temporarily save config so run_normal() can read the updated current_result
-                self.config_parser.update_project_config(self.project_name, self.config)
+                # Only update the orbit-specific project, not the base project
+                self.config_parser.update_project_config(orbit_project_name, orbit_config)
 
                 # Run the complete StaMPS workflow using run_normal function
-                # Pass the project_name to ensure it uses the correct direction-specific config
-                run_normal(project_name=self.project_name)
+                # Pass the orbit-specific project_name to ensure it uses the correct config
+                run_normal(project_name=orbit_project_name)
 
                 # Restore the original config after processing
-                original_config = self.config_parser.get_project_config(self.project_name)
+                # Restore for the orbit-specific project, not the base project
+                restored_config = self.config_parser.get_project_config(orbit_project_name)
                 # Keep the current_result as the base path, not the PART-specific path
                 # Normalize to ensure it's always the main folder
-                original_config["processing_parameters"]["current_result"] = self._normalize_to_main_folder(self.current_result_base)
-                self.config_parser.update_project_config(self.project_name, original_config)
+                restored_config["processing_parameters"]["current_result"] = self._normalize_to_main_folder(self.current_result_base)
+                self.config_parser.update_project_config(orbit_project_name, restored_config)
 
                 print(f"-> StaMPS flow completed for {main_folder_name}")
 
@@ -2310,10 +2330,24 @@ class StaMPSEXE:
         else:
             # Single orbit mode - process folders from self.result_folders
             print("\n-> Single orbit mode - processing detected result folders")
+            process_okay = 0
             for result_folder in self.result_folders:
-                self._process_single_orbit(result_folder)
+                try:
+                    self._process_single_orbit(result_folder)
+                    process_okay += 1
+                except Exception as e:
+                    import traceback
+                    print(f"-> Error processing {result_folder}: {e}")
+                    print(f"-> Traceback: {traceback.format_exc()}")
+                    # Continue with next folder instead of failing completely
+                    continue
             
-            print("\n-> Skipping 3D decomposition: Both DESCENDING and ASCENDING orbits required")
+            if process_okay == 0:
+                print("-> No valid result folders found for processing")
+                return
+
+            # Running 3D decomposition
+            self._run_3d_decomposition(desc_folder=desc_folder, asc_folder=asc_folder)
 
         return self.csv_files
 

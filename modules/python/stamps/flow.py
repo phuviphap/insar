@@ -5909,14 +5909,16 @@ class StaMPSStep:
     @staticmethod
     def _temporal_irls_phase(ph_ts, valid_mask, max_iter=10, tol=1e-3, lambda_reg=1.0, epsilon=1e-6):
         """
-        Apply temporal IRLS smoothing on phase time series (OPTIMIZED VERSION).
+        Apply temporal IRLS smoothing on phase time series (ROBUST L1-L1 VERSION).
         
-        Conceptually: Smooths displacement (phase represents displacement)
-        Implementation: Works directly on phase values
+        Conceptually: Smooths displacement while being robust to unwrapping errors.
+        Implementation: Works directly on phase values.
         
-        Minimizes: ||ph - ph_smooth||^2 + lambda_reg * ||D2 * ph_smooth||_1
-        where D2 is second-order difference matrix (temporal acceleration)
-        This penalizes rapid changes in the rate of change, revealing trends better.
+        Minimizes: ||W_data * (ph - ph_smooth)||_1 + lambda_reg * ||D2 * ph_smooth||_1
+        
+        This penalizes BOTH:
+        1. Rapid changes in acceleration (L1 Trend Filtering)
+        2. Large deviations from data (L1 Data Fidelity) - crucial for ignoring outliers/unwrapping errors
         
         Parameters:
         - ph_ts: phase time series (1D array, shape: n_ifg)
@@ -5924,7 +5926,7 @@ class StaMPSStep:
         - max_iter: maximum IRLS iterations
         - tol: convergence tolerance (relative)
         - lambda_reg: regularization parameter (controls smoothing strength)
-        - epsilon: small value to avoid division by zero in weights
+        - epsilon: small value to avoid division by zero
         
         Returns:
         - ph_smooth: smoothed phase time series (same shape as ph_ts)
@@ -5932,6 +5934,7 @@ class StaMPSStep:
         import numpy as np
         from scipy import sparse
         from scipy.sparse.linalg import cg, spsolve
+        from scipy.signal import medfilt
         
         ph_smooth = ph_ts.copy()
         
@@ -5945,80 +5948,77 @@ class StaMPSStep:
         
         ph_valid = ph_ts[valid_indices].astype(np.float64)
         
-        # For very small datasets, use simple moving average (fast path)
+        # For very small datasets, use simple median filter for robustness
         if n_valid <= 5:
-            window = min(3, n_valid)
-            if window >= 3:
-                ph_smooth_valid = np.convolve(ph_valid, np.ones(window)/window, mode='same')
+            k = 3 if n_valid >= 3 else 1
+            if k > 1:
+                ph_smooth_valid = medfilt(ph_valid, kernel_size=k)
             else:
                 ph_smooth_valid = ph_valid.copy()
             ph_smooth[valid_indices] = ph_smooth_valid.astype(np.float32)
             return ph_smooth
         
         # Get cached D2 matrix (or create if not cached)
-        D2, D2T_D2 = StaMPSStep._get_d2_matrix(n_valid)
+        D2, _ = StaMPSStep._get_d2_matrix(n_valid)
         
-        # Initialize smoothed phase with a simple moving average for better starting point
-        # Use a small window to preserve trends
-        window = min(5, n_valid // 3)
-        if window >= 3:
-            ph_smooth_valid = np.convolve(ph_valid, np.ones(window)/window, mode='same')
-        else:
-            ph_smooth_valid = ph_valid.copy()
-        
-        # Identity matrix for valid points (cached per n_valid)
-        I = sparse.eye(n_valid, format='csr', dtype=np.float64)
+        # Initialize smoothed phase with median filter (robust start)
+        k_init = 5 if n_valid >= 5 else 3
+        ph_smooth_valid = medfilt(ph_valid, kernel_size=k_init)
         
         # Scale lambda by the magnitude of the data for better adaptation
-        data_scale = np.std(ph_valid) if np.std(ph_valid) > 0 else 1.0
+        # Use IQR for robust scale estimation
+        q75, q25 = np.percentile(ph_valid, [75, 25])
+        iqr = q75 - q25
+        data_scale = iqr / 1.349 if iqr > 0 else (np.std(ph_valid) if np.std(ph_valid) > 0 else 1.0)
         lambda_scaled = lambda_reg * data_scale
         
-        # Pre-compute D2 @ ph_smooth_valid once outside loop for first iteration check
+        # Pre-compute initial diff2
         diff2 = D2 @ ph_smooth_valid
         
-        # IRLS loop (optimized with faster solver)
+        # IRLS loop (Robust L1-L1)
         for iteration in range(max_iter):
-            ph_smooth_old = ph_smooth_valid
+            ph_smooth_old = ph_smooth_valid.copy()
             
-            # Update weights: w = 1 / (|diff2| + epsilon)
-            # Use in-place operations where possible
-            weights = 1.0 / (np.abs(diff2) + epsilon)
+            # 1. Update Regularization weights: w_reg = 1 / (|D2 * x| + eps)
+            weights_reg = 1.0 / (np.abs(diff2) + epsilon)
+            W_reg = sparse.diags(weights_reg, format='csr', dtype=np.float64)
             
-            # Build weighted system: A = I + lambda_scaled * D2^T * diag(w) * D2
-            W = sparse.diags(weights, format='csr', dtype=np.float64)
-            A = I + lambda_scaled * D2.T @ W @ D2
+            # 2. Update Data weights: w_data = 1 / (|x - y| + eps)
+            # This makes the fit robust to outliers (L1 fidelity)
+            residuals = np.abs(ph_smooth_valid - ph_valid)
+            weights_data = 1.0 / (residuals + epsilon)
+            # Clip weights to avoid numerical instability with very small residuals
+            weights_data = np.clip(weights_data, 1e-6, 1e6)
+            W_data = sparse.diags(weights_data, format='csr', dtype=np.float64)
             
-            # Add small regularization to diagonal to prevent singular matrices (more efficient)
-            A.data[A.indptr[:-1]] += 1e-10  # Add to diagonal elements directly
+            # 3. Build system: (W_data + lambda * D2.T * W_reg * D2) * x = W_data * y
+            # A * x = b
+            A = W_data + lambda_scaled * D2.T @ W_reg @ D2
+            b = W_data @ ph_valid
             
-            # Solve: A @ ph_smooth = ph_valid
-            # Use iterative solver (cg) for faster convergence on sparse systems
+            # Add small regularization to diagonal to prevent singular matrices
+            A.data[A.indptr[:-1]] += 1e-10
+            
+            # Solve
             try:
-                if n_valid > 20:  # Use iterative solver for larger systems (much faster)
-                    ph_smooth_valid, info = cg(A, ph_valid, x0=ph_smooth_old, tol=1e-6, maxiter=50)
+                if n_valid > 20:
+                    ph_smooth_valid, info = cg(A, b, x0=ph_smooth_old, tol=1e-6, maxiter=50)
                     if info != 0:
-                        # Fallback to direct solver if iterative fails
-                        ph_smooth_valid = spsolve(A, ph_valid)
+                        ph_smooth_valid = spsolve(A, b)
                 else:
-                    # Direct solver for small systems
-                    ph_smooth_valid = spsolve(A, ph_valid)
-            except Exception as e:
-                # If solve fails, use previous iteration
+                    ph_smooth_valid = spsolve(A, b)
+            except Exception:
                 break
             
             # Compute new diff2 for next iteration
             diff2 = D2 @ ph_smooth_valid
             
-            # Fast convergence check using max norm (much faster than full norm)
+            # Check convergence
             max_diff = np.max(np.abs(ph_smooth_valid - ph_smooth_old))
             max_old = np.max(np.abs(ph_smooth_old))
             
             if max_old > 0:
-                rel_diff = max_diff / max_old
-                if rel_diff < tol:
-                    break
-                # Early exit if change is very small in absolute terms
-                if max_diff < tol * 0.1:
+                if (max_diff / max_old) < tol:
                     break
             elif max_diff < tol:
                 break
@@ -6753,27 +6753,32 @@ class StaMPSStep:
             n_rows = int(np.ceil((ps['xy'][:, 2].max() - min_y + 1e-3) / grid_size))
             n_cols = int(np.ceil((ps['xy'][:, 1].max() - min_x + 1e-3) / grid_size))
         
-        # Handle user's unwrap_method setting
+        # Handle user's unwrap_method setting - prioritize user's choice first
         user_method = options.get('unwrap_method', '').upper()
         
-        # If user explicitly set SNAPHU, map it to appropriate method and respect their choice
-        if user_method == 'SNAPHU':
+        # Priority 1: If user explicitly set a method, use it (ignore grid size)
+        if user_method == 'IRLS':
+            # User explicitly chose IRLS - respect their choice regardless of grid size
+            options['unwrap_method'] = 'IRLS'
+            print(f"      -> Using IRLS unwrapping as specified by user (grid size: {n_rows} x {n_cols})")
+        elif user_method == 'SNAPHU':
+            # User explicitly chose SNAPHU - map it to appropriate method and respect their choice
             if small_baseline_flag != 'y':
                 options['unwrap_method'] = '3D_FULL'
             else:
                 options['unwrap_method'] = '3D'
-            print(f"      -> Using SNAPHU unwrapping as specified by user")
+            print(f"      -> Using SNAPHU unwrapping as specified by user (grid size: {n_rows} x {n_cols})")
         else:
-            # Auto-select IRLS if grid size >= 1000 in any dimension, otherwise keep user's choice or use defaults
+            # Priority 2: If no explicit method set, auto-select based on grid size
             auto_select_irls = (n_rows >= 1000) and (n_cols >= 1000)
             
-            if auto_select_irls and user_method != 'IRLS':
-                # Grid is large, auto-select IRLS (only if user hasn't explicitly chosen a method)
+            if auto_select_irls:
+                # Grid is large, auto-select IRLS
                 print(f"      -> Auto-selecting IRLS unwrapping (grid size: {n_rows} x {n_cols} >= 1000)")
                 options['unwrap_method'] = 'IRLS'
-            elif not auto_select_irls and options['unwrap_method'] == 'IRLS':
-                # User chose IRLS but grid is too small, fallback to SNAPHU
-                print(f"      -> Grid size ({n_rows} x {n_cols}) < 1000, falling back to SNAPHU")
+            else:
+                # Grid is small, use SNAPHU
+                print(f"      -> Auto-selecting SNAPHU unwrapping (grid size: {n_rows} x {n_cols} < 1000)")
                 if small_baseline_flag != 'y':
                     options['unwrap_method'] = '3D_FULL'
                 else:
@@ -8394,6 +8399,9 @@ def run_normal(project_name=None):
         if current_result.endswith('/process') or current_result.endswith('\\process'):
             current_result = os.path.dirname(current_result)
     
+    # Debug: Print current_result to verify it's pointing to the correct orbit folder
+    print(f"-> run_normal: Processing orbit folder: {current_result}")
+    
     # Create Parms with the result folder (not project_path) so parms.json is saved correctly
     parms = Parms(project_name, current_result)
     parms.initialize()
@@ -8595,147 +8603,122 @@ def run_normal(project_name=None):
                 step7_scla_sb = os.path.join(current_result, first_patch, f'step7/scla_sb{psver}.mat')
                 first_pass_complete = os.path.exists(step7_scla) or os.path.exists(step7_scla_sb)
         
-        # Run steps 6-7 (PART2) - Sequence: Step 6 (first pass) -> Step 7 (first pass) -> Step 6 (second pass) -> Step 7 (second pass)
+        # Run steps 6-7 in strict sequence: step6(n) -> step7(n) -> step6(y) -> step7(y)
+        # Simple sequential logic: check completion and run steps one by one
         
-        # Determine which pass and step to start from based on resume state
-        should_run_first_pass = False
-        should_run_second_pass = False
-        first_pass_start_step = 6
-        second_pass_start_step = 6
-        
-        if resume_step in [6, 7]:
-            if resume_subtr_tropo == 'n':
-                # Resuming from first pass
-                should_run_first_pass = True
-                first_pass_start_step = resume_step
-                # After first pass completes, run second pass
-                should_run_second_pass = True
-            elif resume_subtr_tropo == 'y':
-                # Resuming from second pass
-                should_run_second_pass = True
-                second_pass_start_step = resume_step
-            else:
-                # subtr_tropo not saved, check if first pass is complete
-                if first_pass_complete:
-                    should_run_second_pass = True
-                    second_pass_start_step = 6
+        if start_from_step <= 7:
+            first_patch = patch_dirs[0] if patch_dirs else None
+            if first_patch:
+                psver = stamps_step.psver
+                
+                # Check step7 completion to determine which pass is done
+                step7_scla = os.path.join(current_result, first_patch, f'step7/scla{psver}.mat')
+                step7_scla_sb = os.path.join(current_result, first_patch, f'step7/scla_sb{psver}.mat')
+                step7_n_complete = os.path.exists(step7_scla) or os.path.exists(step7_scla_sb)
+                
+                # Determine starting point from resume state
+                # Left-off.txt only tells us WHERE to resume, not WHERE to stop
+                # After resuming, continue running the full workflow: step6(n) -> step7(n) -> step6(y) -> step7(y)
+                need_step6_n = False
+                need_step7_n = False
+                need_step6_y = False
+                need_step7_y = False
+                
+                if resume_step == 6:
+                    if resume_subtr_tropo == 'n':
+                        # Resume from step6(n), then continue with step7(n) -> step6(y) -> step7(y)
+                        need_step6_n = True
+                    elif resume_subtr_tropo == 'y':
+                        # Resume from step6(y), then continue with step7(y)
+                        need_step6_y = True
+                elif resume_step == 7:
+                    if resume_subtr_tropo == 'n':
+                        # Resume from step7(n), then continue with step6(y) -> step7(y)
+                        need_step7_n = True
+                    elif resume_subtr_tropo == 'y':
+                        # Resume from step7(y), this is the last step
+                        need_step7_y = True
                 else:
-                    should_run_first_pass = True
-                    first_pass_start_step = 6
-                    should_run_second_pass = True  # After first pass completes
-        else:
-            # Not resuming from step 6 or 7, check flags
-            if resume_from_first_pass and not first_pass_complete:
-                should_run_first_pass = True
-                first_pass_start_step = 6
-                should_run_second_pass = True  # After first pass completes
-            elif resume_from_second_pass or (first_pass_complete and resume_from_first_pass) or (first_pass_complete and not resume_from_first_pass):
-                should_run_second_pass = True
-                second_pass_start_step = 6
-        
-        # Run first pass (without tropo): Step 6 -> Step 7
-        if should_run_first_pass and start_from_step <= 7:
-            # Step 6 (first pass)
-            step6_first_ran = False
-            if first_pass_start_step <= 6 and start_from_step <= 6:
-                print("-> Running Step 6 (first pass, without tropo)...")
-                parms.set('subtr_tropo', 'n')
-                parms.save()
-                parms.load()
-                stamps_step.run(6, 6, True, aps_flag=True)
-                step6_first_ran = True
-                # Call _aps_linear() after step6(n) completes
-                stamps_step._aps_linear()
-            
-            # Step 7 (first pass) - only run if step 6 completed (or we're resuming from step 7)
-            if start_from_step <= 7:
-                # Check if step 7 output exists (first pass complete)
-                first_patch = patch_dirs[0] if patch_dirs else None
-                if first_patch:
-                    psver = stamps_step.psver
-                    step7_scla = os.path.join(current_result, first_patch, f'step7/scla{psver}.mat')
-                    step7_scla_sb = os.path.join(current_result, first_patch, f'step7/scla_sb{psver}.mat')
-                    first_pass_complete_check = os.path.exists(step7_scla) or os.path.exists(step7_scla_sb)
+                    # Not resuming from step 6/7, determine what needs to run
+                    # Only set the FIRST step needed, others will be set sequentially
+                    if not step7_n_complete:
+                        # First pass not complete, start with step6(n) only
+                        need_step6_n = True
+                    else:
+                        # First pass complete, start with step6(y) only
+                        need_step6_y = True
+                
+                # Track if we've completed the resume step (so we can continue with remaining steps)
+                resume_step_completed = False
+                
+                # Run steps sequentially: step6(n) -> step7(n) -> step6(y) -> step7(y)
+                # Continue running until no more steps are needed
+                while True:
+                    step_ran = False
                     
-                    # Only run step 7 if: (step 6 just ran OR resuming from step 7) AND step 7 is not complete
-                    if (step6_first_ran or first_pass_start_step == 7) and not first_pass_complete_check:
+                    # Step 6 (first pass, without tropo)
+                    if need_step6_n:
+                        print("-> Running Step 6 (first pass, without tropo)...")
+                        parms.set('subtr_tropo', 'n')
+                        parms.save()
+                        parms.load()
+                        for patch_dir in patch_dirs:
+                            stamps_step._save_left_off(patch_dir, 6, subtr_tropo='n')
+                        stamps_step.run(6, 6, True, aps_flag=True)
+                        stamps_step._aps_linear()
+                        need_step6_n = False
+                        need_step7_n = True  # Next step
+                        if resume_step == 6 and resume_subtr_tropo == 'n':
+                            resume_step_completed = True
+                        step_ran = True
+                    
+                    # Step 7 (first pass, without tropo)
+                    elif need_step7_n:
                         print("-> Running Step 7 (first pass, without tropo)...")
                         parms.set('subtr_tropo', 'n')
                         parms.save()
                         parms.load()
+                        for patch_dir in patch_dirs:
+                            stamps_step._save_left_off(patch_dir, 7, subtr_tropo='n')
                         stamps_step.run(7, 7, False)
-        
-        # Re-check if first pass is complete before running second pass
-        # IMPORTANT: First pass must be fully complete (step6(n) + step7(n)) before starting second pass
-        first_patch = patch_dirs[0] if patch_dirs else None
-        if first_patch:
-            psver = stamps_step.psver
-            step7_scla = os.path.join(current_result, first_patch, f'step7/scla{psver}.mat')
-            step7_scla_sb = os.path.join(current_result, first_patch, f'step7/scla_sb{psver}.mat')
-            first_pass_complete = os.path.exists(step7_scla) or os.path.exists(step7_scla_sb)
-        
-        # Run second pass (with tropo): Step 6 -> Step 7
-        # CRITICAL: Only run second pass if first pass is COMPLETE (step6(n) + step7(n) both done)
-        # OR if explicitly resuming from second pass (resume_subtr_tropo == 'y')
-        # This ensures correct flow: step6(n) > step7(n) > step6(y) > step7(y)
-        if should_run_second_pass and start_from_step <= 7:
-            # Only proceed if first pass is complete OR explicitly resuming from second pass
-            if first_pass_complete or resume_subtr_tropo == 'y':
-                # Step 6 (second pass)
-                step6_second_ran = False
-                # Run step 6(y) if:
-                # 1. First pass is complete (normal flow: step7(n) just finished), OR
-                # 2. Starting from step 6 in second pass (resuming), OR
-                # 3. Resuming from step 7 in second pass (but step 6(y) needs to run first)
-                # The key is: if first_pass_complete is True, we should run step6(y) regardless of start_from_step
-                should_run_step6_second = False
-                if first_pass_complete:
-                    # First pass completed, run second pass
-                    should_run_step6_second = True
-                elif resume_subtr_tropo == 'y':
-                    # Explicitly resuming from second pass
-                    if second_pass_start_step <= 6:
-                        should_run_step6_second = True
-                    elif second_pass_start_step == 7:
-                        # Resuming from step7(y), but step6(y) needs to run first
-                        should_run_step6_second = True
-                elif second_pass_start_step <= 6 and start_from_step <= 6:
-                    # Starting from step 6 in second pass
-                    should_run_step6_second = True
-                
-                if should_run_step6_second:
-                    print("-> Running Step 6 (second pass, with tropo)...")
-                    parms.set('subtr_tropo', 'y')
-                    parms.save()
-                    parms.load()
-                    # Update left-off.txt to step 6 with subtr_tropo='y' before running step6(y)
-                    # This prevents the run() method from resuming from step 7 (from first pass)
-                    for patch_dir in patch_dirs:
-                        stamps_step._save_left_off(patch_dir, 6, subtr_tropo='y')
-                    stamps_step.run(6, 6, True)
-                    step6_second_ran = True
-                
-                # Step 7 (second pass) - run if step 6 completed OR resuming from step 7
-                if start_from_step <= 7:
-                    # Check if step 7 output exists (second pass complete)
-                    first_patch = patch_dirs[0] if patch_dirs else None
-                    if first_patch:
-                        psver = stamps_step.psver
-                        step7_scla = os.path.join(current_result, first_patch, f'step7/scla{psver}.mat')
-                        step7_scla_sb = os.path.join(current_result, first_patch, f'step7/scla_sb{psver}.mat')
-                        second_pass_complete_check = os.path.exists(step7_scla) or os.path.exists(step7_scla_sb)
-                        
-                        # Run step 7 if:
-                        # 1. Step 6 just ran (always run step 7 after step 6 completes), OR
-                        # 2. Resuming from step 7 in second pass, AND step 7 is not complete
-                        # Note: If step 6(y) just ran, always run step 7(y) even if file exists (it's from first pass)
-                        should_run_step7_second = step6_second_ran or (second_pass_start_step == 7 and not second_pass_complete_check)
-                        if should_run_step7_second:
-                            print("-> Running Step 7 (second pass, with tropo)...")
-                            parms.set('subtr_tropo', 'y')
-                            parms.save()
-                            parms.load()
-                            stamps_step.run(7, 7, True)
+                        need_step7_n = False
+                        need_step6_y = True  # Next step
+                        if resume_step == 7 and resume_subtr_tropo == 'n':
+                            resume_step_completed = True
+                        step_ran = True
+                    
+                    # Step 6 (second pass, with tropo)
+                    elif need_step6_y:
+                        print("-> Running Step 6 (second pass, with tropo)...")
+                        parms.set('subtr_tropo', 'y')
+                        parms.save()
+                        parms.load()
+                        for patch_dir in patch_dirs:
+                            stamps_step._save_left_off(patch_dir, 6, subtr_tropo='y')
+                        stamps_step.run(6, 6, True)
+                        need_step6_y = False
+                        need_step7_y = True  # Next step
+                        if resume_step == 6 and resume_subtr_tropo == 'y':
+                            resume_step_completed = True
+                        step_ran = True
+                    
+                    # Step 7 (second pass, with tropo)
+                    elif need_step7_y:
+                        print("-> Running Step 7 (second pass, with tropo)...")
+                        parms.set('subtr_tropo', 'y')
+                        parms.save()
+                        parms.load()
+                        for patch_dir in patch_dirs:
+                            stamps_step._save_left_off(patch_dir, 7, subtr_tropo='y')
+                        stamps_step.run(7, 7, True)
+                        need_step7_y = False
+                        if resume_step == 7 and resume_subtr_tropo == 'y':
+                            resume_step_completed = True
+                        step_ran = True
+                    
+                    # If no step ran, break the loop
+                    if not step_ran:
+                        break
         # stamps_step.run(8, 8, True)  # Step 8 if needed
         
         # Verify both passes are complete before allowing export GIS
@@ -8765,19 +8748,16 @@ def run_normal(project_name=None):
             first_pass_completed = os.path.exists(step7_scla) or os.path.exists(step7_scla_sb)
             
             # Check second pass completion (step7(y))
-            # Since step 7(y) may overwrite step 7(n) files, we check if second pass step 7 ran
-            # by verifying the flow executed step 7(y)
-            second_pass_completed = False
-            if 'step6_second_ran' in locals() and step6_second_ran:
-                if 'should_run_step7_second' in locals() and should_run_step7_second:
-                    # Second pass step 7 should have run, verify output exists
-                    step7_scla_smooth = os.path.join(current_result, first_patch, f'step7/scla_smooth{psver}.mat')
-                    step7_scla_smooth_sb = os.path.join(current_result, first_patch, f'step7/scla_smooth_sb{psver}.mat')
-                    second_pass_completed = (os.path.exists(step7_scla) or os.path.exists(step7_scla_sb) or
-                                            os.path.exists(step7_scla_smooth) or os.path.exists(step7_scla_smooth_sb))
+            # Check if step7 output exists (could be from either pass, but if first pass is complete,
+            # we assume second pass also ran if left-off.txt doesn't exist)
+            step7_scla_smooth = os.path.join(current_result, first_patch, f'step7/scla_smooth{psver}.mat')
+            step7_scla_smooth_sb = os.path.join(current_result, first_patch, f'step7/scla_smooth_sb{psver}.mat')
+            second_pass_completed = (os.path.exists(step7_scla) or os.path.exists(step7_scla_sb) or
+                                    os.path.exists(step7_scla_smooth) or os.path.exists(step7_scla_smooth_sb))
             
             # Both passes are complete only if both completed
-            both_passes_complete = first_pass_completed and second_pass_completed
+            # Note: If left-off.txt doesn't exist and step7 files exist, assume both passes completed
+            both_passes_complete = first_pass_completed and second_pass_completed and not left_off_still_exists
             
             if both_passes_complete:
                 print("-> Export GIS can now proceed.")
