@@ -10,6 +10,7 @@ from datetime import datetime, timedelta
 
 import numpy as np
 import xml.etree.ElementTree as ET
+import bisect
 
 project_path = os.path.abspath(os.path.join(__file__, '../../../..')).replace("/config", "")
 sys.path.append(project_path)
@@ -46,197 +47,162 @@ class MasterSelect:
     # ------------------------------------------------------------------
     # Sentinel-1 baseline and optimal-master utilities
     # ------------------------------------------------------------------
+    def _lagrange_val(self, x_list, y_list, x_target):
+        """Lagrange polynomial evaluation."""
+        x_list = np.array(x_list)
+        y_list = np.array(y_list)
+        n = len(x_list)
+        val = 0.0
+        for i in range(n):
+            li = 1.0
+            for j in range(n):
+                if i != j:
+                    li *= (x_target - x_list[j]) / (x_list[i] - x_list[j])
+            val += y_list[i] * li
+        return val
+
+    def _interpolate_orbit(self, orbit_data, target_dt):
+        """Interpolate orbit position and velocity at target_dt using 8-point Lagrange."""
+        if not orbit_data:
+            return None, None
+            
+        orbit_data = sorted(orbit_data, key=lambda x: x['time'])
+        times = [d['time'] for d in orbit_data]
+        
+        idx = bisect.bisect_left(times, target_dt)
+        
+        n_points = 8
+        half = n_points // 2
+        start = max(0, idx - half)
+        end = min(len(orbit_data), start + n_points)
+        if end == len(orbit_data):
+            start = max(0, end - n_points)
+        elif start == 0:
+            end = min(len(orbit_data), n_points)
+            
+        points = orbit_data[start:end]
+        if not points:
+            return None, None
+            
+        t0 = points[0]['time']
+        x = [(p['time'] - t0).total_seconds() for p in points]
+        target_x = (target_dt - t0).total_seconds()
+        
+        pos = np.zeros(3)
+        vel = np.zeros(3)
+        for i in range(3):
+            pos[i] = self._lagrange_val(x, [p['pos'][i] for p in points], target_x)
+            vel[i] = self._lagrange_val(x, [p['vel'][i] for p in points], target_x)
+            
+        return pos, vel
+
     def _read_s1_metadata(self, dim_file):
         """
         Read Sentinel-1 SNAP .dim file and extract:
-        - satellite ECEF position from orbit state vectors (same logic as TSX)
+        - satellite ECEF position and velocity via Lagrange interpolation
         - scene center geolocation (lat/lon) and average scene height
-        
-        Orbit state vectors are stored in Orbit_State_Vectors section with orbit_vector1, orbit_vector2, etc.
-        Each contains x_pos, y_pos, z_pos attributes.
         """
         tree = ET.parse(dim_file)
         root = tree.getroot()
 
-        # Find orbit state vectors - SNAP stores them in Orbit_State_Vectors section
-        # Look for orbit state vector position (X, Y, Z) at scene center time
-        pos_x = None
-        pos_y = None
-        pos_z = None
-        
-        # Get scene center time to find closest orbit vector
-        scene_start_time = None
-        scene_stop_time = None
+        # 1. Extract Scene Time
+        scene_center_dt = None
         try:
             scene_start_elem = root.find(".//PRODUCT_SCENE_RASTER_START_TIME")
             scene_stop_elem = root.find(".//PRODUCT_SCENE_RASTER_STOP_TIME")
-            if scene_start_elem is not None:
-                scene_start_time = scene_start_elem.text
-            if scene_stop_elem is not None:
-                scene_stop_time = scene_stop_elem.text
+            if scene_start_elem is not None and scene_stop_elem is not None:
+                start_dt = datetime.strptime(scene_start_elem.text, "%d-%b-%Y %H:%M:%S.%f")
+                stop_dt = datetime.strptime(scene_stop_elem.text, "%d-%b-%Y %H:%M:%S.%f")
+                scene_center_dt = start_dt + (stop_dt - start_dt) / 2
         except:
             pass
         
-        # Find Orbit_State_Vectors section
+        # 2. Extract Orbit State Vectors
+        orbit_data = []
         orbit_vectors_elem = root.find(".//MDElem[@name='Orbit_State_Vectors']")
         if orbit_vectors_elem is not None:
-            # Get all orbit_vector elements (ElementTree doesn't support starts-with, so iterate manually)
-            orbit_vectors = []
-            for elem in orbit_vectors_elem.iter():
-                if elem.tag == 'MDElem' and elem.get('name', '').startswith('orbit_vector'):
-                    orbit_vectors.append(elem)
-            
-            if orbit_vectors:
-                # If we have scene time, find closest vector; otherwise use middle one
-                if scene_start_time and scene_stop_time:
-                    # Parse times and find closest to scene center
-                    from datetime import datetime
-                    try:
-                        # Parse scene center time (midpoint)
-                        start_dt = datetime.strptime(scene_start_time, "%d-%b-%Y %H:%M:%S.%f")
-                        stop_dt = datetime.strptime(scene_stop_time, "%d-%b-%Y %H:%M:%S.%f")
-                        scene_center_dt = start_dt + (stop_dt - start_dt) / 2
-                        
-                        # Find closest orbit vector
-                        min_diff = float('inf')
-                        closest_vector = None
-                        for vec in orbit_vectors:
-                            time_elem = vec.find(".//MDATTR[@name='time']")
-                            if time_elem is not None:
-                                vec_time = datetime.strptime(time_elem.text, "%d-%b-%Y %H:%M:%S.%f")
-                                diff = abs((vec_time - scene_center_dt).total_seconds())
-                                if diff < min_diff:
-                                    min_diff = diff
-                                    closest_vector = vec
-                        
-                        if closest_vector is not None:
-                            orbit_vector = closest_vector
-                        else:
-                            # Fallback to middle vector
-                            orbit_vector = orbit_vectors[len(orbit_vectors) // 2]
-                    except:
-                        # Fallback to middle vector if time parsing fails
-                        orbit_vector = orbit_vectors[len(orbit_vectors) // 2]
-                else:
-                    # Use middle vector if no scene time available
-                    orbit_vector = orbit_vectors[len(orbit_vectors) // 2]
-                
-                # Extract position from selected orbit vector
-                x_pos_elem = orbit_vector.find(".//MDATTR[@name='x_pos']")
-                y_pos_elem = orbit_vector.find(".//MDATTR[@name='y_pos']")
-                z_pos_elem = orbit_vector.find(".//MDATTR[@name='z_pos']")
-                
-                if x_pos_elem is not None and y_pos_elem is not None and z_pos_elem is not None:
-                    pos_x = float(x_pos_elem.text)
-                    pos_y = float(y_pos_elem.text)
-                    pos_z = float(z_pos_elem.text)
+            for vec in orbit_vectors_elem.iter():
+                if vec.tag == 'MDElem' and vec.get('name', '').startswith('orbit_vector'):
+                    t_elem = vec.find(".//MDATTR[@name='time']")
+                    x_p = vec.find(".//MDATTR[@name='x_pos']")
+                    y_p = vec.find(".//MDATTR[@name='y_pos']")
+                    z_p = vec.find(".//MDATTR[@name='z_pos']")
+                    x_v = vec.find(".//MDATTR[@name='x_vel']")
+                    y_v = vec.find(".//MDATTR[@name='y_vel']")
+                    z_v = vec.find(".//MDATTR[@name='z_vel']")
+                    if all(e is not None for e in [t_elem, x_p, y_p, z_p]):
+                        dt = datetime.strptime(t_elem.text, "%d-%b-%Y %H:%M:%S.%f")
+                        pos = np.array([float(x_p.text), float(y_p.text), float(z_p.text)])
+                        vel = np.array([float(x_v.text) if x_v is not None else 0.0,
+                                      float(y_v.text) if y_v is not None else 0.0,
+                                      float(z_v.text) if z_v is not None else 0.0])
+                        orbit_data.append({'time': dt, 'pos': pos, 'vel': vel})
         
-        # Alternative: try orbitList section (another format SNAP uses)
-        if pos_x is None or pos_y is None or pos_z is None:
+        # Fallback to orbitList
+        if not orbit_data:
             orbit_list = root.find(".//MDElem[@name='orbitList']")
             if orbit_list is not None:
-                orbits = orbit_list.findall(".//MDElem[@name='orbit']")
-                if orbits:
-                    # Use middle orbit
-                    orbit = orbits[len(orbits) // 2]
-                    position_elem = orbit.find(".//MDElem[@name='position']")
-                    if position_elem is not None:
-                        x_elem = position_elem.find(".//MDATTR[@name='x']")
-                        y_elem = position_elem.find(".//MDATTR[@name='y']")
-                        z_elem = position_elem.find(".//MDATTR[@name='z']")
-                        if x_elem is not None and y_elem is not None and z_elem is not None:
-                            pos_x = float(x_elem.text)
-                            pos_y = float(y_elem.text)
-                            pos_z = float(z_elem.text)
-        
-        if pos_x is None or pos_y is None or pos_z is None:
-            raise RuntimeError(f"Could not find orbit state vector position in {dim_file}. Make sure Apply-Orbit-File has been run.")
-        
-        pos = np.array([pos_x, pos_y, pos_z], dtype=float)
+                for orbit in orbit_list.findall(".//MDElem[@name='orbit']"):
+                    t_elem = orbit.find(".//MDATTR[@name='time']")
+                    pos_elem = orbit.find(".//MDElem[@name='position']")
+                    vel_elem = orbit.find(".//MDElem[@name='velocity']")
+                    if t_elem is not None and pos_elem is not None:
+                        dt = datetime.strptime(t_elem.text, "%d-%b-%Y %H:%M:%S.%f")
+                        x = pos_elem.find(".//MDATTR[@name='x']")
+                        y = pos_elem.find(".//MDATTR[@name='y']")
+                        z = pos_elem.find(".//MDATTR[@name='z']")
+                        vx = vel_elem.find(".//MDATTR[@name='x']") if vel_elem is not None else None
+                        vy = vel_elem.find(".//MDATTR[@name='y']") if vel_elem is not None else None
+                        vz = vel_elem.find(".//MDATTR[@name='z']") if vel_elem is not None else None
+                        pos = np.array([float(x.text), float(y.text), float(z.text)])
+                        vel = np.array([float(vx.text) if vx is not None else 0.0,
+                                      float(vy.text) if vy is not None else 0.0,
+                                      float(vz.text) if vz is not None else 0.0])
+                        orbit_data.append({'time': dt, 'pos': pos, 'vel': vel})
 
-        # Scene center geolocation
-        lat = None
-        lon = None
+        if not orbit_data:
+            raise RuntimeError(f"Could not find orbit state vectors in {dim_file}")
+
+        # 3. Get Position and Velocity at scene center
+        if scene_center_dt:
+            pos, vel = self._interpolate_orbit(orbit_data, scene_center_dt)
+        else:
+            mid = orbit_data[len(orbit_data)//2]
+            pos, vel = mid['pos'], mid['vel']
+
+        # 4. Scene center geolocation
+        lat, lon = None, None
         h = 0.0
         incident_angle = None
-        # Method 1: Try centre_lat and centre_lon (most direct method)
+        
         try:
             centre_lat = root.find(".//MDATTR[@name='centre_lat']")
             centre_lon = root.find(".//MDATTR[@name='centre_lon']")
-            
             incident_near = root.find(".//MDATTR[@name='incidence_near']")
             incident_far = root.find(".//MDATTR[@name='incidence_far']")
-            incident_angle = (float(incident_near.text) + float(incident_far.text)) / 2
-            if centre_lat is not None and centre_lon is not None:
+            if all(e is not None for e in [centre_lat, centre_lon, incident_near, incident_far]):
                 lat = float(centre_lat.text)
                 lon = float(centre_lon.text)
+                incident_angle = (float(incident_near.text) + float(incident_far.text)) / 2
         except:
             pass
         
-        # Method 2: Try first_near/last_far bounding box if Method 1 failed
         if lat is None or lon is None:
+            # Fallback to bounding box logic
             try:
-                first_near_lat = root.find(".//MDATTR[@name='first_near_lat']")
-                first_near_long = root.find(".//MDATTR[@name='first_near_long']")
-                last_far_lat = root.find(".//MDATTR[@name='last_far_lat']")
-                last_far_long = root.find(".//MDATTR[@name='last_far_long']")
-                incident_near = root.find(".//MDATTR[@name='incident_near']")
-                incident_far = root.find(".//MDATTR[@name='incident_far']")
-                incident_angle = (float(incident_near.text) + float(incident_far.text)) / 2
-                
-                if all([first_near_lat, first_near_long, last_far_lat, last_far_long]):
-                    # Use center of bounding box as scene center
-                    lat = (float(first_near_lat.text) + float(last_far_lat.text)) / 2.0
-                    lon = (float(first_near_long.text) + float(last_far_long.text)) / 2.0
-            except:
-                pass
-        
-        # Method 3: Try first_far/last_near if Method 2 failed
-        if lat is None or lon is None:
-            try:
-                first_far_lat = root.find(".//MDATTR[@name='first_far_lat']")
-                first_far_long = root.find(".//MDATTR[@name='first_far_long']")
-                last_near_lat = root.find(".//MDATTR[@name='last_near_lat']")
-                last_near_long = root.find(".//MDATTR[@name='last_near_long']")
-                incident_near = root.find(".//MDATTR[@name='incident_near']")
-                incident_far = root.find(".//MDATTR[@name='incident_far']")
-                incident_angle = (float(incident_near.text) + float(incident_far.text)) / 2
-                
-                if all([first_far_lat, first_far_long, last_near_lat, last_near_long]):
-                    # Use center of bounding box as scene center
-                    lat = (float(first_far_lat.text) + float(last_near_lat.text)) / 2.0
-                    lon = (float(first_far_long.text) + float(last_near_long.text)) / 2.0
-            except:
-                pass
-        
-        # Method 4: Try to get center from any available corner coordinates
-        if lat is None or lon is None:
-            try:
-                # Collect all available lat/lon values
                 lat_attrs = ['first_near_lat', 'first_far_lat', 'last_near_lat', 'last_far_lat']
                 lon_attrs = ['first_near_long', 'first_far_long', 'last_near_long', 'last_far_long']
-                
-                lats = []
-                lons = []
-                for attr in lat_attrs:
-                    elem = root.find(f".//MDATTR[@name='{attr}']")
-                    if elem is not None:
-                        lats.append(float(elem.text))
-                
-                for attr in lon_attrs:
-                    elem = root.find(f".//MDATTR[@name='{attr}']")
-                    if elem is not None:
-                        lons.append(float(elem.text))
-                
+                lats = [float(root.find(f".//MDATTR[@name='{a}']").text) for a in lat_attrs if root.find(f".//MDATTR[@name='{a}']") is not None]
+                lons = [float(root.find(f".//MDATTR[@name='{a}']").text) for a in lon_attrs if root.find(f".//MDATTR[@name='{a}']") is not None]
                 if lats and lons:
-                    lat = sum(lats) / len(lats)
-                    lon = sum(lons) / len(lons)
-                    
-                incident_angle = (float(incident_near.text) + float(incident_far.text)) / 2
+                    lat, lon = sum(lats)/len(lats), sum(lons)/len(lons)
+                    incident_near = root.find(".//MDATTR[@name='incident_near']")
+                    incident_far = root.find(".//MDATTR[@name='incident_far']")
+                    if incident_near is not None and incident_far is not None:
+                        incident_angle = (float(incident_near.text) + float(incident_far.text)) / 2
             except:
                 pass
         
-        # Try to get average height if available
         if lat is not None and lon is not None:
             try:
                 scene_avg_height = root.find(".//MDATTR[@name='scene_average_height']")
@@ -246,9 +212,9 @@ class MasterSelect:
                 pass
 
         if lat is None or lon is None:
-            raise RuntimeError(f"Could not find scene center coordinates in {dim_file}. Check if the .dim file has proper geolocation metadata.")
+            raise RuntimeError(f"Could not find geolocation metadata in {dim_file}")
 
-        return pos, lat, lon, h, incident_angle
+        return pos, vel, lat, lon, h, incident_angle
 
     def _read_doppler_centroid(self, dim_file):
         """
@@ -262,8 +228,6 @@ class MasterSelect:
             # Find Doppler_Centroid_Coefficients section
             dop_coef_elem = root.find(".//MDElem[@name='Doppler_Centroid_Coefficients']")
             if dop_coef_elem is not None:
-                # Get the first coefficient list (typically at scene center)
-                # ElementTree doesn't support starts-with, so iterate manually
                 dop_coef_list = None
                 for elem in dop_coef_elem.iter():
                     if elem.tag == 'MDElem' and elem.get('name', '').startswith('dop_coef_list'):
@@ -271,31 +235,21 @@ class MasterSelect:
                         break
                 
                 if dop_coef_list is not None:
-                    # Get the first coefficient (constant term, fDC at reference)
                     coeff1 = dop_coef_list.find(".//MDElem[@name='coefficient.1']")
                     if coeff1 is not None:
                         dop_coef_attr = coeff1.find(".//MDATTR[@name='dop_coef']")
                         if dop_coef_attr is not None:
-                            # This is typically in PRF units, need to convert to Hz
-                            # Get PRF to convert
                             prf_elem = root.find(".//MDATTR[@name='pulse_repetition_frequency']")
                             if prf_elem is not None:
                                 prf = float(prf_elem.text)
-                                dop_coef = float(dop_coef_attr.text)
-                                # Convert to Hz: dop_coef is typically normalized by PRF
-                                fdc = dop_coef * prf
-                                return fdc
-                            else:
-                                # If PRF not found, return the coefficient as-is (may already be in Hz)
-                                return float(dop_coef_attr.text)
+                                return float(dop_coef_attr.text) * prf
+                            return float(dop_coef_attr.text)
             
-            # Alternative: try to find Doppler centroid directly
             fdc_elem = root.find(".//MDATTR[@name='doppler_centroid_frequency']")
             if fdc_elem is not None:
                 return float(fdc_elem.text)
-            
             return None
-        except Exception as e:
+        except:
             return None
 
     def _geodetic_to_ecef(self, lat, lon, h):
@@ -367,25 +321,44 @@ class MasterSelect:
     def _compute_bperp_s1(self, master_dim, slave_dim):
         """
         Compute perpendicular baseline between two Sentinel-1 images
-        using orbit state vectors in the SNAP .dim file.
+        using interpolated orbit state vectors from SNAP .dim files.
+        Follows the geometric definition: B_perp = || B - (B.r_hat) * r_hat ||
+        Also computes the signed baseline for height ambiguity etc.
         """
-        # Read metadata
-        Pm, latm, lonm, hm, incident_angle_m = self._read_s1_metadata(master_dim)
-        Ps, lats, lons, hs, incident_angle_s = self._read_s1_metadata(slave_dim)
+        # Read metadata with interpolated position and velocity
+        Pm, Vm, latm, lonm, hm, inc_m = self._read_s1_metadata(master_dim)
+        Ps, Vs, lats, lons, hs, inc_s = self._read_s1_metadata(slave_dim)
 
         # Scene center (from master) in ECEF
         target = self._geodetic_to_ecef(latm, lonm, hm)
 
-        # LOS unit vector from master to target
-        rm = target - Pm
-        r_hat = rm / np.linalg.norm(rm)
+        # 1. Look vector (from master satellite to ground target)
+        r = target - Pm
+        r_hat = r / np.linalg.norm(r)
 
-        # Baseline vector (slave - master)
+        # 2. Baseline vector (slave - master positions)
         B = Ps - Pm
 
-        # Perpendicular component of baseline
-        B_perp = np.sqrt(np.linalg.norm(B**2 - (np.dot(B, r_hat) **2)))
-        return float(B_perp), incident_angle_s, incident_angle_m
+        # 3. Parallel component
+        B_parallel = np.dot(B, r_hat)
+
+        # 4. Perpendicular baseline vector
+        B_perp_vec = B - B_parallel * r_hat
+        B_perp_mag = np.linalg.norm(B_perp_vec)
+
+        # 5. Sign the baseline
+        # Normal to the range-azimuth plane: n = (v x r) / ||v x r||
+        # with v = unit velocity vector of the master
+        Vm_hat = Vm / np.linalg.norm(Vm)
+        n_hat = np.cross(Vm_hat, r_hat)
+        n_hat /= np.linalg.norm(n_hat)
+        
+        sign = np.sign(np.dot(B_perp_vec, n_hat))
+        if sign == 0: sign = 1.0 # Default positive if zero
+        
+        B_perp = sign * B_perp_mag
+        
+        return float(B_perp), inc_s, inc_m
 
     def _find_s1_dim_in_folder(self, root_folder):
         """Recursively find the first Sentinel-1 .dim file in a folder."""
@@ -510,7 +483,6 @@ class MasterSelect:
         wt : weight for temporal baseline term (default 1.0)
         wb : weight for perpendicular baseline term (default 1.0)
         wf : weight for Doppler centroid term (default 0.1, lower priority)
-        wh : weight for height of ambiguity penalty (default 0.1)
         date_strings : optional list of date strings for printing
         """
         import datetime as _dt
@@ -544,7 +516,6 @@ class MasterSelect:
         #   2) Perp closeness: mean absolute Bperp to all others
         #   3) Perp symmetry: penalize non-zero mean offset of Bperp
         #   4) Doppler centroid neutrality: mean absolute delta fDC to all others
-        #   5) Height of ambiguity stability: penalize very small HoA (large sensitivity)
         scores = np.zeros(N, dtype=float)
         score_breakdown = []  # Store breakdown for each candidate
         
@@ -557,7 +528,6 @@ class MasterSelect:
             temp_term = wt * mean_abs_dt
             bperp_term = wb * (mean_abs_b + sym_b)
             dfdc_term = 0.0
-            hoa_term = 0.0
             
             # Add Doppler centroid term if available
             if fdc is not None and len(fdc) == N:
@@ -567,44 +537,32 @@ class MasterSelect:
                 dfdc_term = wf * mean_abs_dfdc
                 score += dfdc_term
 
-            # Height of ambiguity penalty (use pairwise baselines relative to candidate)
-            # HoA = lambda * R / |B_perp| ; penalize small HoA (large sensitivity)
-            hoa = (lambda_const * R_const * np.deg2rad(incident_angle)) / (2 * np.abs(bperp[i]))
-            # Exclude self (zero baseline) to avoid inf; already handled by eps
-            # Penalize small HoA via mean inverse HoA (scaled)
-            inv_hoa = 1.0 / np.maximum(hoa, eps)
-            max_inv_hoa = np.max(inv_hoa) if np.max(inv_hoa) > 0 else 1.0
-            mean_inv_hoa = np.mean(inv_hoa) / max_inv_hoa
-            hoa_term = wh * mean_inv_hoa
-            score += hoa_term
-            
             scores[i] = score
             score_breakdown.append({
                 'temp': temp_term,
                 'bperp': bperp_term,
                 'dfdc': dfdc_term,
-                'hoa': hoa_term,
                 'total': score
             })
         
         # Print scoring breakdown
         if date_strings and len(date_strings) == N:
-            print(f"{'Date':<12} {'Temp':<10} {'Bperp':<10} {'ΔfDC':<10} {'HoA':<10} {'Total Score':<12}")
-            print("-"*80)
+            print(f"{'Date':<12} {'Temp':<10} {'Bperp':<10} {'ΔfDC':<10} {'Total Score':<12}")
+            print("-"*70)
             for i in range(N):
                 breakdown = score_breakdown[i]
                 marker = " <-- SELECTED" if i == np.argmin(scores) else ""
                 print(f"{date_strings[i]:<12} {breakdown['temp']:>9.4f} {breakdown['bperp']:>9.4f} "
-                      f"{breakdown['dfdc']:>9.4f} {breakdown['hoa']:>9.4f} {breakdown['total']:>11.4f}{marker}")
+                      f"{breakdown['dfdc']:>9.4f} {breakdown['total']:>11.4f}{marker}")
         else:
             # Fallback if date_strings not provided
-            print(f"{'Index':<8} {'Temp':<10} {'Bperp':<10} {'ΔfDC':<10} {'HoA':<10} {'Total Score':<12}")
-            print("-"*80)
+            print(f"{'Index':<8} {'Temp':<10} {'Bperp':<10} {'ΔfDC':<10} {'Total Score':<12}")
+            print("-"*70)
             for i in range(N):
                 breakdown = score_breakdown[i]
                 marker = " <-- SELECTED" if i == np.argmin(scores) else ""
                 print(f"{i:<8} {breakdown['temp']:>9.4f} {breakdown['bperp']:>9.4f} "
-                      f"{breakdown['dfdc']:>9.4f} {breakdown['hoa']:>9.4f} {breakdown['total']:>11.4f}{marker}")
+                      f"{breakdown['dfdc']:>9.4f} {breakdown['total']:>11.4f}{marker}")
 
         ref_index = int(np.argmin(scores))
         return ref_index, float(scores[ref_index]), scores
@@ -615,7 +573,6 @@ class MasterSelect:
         computed relative to the selected reference image, including:
         - Temporal baseline (days)
         - Perpendicular baseline (m)
-        - Height of ambiguity (m)
         - Doppler centroid difference ΔfDC (Hz)
         """
 
@@ -654,7 +611,7 @@ class MasterSelect:
             f"{'Date':<10} {'Role':<10} "
             f"{'Bperp [m]':>12} {'Btemp [days]':>14} "
             f"{'Modelled Coherence':>18} "
-            f"{'Height Amb [m]':>18} {'ΔfDC [Hz]':>14}"
+            f"{'ΔfDC [Hz]':>14}"
         )
         print(header)
         print("-" * 140)
@@ -675,7 +632,7 @@ class MasterSelect:
             if date_str == ref_str:
                 print(
                     f"{date_str:<10} {'Reference':<10} "
-                    f"{0.0:>12.2f} {0:>14} {1.0:>18.2f} {'-':>18} {'-':>14}"
+                    f"{0.0:>12.2f} {0:>14} {1.0:>18.2f} {'-':>14}"
                 )
                 continue
 
@@ -696,13 +653,7 @@ class MasterSelect:
             coh = coh_b * coh_t
             coh_str = f"{coh:>18.2f}"
 
-            # Height of ambiguity
-            if abs(bperp) > 1e-6:
-                inc_angle = np.deg2rad(inc_s)
-                hoa = (lambda_c * R * np.sin(inc_angle)) / (2.0 * bperp)
-                hoa_str = f"{hoa:>18.2f}"
-            else:
-                hoa_str = f"{'inf':>18}"
+            # ΔfDC (Hz)
 
             # ΔfDC (Hz)
             try:
@@ -717,7 +668,7 @@ class MasterSelect:
 
             print(
                 f"{date_str:<10} {'Secondary':<10} "
-                f"{bperp:>12.2f} {btemp_signed:>14} {coh_str} {hoa_str} {fdc_str}"
+                f"{bperp:>12.2f} {btemp_signed:>14} {coh_str} {fdc_str}"
             )
 
         print("=" * 140)
@@ -726,100 +677,107 @@ class MasterSelect:
         """
         Compute Doppler centroid frequency (Hz) at scene center
         from a Sentinel-1 BEAM-DIMAP .dim file (using dataDcPolynomial).
+        Specifically finds the estimate closest to the burst mid-time.
         """
-        import xml.etree.ElementTree as ET
-        import numpy as np
-
         try:
             tree = ET.parse(dim_path)
             root = tree.getroot()
 
-            # Navigate into dopplerCentroid → dcEstimateList → dcEstimate
+            # 1. Get scene center time
+            scene_center_dt = None
+            try:
+                scene_start_elem = root.find(".//PRODUCT_SCENE_RASTER_START_TIME")
+                scene_stop_elem = root.find(".//PRODUCT_SCENE_RASTER_STOP_TIME")
+                if scene_start_elem is not None and scene_stop_elem is not None:
+                    from datetime import datetime
+                    start_dt = datetime.strptime(scene_start_elem.text, "%d-%b-%Y %H:%M:%S.%f")
+                    stop_dt = datetime.strptime(scene_stop_elem.text, "%d-%b-%Y %H:%M:%S.%f")
+                    scene_center_dt = start_dt + (stop_dt - start_dt) / 2
+            except:
+                pass
+
+            # 2. Get Doppler Centroid Estimates
             estimates = root.findall(".//MDElem[@name='dopplerCentroid']/MDElem[@name='dcEstimateList']/MDElem[@name='dcEstimate']")
             if not estimates:
-                print(f"[WARN] No dcEstimate entries found in {dim_path}")
+                # Try alternative location
+                estimates = root.findall(".//MDElem[@name='Doppler_Centroid_Coefficients']/MDElem")
+            
+            if not estimates:
                 return None
 
-            # Take the middle estimate (scene center)
-            mid_idx = len(estimates) // 2
-            dce = estimates[mid_idx]
+            # 3. Find estimate closest to scene_center_dt
+            best_dce = None
+            if scene_center_dt:
+                min_diff = float('inf')
+                for dce in estimates:
+                    t_elem = dce.find("MDATTR[@name='azimuthTime']")
+                    if t_elem is not None:
+                        from datetime import datetime
+                        try:
+                            t_dt = datetime.strptime(t_elem.text, "%d-%b-%Y %H:%M:%S.%f")
+                            diff = abs((t_dt - scene_center_dt).total_seconds())
+                            if diff < min_diff:
+                                min_diff = diff
+                                best_dce = dce
+                        except:
+                            continue
+            
+            if best_dce is None:
+                best_dce = estimates[len(estimates) // 2]
 
-            # Get t0 value
-            t0_elem = dce.find("MDATTR[@name='t0']")
-            t0 = float(t0_elem.text) if t0_elem is not None else 0.0
-
-            # Get dataDcPolynomial coefficients
-            poly_elem = dce.find("MDElem[@name='dataDcPolynomial']/MDATTR[@name='dataDcPolynomial']")
-            if poly_elem is None or not poly_elem.text.strip():
-                print(f"[WARN] No dataDcPolynomial found in {dim_path}")
-                return None
-
-            coeffs = [float(x) for x in poly_elem.text.split()]
-
-            # Evaluate fDC at t0
-            fdc = sum(c * (t0 ** i) for i, c in enumerate(coeffs))
-            return fdc
-
-        except Exception as e:
-            print(f"[WARN] Doppler centroid extraction failed for {dim_path}: {e}")
+            # 4. Get coefficients (evaluate at center range)
+            # For S1 TOPS, steering is removed so fDC is very flat. 
+            # The constant term of the polynomial (c0) is the representative Doppler.
+            poly_elem = best_dce.find("MDElem[@name='dataDcPolynomial']/MDATTR[@name='dataDcPolynomial']")
+            if poly_elem is not None and poly_elem.text.strip():
+                coeffs = [float(x) for x in poly_elem.text.split()]
+                if coeffs:
+                    return coeffs[0]
+            
+            return None
+        except:
             return None
 
-    def _calculate_modelled_coherence(self, ref_date, date_info):
+    def _calculate_modelled_coherence(self, ref_date, date_info, fdc_cache=None):
         """
         Calculate the modelled stack coherence for a given reference date.
-        
-        Formula:
-        gamma_m = (1/K) * sum( g(B_perp, 1200) * g(T_temp, 5*365) )
-        
-        where g(x, c) = 1 - |x|/c if |x| < c else 0
+        Formula: gamma = g(Bperp, 1200) * g(Btemp, 1825) * g(dfDC, 300)
         """
-        
-        def g(x, c):
-            val = 1.0 - abs(x) / c
-            return max(0.0, val)
+        def g(x, c): return max(0.0, 1.0 - abs(x) / c)
 
-        # Critical baseline values
-        # T: 5 years (converted to days)
-        # B_perp: 1200 m
-        C_temp = 5.0 * 365.25
-        C_perp = 1200.0
+        C_temp = 5.0 * 365.25 # 5 years
+        C_perp = 1200.0       # 1200 m
+        C_dop = 300.0        # 300 Hz typical azimuth bandwidth
         
-        # Get reference info
         try:
             ref_entry = next(x for x in date_info if x[0] == ref_date)
             _, ref_date_obj, ref_dim = ref_entry
-        except StopIteration:
-            return 0.0
+            fdc_ref = fdc_cache.get(ref_date) if fdc_cache else self._compute_center_fDC_from_dim(ref_dim)
+        except: return 0.0
 
         coherences = []
-        
         for slv_str, slv_date_obj, slv_dim in date_info:
-            # Temporal baseline (days)
             btemp = abs((slv_date_obj - ref_date_obj).days)
-            
-            # Perpendicular baseline
             try:
                 bperp, _, _ = self._compute_bperp_s1(ref_dim, slv_dim)
                 bperp = abs(bperp)
-            except:
-                bperp = C_perp + 1.0 # Force 0 coherence
+            except: bperp = C_perp + 1.0
             
-            # Calculate pair coherence
+            fdc_slv = fdc_cache.get(slv_str) if fdc_cache else self._compute_center_fDC_from_dim(slv_dim)
+            dfdc = abs(fdc_slv - fdc_ref) if (fdc_ref is not None and fdc_slv is not None) else 0.0
+
             gamma_b = g(bperp, C_perp)
             gamma_t = g(btemp, C_temp)
+            gamma_d = g(dfdc, C_dop)
             
-            w_coherence = gamma_b * gamma_t
-            coherences.append(w_coherence)
+            coherences.append(gamma_b * gamma_t * gamma_d)
             
-        if not coherences:
-            return 0.0
-            
-        return sum(coherences) / len(coherences)
+        return sum(coherences) / len(coherences) if coherences else 0.0
 
-    def _select_optimal_master_s1(self, wt=1.0, wb=1.0, wh=0.2, wf=0.5):
+    def _select_optimal_master_s1(self):
         """
-        Select optimal master maximizing the modelled stack coherence (Bperp * Temp).
-        Params (wt, wb, etc) are kept for signature compatibility but ignored.
+        Select optimal master based on modelled stack coherence (Bperp, Temp, Doppler).
+        Higher coherence indicates better compatibility across the stack.
         """
         import os, re
         import numpy as np
@@ -828,10 +786,9 @@ class MasterSelect:
         slaves_root = self.config["project_definition"]["slaves_folder"]
         master_root = self.config["project_definition"]["master_folder"]
 
-        date_info = []  # (date_str, date_obj, dim_path)
+        date_info = []
         for root in (slaves_root, master_root):
-            if not os.path.exists(root):
-                continue
+            if not os.path.exists(root): continue
             for d in os.listdir(root):
                 if re.match(r"^\d{8}$", d):
                     dim = self._find_s1_dim_in_folder(os.path.join(root, d))
@@ -839,60 +796,61 @@ class MasterSelect:
                         date_info.append((d, datetime.strptime(d, "%Y%m%d").date(), dim))
 
         date_info = sorted(set(date_info), key=lambda x: x[1])
-        if len(date_info) < 1:
-            raise RuntimeError("Not enough valid S1 acquisitions for master selection")
+        if len(date_info) < 2:
+            return date_info[0][0] if date_info else None
 
-        print("\n" + "=" * 130)
-        print("Evaluating Sentinel-1 master candidates (Modelled Coherence: Bperp * Temp)")
-        print("=" * 130)
-        print(f"{'Date':<10} {'Avg_Bperp[m]':<14} {'Avg_Temp[d]':<14} {'Bperp_Coh':<12} {'Temp_Coh':<12} {'Total_Coh':<12}")
-        print("-" * 80)
+        # Pre-cache Doppler for all images
+        fdc_cache = {}
+        for d_str, _, dim in date_info:
+            fdc_cache[d_str] = self._compute_center_fDC_from_dim(dim)
+
+        print("\n" + "=" * 100)
+        print(f"Evaluating Sentinel-1 optimal master candidates (Analytical Coherence: Perp + Temp + Doppler)")
+        print("=" * 100)
+        print(f"{'Date':<12} | {'RMS_Bperp [m]':>15} | {'Avg_Temp [d]':>15} | {'RMS_ΔfDC [Hz]':>15} | {'Score (Coh)':>18}")
+        print("-" * 100)
         
-        # Helper to get breakdown
-        def get_coherence_breakdown(ref_date, date_info):
+        def get_stats(ref_date, date_info, fdc_cache):
             def g(x, c): return max(0.0, 1.0 - abs(x) / c)
-            C_temp = 5.0 * 365.25; C_perp = 1200.0
+            C_temp = 1825.0; C_perp = 1200.0; C_dop = 300.0
             
             try:
+                f_ref = fdc_cache[ref_date]
                 ref_entry = next(x for x in date_info if x[0] == ref_date)
                 _, ref_date_obj, ref_dim = ref_entry
-            except: return 0,0,0,0,0
+            except: return 0.0, 0.0, 0.0, 0.0
 
-            sum_b_val, sum_t_val = 0.0, 0.0
-            sum_b_coh, sum_t_coh, sum_total_coh = 0.0, 0.0, 0.0
-            count = len(date_info)
-            
-            for slv_str, slv_date_obj, slv_dim in date_info:
-                btemp = abs((slv_date_obj - ref_date_obj).days)
+            bperps, btemps, dfdcs, cohs = [], [], [], []
+            for slv_str, slv_dt_obj, slv_dim in date_info:
+                if slv_str == ref_date: continue
+                
+                btemp = abs((slv_dt_obj - ref_date_obj).days)
                 try:
-                    bperp, _, _ = self._compute_bperp_s1(ref_dim, slv_dim)
-                    bperp = abs(bperp)
-                except: bperp = C_perp + 1.0
+                    bp, _s, _m = self._compute_bperp_s1(ref_dim, slv_dim)
+                except: bp = C_perp + 1.1 # Force 0 coherence
                 
-                gb = g(bperp, C_perp)
-                gt = g(btemp, C_temp)
+                f_slv = fdc_cache[slv_str]
+                df = abs(f_slv - f_ref) if (f_ref is not None and f_slv is not None) else 0.0
                 
-                sum_b_val += bperp
-                sum_t_val += btemp
+                coh = g(bp, C_perp) * g(btemp, C_temp) * g(df, C_dop)
                 
-                sum_b_coh += gb
-                sum_t_coh += gt
-                sum_total_coh += (gb * gt)
+                bperps.append(bp)
+                btemps.append(btemp)
+                dfdcs.append(df)
+                cohs.append(coh)
             
-            return (sum_b_val/count), (sum_t_val/count), (sum_b_coh/count), (sum_t_coh/count), (sum_total_coh/count)
+            avg_coh = np.mean(cohs) if cohs else 1.0
+            return np.sqrt(np.mean(np.square(bperps))), np.mean(btemps), np.sqrt(np.mean(np.square(dfdcs))), avg_coh
 
         scores = []
         for ref_str, _, _ in date_info:
-            avg_b_val, avg_t_val, avg_b_coh, avg_t_coh, total = get_coherence_breakdown(ref_str, date_info)
-            scores.append((ref_str, total))
-            
-            print(f"{ref_str:<10} {avg_b_val:>12.2f} {avg_t_val:>12.2f}   {avg_b_coh:>10.4f}   {avg_t_coh:>10.4f}   {total:>10.4f}")
+            rms_b, avg_t, rms_f, coh = get_stats(ref_str, date_info, fdc_cache)
+            scores.append((ref_str, coh))
+            print(f"{ref_str:<12} | {rms_b:>15.2f} | {avg_t:>15.2f} | {rms_f:>15.2f} | {coh:>18.4f}")
 
-        print("=" * 130)
-
+        print("=" * 100)
         best = max(scores, key=lambda x: x[1])
-        print(f"\n-> Selected optimal master: {best[0]}  (Coherence={best[1]:.4f})")
-
+        print(f"\n-> Selected optimal master: {best[0]} (Coherence={best[1]:.4f})")
         return best[0]
 
     def check_master_data_completeness(self, date_str):
