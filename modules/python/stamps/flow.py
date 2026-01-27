@@ -2247,7 +2247,9 @@ class StaMPSStep:
         if self.small_baseline_flag == 'y':
             # SBAS branch: Correction for all IFGs in the network
             if K_ps.ndim == 1:
-                K_ps = K_ps[:, np.newaxis]
+                K_ps = K_ps.reshape(-1, 1)
+            elif K_ps.shape[0] == 1 and K_ps.shape[1] > 1:
+                K_ps = K_ps.T
             
             ph_rc = ph * np.exp(-1j * (K_ps * bp['bperp_mat']))
             sio.savemat(rcname, {'ph_rc': ph_rc})
@@ -2255,10 +2257,16 @@ class StaMPSStep:
         else:
             # Single-master branch
             C_ps = pm['C_ps']
+            # Reshape C_ps and K_ps to (n_ps, 1)
             if C_ps.ndim == 1:
-                C_ps = C_ps[:, np.newaxis]
+                C_ps = C_ps.reshape(-1, 1)
+            elif C_ps.shape[0] == 1 and C_ps.shape[1] > 1:
+                C_ps = C_ps.T
+
             if K_ps.ndim == 1:
-                K_ps = K_ps[:, np.newaxis]
+                K_ps = K_ps.reshape(-1, 1)
+            elif K_ps.shape[0] == 1 and K_ps.shape[1] > 1:
+                K_ps = K_ps.T
                 
             master_ix = int(ps['master_ix'][0][0])
             bperp_mat = bp['bperp_mat']
