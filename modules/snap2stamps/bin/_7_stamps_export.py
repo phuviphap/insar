@@ -264,6 +264,13 @@ class StaMPSExporter:
             if self.renew_flag:
                 # Create a new version: largest version + 1
                 new_version = largest_version + 1
+                
+                # Enforce odd for DESCENDING, even for ASCENDING for compatibility with ConfigParser.py scan logic
+                if self.direction == "DESCENDING" and new_version % 2 == 0:
+                    new_version += 1
+                elif self.direction == "ASCENDING" and new_version % 2 != 0:
+                    new_version += 1
+                    
                 self.main_result_folder = os.path.join(base_path, f"INSAR_{tail[:8]}_{self.core}_v{new_version}")
             else:
                 # renew_flag=False: use existing folder
@@ -326,6 +333,13 @@ class StaMPSExporter:
             if self.renew_flag:
                 # Create a new version: largest version + 1
                 new_version = largest_version + 1
+                
+                # Enforce odd for DESCENDING, even for ASCENDING for compatibility with ConfigParser.py scan logic
+                if self.direction == "DESCENDING" and new_version % 2 == 0:
+                    new_version += 1
+                elif self.direction == "ASCENDING" and new_version % 2 != 0:
+                    new_version += 1
+                    
                 self.main_result_folder = os.path.join(base_path, f"INSAR_{tail[:8]}_{self.core}_v{new_version}")
             else:
                 # renew_flag=False: use existing folder from config (already checked above)
@@ -520,6 +534,7 @@ class StaMPSExporter:
             if not os.path.exists(self.main_result_folder):
                 os.makedirs(self.main_result_folder, exist_ok=True)
                 print(f"-> Created new result folder: {os.path.basename(self.main_result_folder)}")
+                self._write_orbit_file()
             else:
                 print(f"-> Using existing result folder: {os.path.basename(self.main_result_folder)}")
             
@@ -672,6 +687,7 @@ class StaMPSExporter:
         if not os.path.exists(self.main_result_folder):
             os.makedirs(self.main_result_folder, exist_ok=True)
             print(f"-> Created new result folder: {os.path.basename(self.main_result_folder)}")
+            self._write_orbit_file()
         else:
             print(f"-> Using existing result folder: {os.path.basename(self.main_result_folder)}")
         
@@ -839,6 +855,17 @@ class StaMPSExporter:
         # If we can't find the main folder, return the original path
         # (fallback to avoid breaking existing functionality)
         return abs_path
+    
+    def _write_orbit_file(self):
+        """Write orbit.txt to mark folder as DESCENDING or ASCENDING for ConfigParser scan."""
+        if not self.main_result_folder or not self.direction:
+            return
+        input_dir = os.path.join(self.main_result_folder, "input")
+        os.makedirs(input_dir, exist_ok=True)
+        orbit_file = os.path.join(input_dir, "orbit.txt")
+        with open(orbit_file, 'w') as f:
+            f.write(self.direction.upper() + "\n")
+        print(f"-> Created {self.direction} mark in {orbit_file}")
     
     def _compute_average_hoa(self):
         """
@@ -1058,7 +1085,9 @@ class StaMPSExporter:
         # Re-setup logging for this direction
         self._setup_logging()
         
-        # Compute HoA and update max_topo_err in project config
+        self.export()
+        
+        # Compute HoA and update max_topo_err in project config (AFTER export folder is created)
         hoa = self._compute_average_hoa()
         max_topo_err = None
         if hoa is not None and hoa > 0:
@@ -1106,7 +1135,6 @@ class StaMPSExporter:
             self.out_file.write(f"-> Warning: Could not compute HoA, skipping max_topo_err update\n")
         
         self._update_config()
-        self.export()
         # For non-tiled exports, run checks at the end
         if not hasattr(self, 'is_tiled') or not self.is_tiled:
             self._check_diff()

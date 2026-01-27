@@ -292,7 +292,8 @@ class ConfigParser:
     
     def _scan_and_update_result_folders(self, project_name: str, project_def: Dict[str, Any], config: Dict[str, Any]) -> None:
         """Scan result folders to detect DESCENDING/ASCENDING based on orbit.txt and update current_result.
-        DESCENDING gets largest odd version number, ASCENDING gets largest even version number."""
+        Prioritizes orbit.txt, falls back to largest odd version for DESCENDING, even for ASCENDING.
+        """
         stamp_folder = project_def.get('stamp_folder', '')
         if not stamp_folder or not os.path.exists(stamp_folder):
             return
@@ -305,8 +306,10 @@ class ConfigParser:
             # Base project - scan for both directions
             return
         
+        target_direction = "DESCENDING" if is_desc else "ASCENDING"
+        
         # Scan all result folders
-        result_folders = {}
+        candidate_folders = []
         try:
             for folder_name in os.listdir(stamp_folder):
                 folder_path = os.path.join(stamp_folder, folder_name)
@@ -338,35 +341,28 @@ class ConfigParser:
                     except:
                         pass
                 
-                # Store folder info
-                if folder_direction:
-                    if folder_direction not in result_folders:
-                        result_folders[folder_direction] = []
-                    result_folders[folder_direction].append((version_num, folder_path))
+                # Fallback to version parity if orbit.txt is missing or invalid
+                if not folder_direction:
+                    folder_direction = "DESCENDING" if version_num % 2 != 0 else "ASCENDING"
+                
+                # If it matches our target direction, add to candidates
+                if folder_direction == target_direction:
+                    candidate_folders.append((version_num, folder_path))
+                    
         except Exception as e:
             print(f"-> Warning: Error scanning result folders: {e}")
             return
         
-        # Update current_result based on direction and version number
-        processing_params = config.get('processing_parameters', {})
-        
-        if is_desc:
-            # DESCENDING: find largest odd version number
-            desc_folders = result_folders.get("DESCENDING", [])
-            odd_versions = [(v, p) for v, p in desc_folders if v % 2 == 1]
-            if odd_versions:
-                largest_odd = max(odd_versions, key=lambda x: x[0])
-                processing_params['current_result'] = largest_odd[1].replace('\\', '/')
-        elif is_asc:
-            # ASCENDING: find largest even version number
-            asc_folders = result_folders.get("ASCENDING", [])
-            even_versions = [(v, p) for v, p in asc_folders if v % 2 == 0]
-            if even_versions:
-                largest_even = max(even_versions, key=lambda x: x[0])
-                processing_params['current_result'] = largest_even[1].replace('\\', '/')
-        
-        # Update processing_parameters back to config
-        config['processing_parameters'] = processing_params
+        # Update current_result based on candidates
+        if candidate_folders:
+            # Sort by version number and take the highest one
+            candidate_folders.sort(key=lambda x: x[0], reverse=True)
+            highest_version_folder = candidate_folders[0][1]
+            
+            processing_params = config.get('processing_parameters', {})
+            processing_params['current_result'] = highest_version_folder.replace('\\', '/')
+            config['processing_parameters'] = processing_params
+            print(f"-> Detected latest {target_direction} folder: {os.path.basename(highest_version_folder)}")
 
     def _create_project_config(self, project_name: str) -> Dict[str, Any]:
         """
@@ -840,14 +836,14 @@ class Initialize:
                     f.close()
     
     def _get_highest_version_folder(self, stamp_folder: str) -> str:
-        """Get the folder with the highest version number from stamp_folder.
-        For sub-projects, filters by the master date from the direction-specific master folder.
+        """Get the folder with the highest version number from stamp_folder for the current project direction.
+        Prioritizes orbit.txt, falls back to master date matching and odd/even version numbers.
         """
         if not os.path.exists(stamp_folder) or not os.listdir(stamp_folder):
             return ''
         
         # Determine direction from project name if it's a sub-project
-        project_direction = None
+        project_direction = "DESCENDING" # Default
         if self.project_name.endswith("_DESC"):
             project_direction = "DESCENDING"
         elif self.project_name.endswith("_ASC"):
@@ -855,44 +851,69 @@ class Initialize:
         
         # Get master date from direction-specific master folder
         master_date = None
-        if project_direction:
-            # Get master folder for this direction
-            data_folder = os.path.dirname(os.path.dirname(stamp_folder))  # Go up from results/ to project root
-            master_folder = os.path.join(data_folder, "data", "master", project_direction)
-            if os.path.exists(master_folder):
-                # Get the first date folder (master date)
-                date_folders = [f for f in os.listdir(master_folder) 
-                              if os.path.isdir(os.path.join(master_folder, f)) and len(f) == 8 and f.isdigit()]
-                if date_folders:
-                    master_date = sorted(date_folders)[0]  # Use the earliest date (master)
+        # Get master folder for this direction
+        data_folder = os.path.dirname(os.path.dirname(stamp_folder))  # Go up from results/ to project root
+        master_folder = os.path.join(data_folder, "data", "master", project_direction)
+        if os.path.exists(master_folder):
+            # Get the first date folder (master date)
+            date_folders = [f for f in os.listdir(master_folder) 
+                            if os.path.isdir(os.path.join(master_folder, f)) and len(f) == 8 and f.isdigit()]
+            if date_folders:
+                master_date = sorted(date_folders)[0]  # Use the earliest date (master)
         
         all_folders = [f for f in os.listdir(stamp_folder) 
                       if os.path.isdir(os.path.join(stamp_folder, f))]
         
         # Find folders matching INSAR_*_*_v* pattern
-        version_numbers = []
+        candidates = []
         for folder in all_folders:
-            if folder.startswith("INSAR_") and "_v" in folder:
-                try:
-                    # Extract date from folder name (INSAR_YYYYMMDD_*_v*)
-                    parts = folder.split("_")
-                    if len(parts) >= 2:
-                        folder_date = parts[1]  # YYYYMMDD part
-                        
-                        # If we have a master_date, filter by it
-                        if master_date and folder_date != master_date:
-                            continue  # Skip folders with different master dates
+            if not folder.startswith("INSAR_") or "_v" not in folder:
+                continue
+                
+            try:
+                # Extract date from folder name (INSAR_YYYYMMDD_*_v*)
+                parts = folder.split("_")
+                folder_date = parts[1] if len(parts) >= 2 else None
+                
+                # Check for orbit.txt
+                folder_direction = None
+                orbit_file = os.path.join(stamp_folder, folder, "input", "orbit.txt")
+                if os.path.exists(orbit_file):
+                    try:
+                        with open(orbit_file, 'r') as f:
+                            content = f.read().strip().upper()
+                            if "DESCENDING" in content:
+                                folder_direction = "DESCENDING"
+                            elif "ASCENDING" in content:
+                                folder_direction = "ASCENDING"
+                    except:
+                        pass
+                
+                version_str = folder.split("_v")[-1]
+                version_num = int(version_str)
+                
+                # If orbit.txt is missing, fallback to odd/even
+                if not folder_direction:
+                    folder_direction = "DESCENDING" if version_num % 2 != 0 else "ASCENDING"
+                
+                # Filter by direction
+                if folder_direction != project_direction:
+                    continue
                     
-                    version_str = folder.split("_v")[-1]
-                    version_num = int(version_str)
-                    version_numbers.append((version_num, folder))
-                except (ValueError, IndexError):
-                    pass
+                # If we have a master_date, also filter by it to be safe
+                if master_date and folder_date and folder_date != master_date:
+                    continue
+                
+                candidates.append((version_num, folder))
+            except (ValueError, IndexError):
+                pass
         
-        if version_numbers:
-            # Get folder with highest version
-            highest_version_folder = max(version_numbers, key=lambda x: x[0])[1]
+        if candidates:
+            # Sort by version number and get the highest
+            candidates.sort(key=lambda x: x[0], reverse=True)
+            highest_version_folder = candidates[0][1]
             return os.path.join(stamp_folder, highest_version_folder)
+            
         return ''
 
 if __name__ == "__main__":
