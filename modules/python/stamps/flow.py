@@ -2241,6 +2241,8 @@ class StaMPSStep:
             ph = sio.loadmat(phname)['ph']
         else:
             ph = ps['ph']
+            
+        K_ps = pm['K_ps']
 
         if self.small_baseline_flag == 'y':
             # SBAS branch: Correction for all IFGs in the network
