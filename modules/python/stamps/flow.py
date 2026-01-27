@@ -2242,7 +2242,7 @@ class StaMPSStep:
         else:
             ph = ps['ph']
 
-        if small_baseline_flag == 'y':
+        if self.small_baseline_flag == 'y':
             # SBAS branch: Correction for all IFGs in the network
             if K_ps.ndim == 1:
                 K_ps = K_ps[:, np.newaxis]
