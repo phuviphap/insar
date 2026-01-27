@@ -1129,29 +1129,46 @@ class StaMPSStep:
         """Convert MATLAB serial date number to Python datetime"""
         return datetime.fromordinal(int(dn)) + timedelta(days=dn%1) - timedelta(days=366)
     
-    def _clap_filt_patch(self, ph, alpha=0.5, beta=0.1, low_pass=None):
-        """Apply CLAP filter to a patch of phase data"""
+    def _clap_filt_patch(self, ph, alpha=0.5, beta=0.1, low_pass=None, B=None):
+        """Apply CLAP filter to a patch of phase data (can be 2D or 3D vectorized over ifgs)"""
         if low_pass is None:
-            low_pass = np.zeros(ph.shape)
+            low_pass = 0
         
-        ph[np.isnan(ph)] = 0
-        gausswin_7 = windows.gaussian(7, std=1.2)
-        B = np.outer(gausswin_7, gausswin_7.T)
+        ph = np.nan_to_num(ph)
+        
+        if B is None:
+            gausswin_7 = windows.gaussian(7, std=1.2)
+            B = np.outer(gausswin_7, gausswin_7.T)
 
-        ph_fft = fft2(ph)
-        H = np.abs(ph_fft)
-        H = ifftshift(convolve(fftshift(H), B, mode='same'))
-        
-        meanH = np.median(H)
-        if meanH != 0:
-            H = H / meanH
-        
-        H = H ** alpha
-        H = H - 1  # set all values under median to zero
-        H[H < 0] = 0  # set all values under median to zero
-        G = H * beta + low_pass
-        ph_out = ifft2(ph_fft * G)
-        
+        if ph.ndim == 3:
+            # Vectorized version for 3D (n_rows, n_cols, n_ifgs)
+            B_3d = B[:, :, np.newaxis]
+            ph_fft = fft2(ph, axes=(0, 1))
+            H = np.abs(ph_fft)
+            
+            # Smoothing response
+            H = ifftshift(convolve(fftshift(H, axes=(0, 1)), B_3d, mode='same'), axes=(0, 1))
+            
+            meanH = np.median(H, axis=(0, 1), keepdims=True)
+            H = np.divide(H, meanH, out=np.zeros_like(H), where=meanH != 0)
+            
+            H = np.maximum(H ** alpha - 1, 0)
+            G = H * beta + low_pass
+            ph_out = ifft2(ph_fft * G, axes=(0, 1))
+        else:
+            # 2D version (original)
+            ph_fft = fft2(ph)
+            H = np.abs(ph_fft)
+            H = ifftshift(convolve(fftshift(H), B, mode='same'))
+            
+            meanH = np.median(H)
+            if meanH != 0:
+                H = H / meanH
+            
+            H = np.maximum(H ** alpha - 1, 0)
+            G = H * beta + low_pass
+            ph_out = ifft2(ph_fft * G)
+            
         return ph_out
 
     def _ps_select(self, reselect=0, plot_flag=False):
@@ -1418,43 +1435,51 @@ class StaMPSStep:
                 j_maxs = np.minimum(j_mins + self.n_win - 1, self.n_j - 1)
                 j_mins = np.maximum(j_mins - np.maximum(j_maxs - (self.n_j - 1), 0), 0)
 
+                # Pre-compute Gaussian kernel once
+                gausswin_7 = windows.gaussian(7, std=1.2)
+                B_kernel = np.outer(gausswin_7, gausswin_7.T)
+
                 # Parallel processing function
-                def _smooth_pixel(i):
-                    ps_ij = ps_ij_all[i, :]
-                    i_min = int(i_mins[i])
-                    i_max = int(i_maxs[i])
-                    j_min = int(j_mins[i])
-                    j_max = int(j_maxs[i])
+                # Batched parallel processing function
+                def _smooth_pixels_batch(indices):
+                    results = []
+                    for i in indices:
+                        ps_ij = ps_ij_all[i, :]
+                        i_min = int(i_mins[i])
+                        i_max = int(i_maxs[i])
+                        j_min = int(j_mins[i])
+                        j_max = int(j_maxs[i])
 
-                    ph_bit = pm['ph_grid'][i_min:i_max+1, j_min:j_max+1, :].copy()
-                    ps_bit_i = ps_ij[0] - i_min
-                    ps_bit_j = ps_ij[1] - j_min
+                        ph_bit = pm['ph_grid'][i_min:i_max+1, j_min:j_max+1, :].copy()
+                        ps_bit_i = ps_ij[0] - i_min
+                        ps_bit_j = ps_ij[1] - j_min
 
-                    if 0 <= ps_bit_i < ph_bit.shape[0] and 0 <= ps_bit_j < ph_bit.shape[1]:
-                        ph_bit[int(ps_bit_i), int(ps_bit_j), :] = 0
+                        if 0 <= ps_bit_i < ph_bit.shape[0] and 0 <= ps_bit_j < ph_bit.shape[1]:
+                            # Zero out the pixel itself
+                            ph_bit[int(ps_bit_i), int(ps_bit_j), :] = 0
 
-                        ix_i = np.arange(ps_bit_i - (self.slc_osf - 1), ps_bit_i + (self.slc_osf - 1) + 1)
-                        ix_j = np.arange(ps_bit_j - (self.slc_osf - 1), ps_bit_j + (self.slc_osf - 1) + 1)
-                        ix_i = ix_i[(ix_i >= 0) & (ix_i < ph_bit.shape[0])]
-                        ix_j = ix_j[(ix_j >= 0) & (ix_j < ph_bit.shape[1])]
+                            # Zero out neighbors if oversampling is used
+                            if self.slc_osf > 1:
+                                ix_i = np.arange(ps_bit_i - (self.slc_osf - 1), ps_bit_i + (self.slc_osf - 1) + 1)
+                                ix_j = np.arange(ps_bit_j - (self.slc_osf - 1), ps_bit_j + (self.slc_osf - 1) + 1)
+                                ix_i = ix_i[(ix_i >= 0) & (ix_i < ph_bit.shape[0])]
+                                ix_j = ix_j[(ix_j >= 0) & (ix_j < ph_bit.shape[1])]
 
-                        if len(ix_i) > 0 and len(ix_j) > 0:
-                            # Zero out all combinations of ix_i and ix_j (rectangular region)
-                            ix_i_int = ix_i.astype(int)
-                            ix_j_int = ix_j.astype(int)
-                            # Use meshgrid for efficient broadcasting
-                            ii_grid, jj_grid = np.meshgrid(ix_i_int, ix_j_int, indexing='ij')
-                            ph_bit[ii_grid, jj_grid, :] = 0
+                                if len(ix_i) > 0 and len(ix_j) > 0:
+                                    ix_i_int = ix_i.astype(int)
+                                    ix_j_int = ix_j.astype(int)
+                                    ii_grid, jj_grid = np.meshgrid(ix_i_int, ix_j_int, indexing='ij')
+                                    ph_bit[ii_grid, jj_grid, :] = 0
 
-                        ph_filt = np.zeros((ph_bit.shape[0], ph_bit.shape[1], n_ifg), dtype=complex)
-                        for i_ifg in range(n_ifg):
-                            ph_filt[:, :, i_ifg] = self._clap_filt_patch(
-                                ph_bit[:, :, i_ifg], self.clap_alpha, self.clap_beta, self.low_pass
+                            # Optimized: Vectorized call for all IFGs at once
+                            ph_filt_all = self._clap_filt_patch(
+                                ph_bit, self.clap_alpha, self.clap_beta, self.low_pass, B=B_kernel
                             )
 
-                        return i, ph_filt[int(ps_bit_i), int(ps_bit_j), :]
-                    else:
-                        return i, np.zeros(n_ifg, dtype=np.complex64)
+                            results.append((i, ph_filt_all[int(ps_bit_i), int(ps_bit_j), :]))
+                        else:
+                            results.append((i, np.zeros(n_ifg, dtype=np.complex64)))
+                    return results
 
                 # Parallel execution
                 max_workers = self.clap_parallel_workers
@@ -1463,34 +1488,68 @@ class StaMPSStep:
                 max_workers = min(int(max_workers), n_ps)
 
                 if max_workers > 1 and n_ps > 1:
+                    chunk_size = max(1, n_ps // (max_workers * 4)) # Adjusted chunk size
+                    indices = list(range(n_ps))
+                    chunks = [indices[i:i + chunk_size] for i in range(0, len(indices), chunk_size)]
+                    
                     with ThreadPoolExecutor(max_workers=max_workers) as executor:
-                        futures = {executor.submit(_smooth_pixel, i): i for i in range(n_ps)}
-                        for future in tqdm(as_completed(futures), total=n_ps, desc="   -> Smoothing pixels", unit="pixels"):
-                            i, result = future.result()
-                            ph_patch2[i, :] = result
+                        # Use map or submit chunks
+                        futures = {executor.submit(_smooth_pixels_batch, chunk): chunk for chunk in chunks}
+                        for future in tqdm(as_completed(futures), total=len(chunks), desc="   -> Smoothing pixels (batches)", unit="batch"):
+                            for i, result in future.result():
+                                ph_patch2[i, :] = result
                 else:
+                    # Serial execution
                     for i in tqdm(range(n_ps), desc="   -> Smoothing pixels", unit="pixels"):
-                        _, result = _smooth_pixel(i)
-                        ph_patch2[i, :] = result
+                         # Inline logic for single thread avoidance of function call overhead not strictly necessary but keeps structure similar
+                        res = _smooth_pixels_batch([i])[0]
+                        ph_patch2[res[0], :] = res[1]
 
                 pm.pop('ph_grid', None)
                 bp = sio.loadmat(bpname)
                 bperp_mat = bp['bperp_mat'][self.ix, :]
                 del bp
 
-                for i in tqdm(range(n_ps), desc='   -> Re-estimating PS coherence', unit=' pixels'):
-                    psdph = ph[i, :] * np.conj(ph_patch2[i, :])
-                    if sum(psdph == 0) == 0:
-                        ifg_index_arr = np.array(ifg_index, dtype=int)
-                        psdph = np.complex128(psdph) / np.abs(np.complex128(psdph))
-                        Kopt, Copt, cohopt, ph_residual = self._ps_topofit(psdph[ifg_index_arr], bperp_mat[i, ifg_index_arr], pm['n_trial_wraps'][0][0], False)
-                        K_ps2[i] = Kopt
-                        C_ps2[i] = Copt
-                        coh_ps2[i] = cohopt
-                        ph_res2[i, ifg_index_arr] = np.angle(ph_residual)
-                    else:
-                        K_ps2[i] = np.nan
-                        coh_ps2[i] = np.nan
+                def _reestimate_worker_batch(indices):
+                    results = []
+                    for i in indices:
+                        psdph = ph[i, :] * np.conj(ph_patch2[i, :])
+                        if np.all(psdph != 0):
+                            ifg_index_arr = np.array(ifg_index, dtype=int)
+                            # Normalize phase
+                            psdph_norm = np.complex128(psdph) / np.abs(np.complex128(psdph))
+                            Kopt, Copt, cohopt, ph_residual = self._ps_topofit(
+                                psdph_norm[ifg_index_arr], bperp_mat[i, ifg_index_arr], pm['n_trial_wraps'][0][0], False
+                            )
+                            results.append((i, Kopt, Copt, cohopt, np.angle(ph_residual)))
+                        else:
+                            results.append((i, np.nan, np.nan, np.nan, None))
+                    return results
+
+                if max_workers > 1 and n_ps > 1:
+                    chunk_size = max(1, n_ps // (max_workers * 4))
+                    indices = list(range(n_ps))
+                    chunks = [indices[i:i + chunk_size] for i in range(0, len(indices), chunk_size)]
+                    
+                    with ThreadPoolExecutor(max_workers=max_workers) as executor:
+                        futures = {executor.submit(_reestimate_worker_batch, chunk): chunk for chunk in chunks}
+                        for future in tqdm(as_completed(futures), total=len(chunks), desc='   -> Re-estimating PS coherence (batches)', unit='batch'):
+                            batch_results = future.result()
+                            for i, K_opt, C_opt, coh_opt, ph_res_angle in batch_results:
+                                K_ps2[i] = K_opt
+                                C_ps2[i] = C_opt
+                                coh_ps2[i] = coh_opt
+                                if ph_res_angle is not None:
+                                    ph_res2[i, np.array(ifg_index, dtype=int)] = ph_res_angle
+                else:
+                    for i in tqdm(range(n_ps), desc='   -> Re-estimating PS coherence', unit=' pixels'):
+                        res = _reestimate_worker_batch([i])[0]
+                        i, K_opt, C_opt, coh_opt, ph_res_angle = res
+                        K_ps2[i] = K_opt
+                        C_ps2[i] = C_opt
+                        coh_ps2[i] = coh_opt
+                        if ph_res_angle is not None:
+                            ph_res2[i, np.array(ifg_index, dtype=int)] = ph_res_angle
 
             else:
                 sl = sio.loadmat(selectname)
