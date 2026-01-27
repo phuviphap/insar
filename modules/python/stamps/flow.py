@@ -101,7 +101,7 @@ class StaMPSStep:
         self.left_off_file = None
         
         # Constants
-        self.rho = 830000  # mean range
+        self.rho = 831000  # mean range
         self.grid_size = float(self.parms.get('filter_grid_size'))
         self.filter_weighting = self.parms.get('filter_weighting')
         self.n_win = int(self.parms.get('clap_win'))
@@ -397,7 +397,7 @@ class StaMPSStep:
 
         # Find master index
         master_ix = np.sum(day < master_day)
-        if day[master_ix] != master_day:
+        if master_ix >= len(day) or day[master_ix] != master_day:
             master_master_flag = False  # no null master-master ifg provided
             day = np.concatenate([day[:master_ix], [master_day], day[master_ix:]])
         else:
@@ -560,6 +560,10 @@ class StaMPSStep:
             plt.clf()
             plt.close()
 
+        ifgday = np.zeros((n_ifg, 2))
+        for i in range(n_ifg):
+            ifgday[i, :] = [day[master_ix], day[i]]
+
         # Save results
         sio.savemat(os.path.join(self.current_result, self.patch_dir, f'step1/ps{self.psver}.mat'), {
             'ij': ij,
@@ -567,6 +571,7 @@ class StaMPSStep:
             'xy': xy,
             'bperp': bperp,
             'day': day,
+            'ifgday': ifgday,
             'master_day': master_day,
             'master_ix': master_ix,
             'n_ifg': n_ifg,
@@ -800,7 +805,7 @@ class StaMPSStep:
         if self.small_baseline_flag == 'y':
             low_coh_thresh = 15
         else:
-            low_coh_thresh = 31
+            low_coh_thresh = 15
 
         # Calculate low pass filter
         freq0 = 1 / self.low_pass_wavelength
@@ -885,8 +890,24 @@ class StaMPSStep:
                 gamma_change_save = 1
         else:
             print('   -> Initialising random distribution...')
-            n_rand = n_ps  # number of simulated random phase pixels
-            rand_ifg = 2 * np.pi * np.random.rand(n_rand, n_ifg)
+            n_rand = n_ps 
+            
+            if self.small_baseline_flag == 'y':
+                # Đọc ifgday_ix từ file ps.mat (cần đảm bảo đã lưu ở Bước 1)
+                ifgday_ix = ps['ifgday_ix'].astype(int) - 1 # Chuyển sang 0-based index
+                n_image = ps['n_image'][0][0]
+                
+                # Tạo nhiễu cho từng ảnh
+                np.random.seed(2005) # Giữ seed giống MATLAB
+                rand_image = 2 * np.pi * np.random.rand(n_rand, n_image)
+                
+                # Tính nhiễu interferogram: pha_slave - pha_master
+                rand_ifg = rand_image[:, ifgday_ix[:, 1]] - rand_image[:, ifgday_ix[:, 0]]
+                del rand_image
+            else:
+                # Single-Master
+                np.random.seed(2005)
+                rand_ifg = 2 * np.pi * np.random.rand(n_rand, n_ifg)
             
             coh_rand = np.zeros(n_rand, dtype=float)
             for i in tqdm(range(n_rand-1, -1, -1), desc='      -> Computing progress', unit=' pixels'):
@@ -1169,10 +1190,12 @@ class StaMPSStep:
         bpname = os.path.join(self.current_result, self.patch_dir, f'step1/bp{self.psver}.mat')
 
         ps = sio.loadmat(psname)
-        ifg_index = []
-        for idx in drop_ifg_index:
-            if not idx - 1 in range(len(ps['day'])):
-                ifg_index.append(idx)
+        n_ifg = ps['n_ifg'][0][0]
+        ifg_index = np.arange(n_ifg)
+        if drop_ifg_index:
+            # Assuming drop_ifg_index is 1-based (MATLAB convention)
+            drop_ix = np.array(drop_ifg_index, dtype=int) - 1
+            ifg_index = np.setdiff1d(ifg_index, drop_ix)
         
         if os.path.exists(phname):
             phin=sio.loadmat(phname)
@@ -1182,12 +1205,11 @@ class StaMPSStep:
             ph=ps['ph']
 
         bperp=ps['bperp'].flatten()
-        n_ifg=ps['n_ifg'][0][0]
         if not small_baseline_flag == 'y':
             master_ix=ps['master_ix'][0][0]
             no_master_ix=[f for f in list(range(n_ifg)) if f != master_ix]
-            ifg_index=[f for f in ifg_index if f != master_ix]
-            ifg_index=[f-1 for f in ifg_index if f > master_ix]
+            ifg_index = [f for f in ifg_index if f != master_ix]
+            ifg_index = [f - 1 if f > master_ix else f for f in ifg_index]
             ph=ph[:,no_master_ix]
             bperp=bperp[no_master_ix]
             n_ifg=len(no_master_ix)
@@ -1459,12 +1481,13 @@ class StaMPSStep:
                 for i in tqdm(range(n_ps), desc='   -> Re-estimating PS coherence', unit=' pixels'):
                     psdph = ph[i, :] * np.conj(ph_patch2[i, :])
                     if sum(psdph == 0) == 0:
+                        ifg_index_arr = np.array(ifg_index, dtype=int)
                         psdph = np.complex128(psdph) / np.abs(np.complex128(psdph))
-                        Kopt, Copt, cohopt, ph_residual = self._ps_topofit(psdph, bperp_mat[i, :], pm['n_trial_wraps'][0][0], False)
+                        Kopt, Copt, cohopt, ph_residual = self._ps_topofit(psdph[ifg_index_arr], bperp_mat[i, ifg_index_arr], pm['n_trial_wraps'][0][0], False)
                         K_ps2[i] = Kopt
                         C_ps2[i] = Copt
                         coh_ps2[i] = cohopt
-                        ph_res2[i, :] = np.angle(ph_residual)
+                        ph_res2[i, ifg_index_arr] = np.angle(ph_residual)
                     else:
                         K_ps2[i] = np.nan
                         coh_ps2[i] = np.nan
@@ -1931,19 +1954,50 @@ class StaMPSStep:
                     dph_smooth[:, i1] = dph_mean * np.exp(
                         1j * (m[0, :] + m2[0, :])
                     )
+                    
+                    # Leave-one-out smoothing for variance estimation
+                    wf_loo = weight_factor.copy()
+                    wf_loo[i1] = 0
+                    if np.sum(wf_loo) > 0:
+                        wf_loo /= np.sum(wf_loo)
+                        dph_smooth2[:, i1] = np.sum(dph_space * wf_loo[None, :], axis=1)
+                    else:
+                        dph_smooth2[:, i1] = dph_mean # fallback
                 dph_noise = np.angle(dph_space * np.conj(dph_smooth))
                 dph_noise2 = np.angle(dph_space * np.conj(dph_smooth2))
                 ifg_var = np.var(dph_noise2, axis=0, ddof=0)
+                ifg_var[ifg_var == 0] = 1e-6
+                
                 W = np.diag(1.0 / ifg_var)  # (n_ifg, n_ifg)
                 G = bperp[ifg_index][:, None]   # (n_ifg, 1)
-                G_w = W @ G                     # (n_ifg, 1)
-                ph_w = W @ dph_noise.T            # (n_ifg, n_ps)
-                K = np.linalg.solve(G_w.T @ G_w, G_w.T @ ph_w)
-                dph_noise = dph_noise - K.reshape(-1, 1) * bperp[ifg_index].T
-                del dph_space, dph_smooth, dph_smooth2, dph_noise2
+                
+                # Estimate arc DEM error (K) using WLS
+                GTWG = G.T @ W @ G
+                GTWd = G.T @ W @ dph_noise.T
+                K = np.linalg.solve(GTWG, GTWd).T # (n_edge, 1)
+                
+                dph_noise = dph_noise - K @ bperp[ifg_index][None, :]
                 edge_std = np.std(dph_noise, axis=1, ddof=0)
                 edge_max = np.amax(np.abs(dph_noise), axis=1)
-                del dph_noise
+                del dph_space, dph_smooth, dph_smooth2, dph_noise2, dph_noise
+            else:
+                # SBAS branch - estimate arc DEM error directly from phasors/angles
+                print("      -> Estimating arc DEM error for small baselines...")
+                ifg_ph_space = np.angle(dph_space)
+                ifg_var = np.var(ifg_ph_space, axis=0, ddof=0)
+                ifg_var[ifg_var == 0] = 1e-6
+                
+                W = np.diag(1.0 / ifg_var)
+                G = bperp[ifg_index][:, None]
+                
+                GTWG = G.T @ W @ G
+                GTWd = G.T @ W @ ifg_ph_space.T
+                K = np.linalg.solve(GTWG, GTWd).T # (n_edge, 1)
+                
+                dph_noise = ifg_ph_space - K @ bperp[ifg_index][None, :]
+                edge_std = np.std(dph_noise, axis=1, ddof=0)
+                edge_max = np.amax(np.abs(dph_noise), axis=1)
+                del dph_space, ifg_ph_space, dph_noise
 
             print("      -> Estimating max noise for all pixels...")
             ps_std = np.full(n_ps, np.inf, dtype=np.float32)
@@ -2129,30 +2183,50 @@ class StaMPSStep:
         else:
             ph = ps['ph']
 
-        K_ps = pm['K_ps']
-        C_ps = pm['C_ps']
-        master_ix = ps['master_ix'][0][0]
+        if small_baseline_flag == 'y':
+            # SBAS branch: Correction for all IFGs in the network
+            if K_ps.ndim == 1:
+                K_ps = K_ps[:, np.newaxis]
+            
+            ph_rc = ph * np.exp(-1j * (K_ps * bp['bperp_mat']))
+            sio.savemat(rcname, {'ph_rc': ph_rc})
+            print(f"      -> Corrected {ph.shape[1]} SBAS interferograms.")
+        else:
+            # Single-master branch
+            C_ps = pm['C_ps']
+            if C_ps.ndim == 1:
+                C_ps = C_ps[:, np.newaxis]
+            if K_ps.ndim == 1:
+                K_ps = K_ps[:, np.newaxis]
+                
+            master_ix = int(ps['master_ix'][0][0])
+            bperp_mat = bp['bperp_mat']
+            
+            # Ensure bperp_mat is aligned with ph by inserting master if missing
+            if bperp_mat.shape[1] == ph.shape[1] - 1:
+                bperp_mat = np.hstack([
+                    bperp_mat[:, :master_ix],
+                    np.zeros((ph.shape[0], 1), dtype=np.float32),
+                    bperp_mat[:, master_ix:]
+                ])
 
-        bperp_mat = np.hstack([
-            bp['bperp_mat'][:, :master_ix],
-            np.zeros((ps['n_ps'][0][0], 1), dtype=np.float32),
-            bp['bperp_mat'][:, master_ix:]
-        ])
+            # Compute ph_rc (range-corrected phase)
+            ph_rc = ph * np.exp(-1j * (K_ps * bperp_mat + C_ps))
 
-        # Compute ph_rc (range-corrected phase)
-        K_ps_tiled = np.tile(K_ps, (ps['n_ifg'][0][0], 1)).ravel().reshape(ps['n_ps'][0][0], ps['n_ifg'][0][0])
-        C_ps_tiled = np.tile(C_ps, (ps['n_ifg'][0][0], 1)).ravel().reshape(ps['n_ps'][0][0], ps['n_ifg'][0][0])
-        ph_rc = ph * np.exp(-1j * (K_ps_tiled * bperp_mat + C_ps_tiled))
-
-        # Prepare ph_reref with 1s at master index
-        ph_reref = np.hstack([
-            pm['ph_patch'][:, :master_ix].astype(np.complex64),
-            np.ones((ps['n_ps'][0][0], 1), dtype=np.complex64), 
-            pm['ph_patch'][:, master_ix:].astype(np.complex64)
-        ])
-
-        # Save to .mat file
-        sio.savemat(rcname, {'ph_rc': ph_rc, 'ph_reref': ph_reref})
+            # Prepare ph_reref with ones at master index
+            ph_patch = pm['ph_patch'].astype(np.complex64)
+            if ph_patch.shape[1] == ph.shape[1]:
+                ph_reref = ph_patch
+            else:
+                ph_reref = np.hstack([
+                    ph_patch[:, :master_ix],
+                    np.ones((ph.shape[0], 1), dtype=np.complex64), 
+                    ph_patch[:, master_ix:]
+                ])
+            
+            # Save to .mat file
+            sio.savemat(rcname, {'ph_rc': ph_rc, 'ph_reref': ph_reref})
+            print(f"      -> Corrected {ph.shape[1]} single-master interferograms.")
 
         """Plot phase patch for each interferogram"""
         # Get number of interferograms
@@ -2811,33 +2885,48 @@ class StaMPSStep:
             end_idx = min((i + 1) * chunk_size, n_ps)
             
             if small_baseline_flag == 'y':
-                # Process chunk
+                # Process chunk for SBAS
                 ph_chunk = ph[start_idx:end_idx]
                 ph_patch_chunk = pm['ph_patch'][start_idx:end_idx]
                 K_ps_chunk = pm['K_ps'][start_idx:end_idx]
+                bperp_mat_chunk = bp['bperp_mat'][start_idx:end_idx]
                 
-                ph_conj = ph_chunk * np.conj(ph_patch_chunk)
-                exp_term = np.exp(-1j * (K_ps_chunk[:, None] * bp['bperp_mat'][start_idx:end_idx]))
-                ph_diff[start_idx:end_idx] = np.angle(ph_conj * exp_term)
+                if K_ps_chunk.ndim == 1:
+                    K_ps_chunk = K_ps_chunk[:, np.newaxis]
+                    
+                # Difference phase: residuals - DEM component
+                ph_diff[start_idx:end_idx] = np.angle(ph_chunk * np.conj(ph_patch_chunk) * np.exp(-1j * (K_ps_chunk * bperp_mat_chunk)))
             else:
-                bperp_mat = np.hstack([
-                    bp['bperp_mat'][start_idx:end_idx, :ps['master_ix'][0][0]],
-                    np.zeros((end_idx-start_idx, 1), dtype=np.float32),
-                    bp['bperp_mat'][start_idx:end_idx, ps['master_ix'][0][0]:]
-                ])
-                ph_patch = np.hstack([
-                    pm['ph_patch'][start_idx:end_idx, :master_ix],
-                    np.ones((end_idx-start_idx, 1), dtype=np.complex128),
-                    pm['ph_patch'][start_idx:end_idx, master_ix:]
-                ])
+                # Single-master branch
+                master_ix = int(ps['master_ix'][0][0])
+                bperp_mat = bp['bperp_mat']
                 
-                # Split complex multiplication into real and imaginary parts
-                K = pm['K_ps'].reshape(-1, 1).flatten()[start_idx:end_idx][:, None]
-                C = pm['C_ps'].reshape(-1, 1).flatten()[start_idx:end_idx][:, None]
+                # Align BP and Patch if needed
+                if bperp_mat.shape[1] == ph.shape[1] - 1:
+                    bperp_mat_chunk = np.hstack([
+                        bperp_mat[start_idx:end_idx, :master_ix],
+                        np.zeros((end_idx-start_idx, 1), dtype=np.float32),
+                        bperp_mat[start_idx:end_idx, master_ix:]
+                    ])
+                else:
+                    bperp_mat_chunk = bperp_mat[start_idx:end_idx, :]
+                
+                ph_patch_chunk = pm['ph_patch'][start_idx:end_idx]
+                if ph_patch_chunk.shape[1] == ph.shape[1] - 1:
+                    ph_patch_full = np.hstack([
+                        ph_patch_chunk[:, :master_ix],
+                        np.ones((end_idx-start_idx, 1), dtype=np.complex128),
+                        ph_patch_chunk[:, master_ix:]
+                    ])
+                else:
+                    ph_patch_full = ph_patch_chunk
+                
+                K = pm['K_ps'][start_idx:end_idx]
+                C = pm['C_ps'][start_idx:end_idx]
+                if K.ndim == 1: K = K[:, np.newaxis]
+                if C.ndim == 1: C = C[:, np.newaxis]
 
-                ph_conj = ph[start_idx:end_idx] * np.conj(ph_patch)
-                exp_term = np.exp(-1j * (K * bperp_mat + C))
-                ph_diff[start_idx:end_idx] = np.angle(ph_conj * exp_term)
+                ph_diff[start_idx:end_idx] = np.angle(ph[start_idx:end_idx] * np.conj(ph_patch_full) * np.exp(-1j * (K * bperp_mat_chunk + C)))
 
         ifg_std = np.sqrt(np.sum(ph_diff ** 2, axis=0) / n_ps) * 180 / np.pi
 
@@ -7785,36 +7874,54 @@ class StaMPSStep:
 
         if ts_flag:
             ph_uw = ph_uw - np.tile(scla['C_ps_uw'].astype('float32'), (ph_uw.shape[1], 1)).T
+        
         v_dao = np.zeros((ps['n_ps'][0][0], 1))
         ref_ps = self._ps_setref(ps)
-        ph_uw = ph_uw - np.tile(np.nanmean(ph_uw[ref_ps,:],1), (ph_uw.shape[1], 1)).T
+        ph_uw = ph_uw - np.tile(np.nanmean(ph_uw[ref_ps,:], axis=0), (ph_uw.shape[0], 1))
 
         if not os.path.exists(os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'step5/ifg_std{self.psver}.mat')):
-            sm_cov = np.eye(ps['n_ifg'][0][0])
+            sm_cov = np.eye(ph_uw.shape[1])
         else:
-            ifg_std = sio.loadmat(os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'step5/ifg_std{self.psver}.mat'))['ifg_std']
-            if 'ifg_std' in ifg_std:
-                ifg_std = 1 / (ifg_std['ifg_std'] * np.pi/180)
-                sm_cov = np.diag(ifg_std)
+            ifg_std_mat = sio.loadmat(os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'step5/ifg_std{self.psver}.mat'))
+            if 'ifg_std' in ifg_std_mat:
+                ifg_std = ifg_std_mat['ifg_std'].ravel()
+                # Ensure ifg_std matches ph_uw shape
+                if len(ifg_std) > ph_uw.shape[1]:
+                    ifg_std = np.delete(ifg_std, master_ix)
+                W = 1 / (ifg_std * np.pi/180)**2
+                sm_cov = np.diag(W)
             else:
-                sm_cov = np.eye(ps['n_ifg'][0][0])
+                sm_cov = np.eye(ph_uw.shape[1])
 
-        image_indices = np.setdiff1d(np.arange(ps['n_image'][0][0]), ps['master_ix'][0][0])
-        G = np.column_stack((ps['day'][0][image_indices]-ps['day'][0][ps['master_ix'][0][0]], np.ones((len(image_indices),1))))
-        disp = -ph_uw.astype('float64')
-        GTWG = G.T @ sm_cov @ G        # (2, 2)
-        GTWd = G.T @ sm_cov @ disp.T  # (2, n_ps)
-        m = np.linalg.solve(GTWG, GTWd).T  # (n_ps, 2)
-        v_dao = m[:, 0]*365.25*self.parms['lambda']/(4*np.pi)*1000
-        # Save v_dao to ph_disp in ps_plot_v-dao.mat
-        sio.savemat(os.path.join(self.config["processing_parameters"]["current_result"], 
-                                self.patch_dir, 'step7/ps_plot_v-dao.mat'), 
-                   {'ph_disp': v_dao})
-        # Save ph_uw to ph_mm in ps_plot_ts_v-dao.mat
-        sio.savemat(os.path.join(self.config["processing_parameters"]["current_result"],
-                                self.patch_dir, 'step7/ps_plot_ts_v-dao.mat'),
-                   {'ph_mm': disp,
-                    'day': ps['day'][0]})
+        # Calculation of Velocity (v_dao)
+        image_indices = np.setdiff1d(np.arange(ps['n_image'][0][0]), master_ix)
+        days_relative = ps['day'][0][image_indices] - ps['day'][0][master_ix]
+        G = np.column_stack((days_relative, np.ones(len(image_indices))))
+        
+        disp = -ph_uw.astype('float64') # (n_ps, n_ifg)
+        GTWG = G.T @ sm_cov @ G
+        GTWd = G.T @ sm_cov @ disp.T
+        m = np.linalg.solve(GTWG, GTWd).T # (n_ps, 2)
+        
+        v_dao = m[:, 0] * 365.25 * (self.lambda_ / (4 * np.pi)) * 1000 # mm/yr
+        
+        # Reconstruct full time series in mm (including master at 0)
+        n_image = ps['n_image'][0][0]
+        full_ts_mm = np.zeros((ph_uw.shape[0], n_image), dtype=np.float32)
+        # Convert phase to mm
+        ph_mm = disp * (self.lambda_ / (4 * np.pi)) * 1000
+        full_ts_mm[:, image_indices] = ph_mm
+        full_ts_mm[:, master_ix] = 0
+        
+        # Save results
+        step7_path = os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, 'step7')
+        os.makedirs(step7_path, exist_ok=True)
+        
+        sio.savemat(os.path.join(step7_path, 'ps_plot_v-dao.mat'), {'ph_disp': v_dao})
+        sio.savemat(os.path.join(step7_path, 'ps_plot_ts_v-dao.mat'), {
+            'ph_mm': full_ts_mm,
+            'day': ps['day'][0]
+        })
         
         return v_dao, fig_name
 
