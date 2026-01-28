@@ -2,6 +2,7 @@
 import json
 import os
 import sys
+import re
 import warnings
 
 from scipy import linalg
@@ -1988,9 +1989,21 @@ class StaMPSEXE:
             print(f"   ASCENDING: {os.path.basename(asc_folder)}")
             
             # Check if output already exists (avoid re-running)
-            base_desc_name = os.path.basename(desc_folder).split("_")[1]
-            base_asc_name = os.path.basename(asc_folder).split("_")[1]
-            output_filename = f"INSAR_{base_desc_name}{base_asc_name}_3D.csv"
+            # Extract version markers from folders (e.g., 'v1' -> '1')
+            def get_v_marker(folder):
+                name = os.path.basename(folder)
+                v_match = re.search(r'v(\d+)$', name)
+                if v_match:
+                    return v_match.group(1)
+                # Fallback: extraction from split logic
+                parts = name.split("_")
+                if len(parts) > 1:
+                    return parts[1]
+                return name
+
+            v_desc = get_v_marker(desc_folder)
+            v_asc = get_v_marker(asc_folder)
+            output_filename = f"3D{v_desc}{v_asc}.csv"
             
             # Save to data/output folder
             data_folder = self.config['project_definition']['data_folder']
