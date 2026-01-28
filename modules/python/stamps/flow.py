@@ -7990,17 +7990,35 @@ class StaMPSStep:
             else:
                 sm_cov = np.eye(ph_uw.shape[1])
 
-        # Calculation of Velocity (v_dao)
+        # Calculation of Velocity (v_dao) using Periodic Inversion Model (Linear + Periodic)
         image_indices = np.setdiff1d(np.arange(ps['n_image'][0][0]), master_ix)
         days_relative = ps['day'][0][image_indices] - ps['day'][0][master_ix]
-        G = np.column_stack((days_relative, np.ones(len(image_indices))))
+        
+        # New Model: y = K1*t + A*cos(2pi*f*t) + B*sin(2pi*f*t) + C
+        t_years = days_relative / 365.25
+        f = 1.0 # Annual frequency (1/year)
+        G = np.column_stack((
+            t_years, 
+            np.cos(2 * np.pi * f * t_years), 
+            np.sin(2 * np.pi * f * t_years),
+            np.ones(len(image_indices))
+        ))
         
         disp = -ph_uw.astype('float64') # (n_ps, n_ifg)
         GTWG = G.T @ sm_cov @ G
         GTWd = G.T @ sm_cov @ disp.T
-        m = np.linalg.solve(GTWG, GTWd).T # (n_ps, 2)
+        m = np.linalg.solve(GTWG, GTWd).T # (n_ps, 4)
         
-        v_dao = m[:, 0] * 365.25 * (self.lambda_ / (4 * np.pi)) * 1000 # mm/yr
+        # Velocity (K1) is the coefficient of t_years (result in rad/year)
+        # Convert to mm/year: rad/year * (lambda / 4pi) * 1000
+        v_dao = m[:, 0] * (self.lambda_ / (4 * np.pi)) * 1000 # mm/yr
+        
+        # Original Linear LS (Commented out as requested)
+        # G_lin = np.column_stack((days_relative, np.ones(len(image_indices))))
+        # GTWG_lin = G_lin.T @ sm_cov @ G_lin
+        # GTWd_lin = G_lin.T @ sm_cov @ disp.T
+        # m_lin = np.linalg.solve(GTWG_lin, GTWd_lin).T
+        # v_dao = m_lin[:, 0] * 365.25 * (self.lambda_ / (4 * np.pi)) * 1000 # mm/yr
         
         # Reconstruct full time series in mm (including master at 0)
         n_image = ps['n_image'][0][0]
