@@ -118,7 +118,7 @@ class StaMPSStep:
 
     def _initial_plot(self):
         with open(os.path.join(self.current_result.replace("process", "input"), 'len.txt'), 'r') as f:
-            len = int(f.read())
+            img_len = int(f.read())
 
         with open(os.path.join(self.current_result.replace("process", "input"), 'width.txt'), 'r') as f:
             width = int(f.read())
@@ -126,8 +126,8 @@ class StaMPSStep:
         try:
             with open(os.path.join(self.current_result, self.patch_dir, 'mean_amp.flt'), 'rb') as f:
                 data = f.read()
-                data = np.frombuffer(data[:len*width*4], dtype=np.float32)
-                data = data.reshape(len, width)
+                data = np.frombuffer(data[:img_len*width*4], dtype=np.float32)
+                data = data.reshape(img_len, width)
                 plot = True
         except FileNotFoundError:
             plot = False
@@ -144,14 +144,32 @@ class StaMPSStep:
                     y.append(int(i.split(' ')[2]))
                 idx = np.column_stack((point_num, x, y))
                 
+            # Prioritize text read (loadtxt) as standard for this codebase
             try:
+                with open(os.path.join(self.current_result, self.patch_dir, 'pscands.1.ll'), 'r') as f:
+                    lonlat = np.loadtxt(f, dtype=np.float32).reshape(-1, 2)
+            except:
+                # Fallback to binary
                 with open(os.path.join(self.current_result, self.patch_dir, 'pscands.1.ll'), 'rb') as f:
                     lonlat = f.read()
                     lonlat = np.frombuffer(lonlat, dtype='>f4')
                     lonlat = lonlat.reshape(-1, 2)
-            except:
-                with open(os.path.join(self.current_result, self.patch_dir, 'pscands.1.ll'), 'r') as f:
-                    lonlat = np.loadtxt(f, dtype=np.float32).reshape(-1, 2)
+            
+            # Check consistency
+            if lonlat.shape[0] != len(idx):
+                print(f"WARNING: pscands.1.ll has {lonlat.shape[0]} points but pscands.1.ij has {len(idx)}. Trying alternative read...")
+                # If text read produced wrong shape, try binary (or vice versa depending on what happened)
+                # But since we swapped, we assume text was first. If text succeeded but size wrong, maybe it IS binary?
+                # np.loadtxt is robust. If it reads wrong number of lines, the file format is likely binary.
+                try:
+                     with open(os.path.join(self.current_result, self.patch_dir, 'pscands.1.ll'), 'rb') as f:
+                        lonlat_bin = f.read()
+                        lonlat_bin = np.frombuffer(lonlat_bin, dtype='>f4')
+                        lonlat_bin = lonlat_bin.reshape(-1, 2)
+                        if lonlat_bin.shape[0] == len(idx):
+                            lonlat = lonlat_bin
+                except:
+                    pass
 
             plt.figure(figsize=(10,6))
             with np.errstate(divide='ignore', invalid='ignore'):
@@ -2949,6 +2967,21 @@ class StaMPSStep:
         n_chunks = (n_ps + chunk_size - 1) // chunk_size
         ph_diff = np.zeros((n_ps, ps['n_ifg'][0][0]), dtype=np.float64)
 
+        # Pre-load and reshape K_ps and C_ps
+        K_ps_full = pm['K_ps']
+        if K_ps_full.ndim == 1:
+            K_ps_full = K_ps_full.reshape(-1, 1)
+        elif K_ps_full.shape[0] == 1 and K_ps_full.shape[1] > 1:
+            K_ps_full = K_ps_full.T
+            
+        C_ps_full = None
+        if 'C_ps' in pm:
+            C_ps_full = pm['C_ps']
+            if C_ps_full.ndim == 1:
+                C_ps_full = C_ps_full.reshape(-1, 1)
+            elif C_ps_full.shape[0] == 1 and C_ps_full.shape[1] > 1:
+                C_ps_full = C_ps_full.T
+
         for i in range(n_chunks):
             start_idx = i * chunk_size
             end_idx = min((i + 1) * chunk_size, n_ps)
@@ -2957,11 +2990,8 @@ class StaMPSStep:
                 # Process chunk for SBAS
                 ph_chunk = ph[start_idx:end_idx]
                 ph_patch_chunk = pm['ph_patch'][start_idx:end_idx]
-                K_ps_chunk = pm['K_ps'][start_idx:end_idx]
+                K_ps_chunk = K_ps_full[start_idx:end_idx]
                 bperp_mat_chunk = bp['bperp_mat'][start_idx:end_idx]
-                
-                if K_ps_chunk.ndim == 1:
-                    K_ps_chunk = K_ps_chunk[:, np.newaxis]
                     
                 # Difference phase: residuals - DEM component
                 ph_diff[start_idx:end_idx] = np.angle(ph_chunk * np.conj(ph_patch_chunk) * np.exp(-1j * (K_ps_chunk * bperp_mat_chunk)))
@@ -2990,10 +3020,8 @@ class StaMPSStep:
                 else:
                     ph_patch_full = ph_patch_chunk
                 
-                K = pm['K_ps'][start_idx:end_idx]
-                C = pm['C_ps'][start_idx:end_idx]
-                if K.ndim == 1: K = K[:, np.newaxis]
-                if C.ndim == 1: C = C[:, np.newaxis]
+                K = K_ps_full[start_idx:end_idx]
+                C = C_ps_full[start_idx:end_idx]
 
                 ph_diff[start_idx:end_idx] = np.angle(ph[start_idx:end_idx] * np.conj(ph_patch_full) * np.exp(-1j * (K * bperp_mat_chunk + C)))
 

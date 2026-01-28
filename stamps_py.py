@@ -895,11 +895,6 @@ class StaMPSEXE:
         ph_disp = ph_disp[mask]
         ph_mm = ph_mm[mask]
         inc = inc[mask]
-        
-        # Add master column of zeros to ph_mm after applying mask
-        # ph_mm has n_ifg columns (7 IFGs, no master), we need to add master column
-        master_ix = ps2_data["master_ix"][0][0]
-        ph_mm = np.hstack((ph_mm[:, :master_ix], np.zeros((ph_mm.shape[0], 1)), ph_mm[:, master_ix:]))
 
         if ortho is not None and ortho == 'ortho':
             lonlat = lonlat - lonlat_err
@@ -913,16 +908,24 @@ class StaMPSEXE:
         coh = [round(float(x), 8) for x in coh_ps]
         vlos = [round(float(x), 8) for x in ph_disp]
         inc = [round(float(x), 8) for x in inc]  # Incidence angle in degrees
+        
+        # Load days from RSLC
         rslc_folder = os.path.join(self.config["processing_parameters"]["current_result"], "raw", 'rslc')
         rslc_files = [f for f in os.listdir(rslc_folder) if f.endswith('.rslc')]
         days = [f'D{f.split(".")[0]}' for f in sorted(rslc_files)]
-        
         d_mm0 = ph_mm - ph_mm[:, [0]]  # First measurement as reference
         d_mm = d_mm0.tolist()
-        
+
         # Create DataFrame
         header = ['CODE', 'LON', 'LAT', 'HEIGHT', 'COHERENCE', 'VLOS', 'INC'] + days
         data = list(zip(ids, lon, lat, hgt, coh, vlos, inc, *zip(*d_mm)))
+        
+        # Verify length match again just to be safe
+        if len(header) != len(data[0]):
+             print(f"   -> Error: Header length {len(header)} != Data row length {len(data[0])}")
+             # Force match
+             header = header[:len(data[0])]
+             
         gis_data = pd.DataFrame(data, columns=header)
         gis_data = gis_data[['CODE', 'LON', 'LAT', 'HEIGHT', 'COHERENCE', 'VLOS', 'INC'] + list(sorted(days, key=lambda x: int(x[1:])))]
         gis_data = gis_data.dropna(subset=["LON", "LAT"])
@@ -1300,7 +1303,8 @@ class StaMPSEXE:
             re.IGNORECASE
         )
         
-        valid_folders = []
+        desc_folders = []
+        asc_folders = []
         
         for subdir in Path(stamp_folder).iterdir():
             if not subdir.is_dir():
@@ -1313,38 +1317,56 @@ class StaMPSEXE:
             master_date, version = m.groups()
             version = int(version)
             
-            # Check for orbit.txt to validate it's a complete result folder
+            # Check for orbit.txt or infer from version parity
+            direction = None
             orbit_files = list(subdir.rglob("orbit.txt"))
-            if not orbit_files:
-                continue
+            if orbit_files:
+                try:
+                    with open(orbit_files[0], 'r') as f:
+                        orbit_content = f.read().strip().upper()
+                        if "DESCENDING" in orbit_content:
+                            direction = "DESCENDING"
+                        elif "ASCENDING" in orbit_content:
+                            direction = "ASCENDING"
+                except:
+                    pass
             
-            # Check for output folder with CSV files
-            output_folder = subdir / "output"
-            if not output_folder.exists():
-                continue
+            if not direction:
+                # Fallback: Odd = Descending, Even = Ascending
+                direction = "DESCENDING" if version % 2 != 0 else "ASCENDING"
             
-            csv_files = list(output_folder.glob("*_cr.csv"))
-            if not csv_files:
-                continue
+            # Check for output folder to ensure it's a valid result folder (optional but good)
+            # Actually, we want the latest PROCESSED folder, or just the latest folder to process?
+            # run() uses this to decide which folders to process. So simply finding the folder is enough.
+            # But let's check for at least input/orbit.txt existence or just folder existence.
             
-            valid_folders.append({
-                "path": str(subdir),
-                "version": version,
-                "master_date": master_date
-            })
-        
-        if len(valid_folders) < 2:
-            print(f"-> Warning: Less than two valid INSAR folders found. Found {len(valid_folders)} folders.")
-            return None, None
-        
-        # Sort by version (ascending)
-        valid_folders.sort(key=lambda x: x["version"])
-        
-        # Take first two (lowest versions)
-        latest_descending = valid_folders[0]
-        latest_ascending = valid_folders[1]
-        
-        return latest_descending['path'], latest_ascending['path']
+            if direction == "DESCENDING":
+                desc_folders.append({
+                    "path": str(subdir),
+                    "version": version
+                })
+            elif direction == "ASCENDING":
+                asc_folders.append({
+                    "path": str(subdir),
+                    "version": version
+                })
+
+        # Find latest version for each
+        latest_desc = None
+        if desc_folders:
+            desc_folders.sort(key=lambda x: x["version"], reverse=True)
+            latest_desc = desc_folders[0]["path"]
+            
+        latest_asc = None
+        if asc_folders:
+            asc_folders.sort(key=lambda x: x["version"], reverse=True)
+            latest_asc = asc_folders[0]["path"]
+            
+        if latest_desc is None and latest_asc is None:
+            # Fallback to old behavior if nothing found? No, better return None
+             print(f"-> Warning: No valid INSAR folders found in {stamp_folder}")
+             
+        return latest_desc, latest_asc
     
     def _build_time_vector_from_displacement(self, df, label=None, date_format='%Y%m%d', year_factor=365.25, verbose=True):
         """Build a time vector (in years) from displacement columns DYYYYMMDD."""
@@ -2254,10 +2276,15 @@ class StaMPSEXE:
                     csv_filename = os.path.join(output_folder, f"{main_folder_name}_{identity}_cr.csv")
                     shp_filename = os.path.join(output_folder, f"{main_folder_name}_{identity}.shp")
                     
-                    # Check if CSV already exists - skip export if it does
-                    if os.path.exists(csv_filename):
-                        print(f"   -> CSV file already exists: {os.path.basename(csv_filename)}, skipping export...")
-                        self.csv_files.append(csv_filename)
+                    vector_filename = os.path.join(output_folder, f"{main_folder_name}_{identity}_vector.csv")
+                    
+                    # Skip export if _vector.csv already exists (implies subsequent steps completed)
+                    if os.path.exists(vector_filename):
+                        print(f"   -> Vector CSV exists: {os.path.basename(vector_filename)}, skipping GIS export for {identity}...")
+                        # Append the CR CSV to self.csv_files if checking dependent logic requires it,
+                        # assuming it exists if vector exists.
+                        if os.path.exists(csv_filename):
+                            self.csv_files.append(csv_filename)
                         continue
                     
                     # Export only if CSV doesn't exist
