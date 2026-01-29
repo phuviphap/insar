@@ -718,10 +718,14 @@ class StaMPSEXE:
 
         ts_df["vlos_lsq"] = vlos_estimates
         ts_df["vlos_lsq_intercept"] = intercept_estimates
-        ts_df["VLOS_UPDATED"] = np.where(
+        # Save RAW VLOS and Update VLOS
+        if "VLOS" in ts_df.columns:
+            ts_df["VLOS_RAW"] = ts_df["VLOS"]
+
+        ts_df["VLOS"] = np.where(
             ts_df["MODEL_USED"].astype(str).str.lower() == "original",
-            ts_df.get("VLOS", ts_df["vlos_lsq"]),  # use original vlos if exists
-            ts_df["vlos_lsq"]                     # use re-estimated one
+            ts_df.get("VLOS_RAW", ts_df.get("VLOS", ts_df["vlos_lsq"])), 
+            ts_df["vlos_lsq"]
         )
 
         return ts_df
@@ -1125,7 +1129,8 @@ class StaMPSEXE:
         gis_data_scalar = pd.DataFrame(interpolated_data_scalar_for_csv.drop(columns=["geometry"]))
         
         # Keep only required columns: CODE, LON, LAT, HEIGHT, COHERENCE, INC, VLOS, VLOS_UPDATED, DYYYYMMDD
-        required_cols = ['CODE', 'LON', 'LAT', 'HEIGHT', 'COHERENCE', 'INC', 'VLOS', 'VLOS_UPDATED']
+        required_cols = ['CODE', 'LON', 'LAT', 'HEIGHT', 'COHERENCE', 'INC', 'VLOS', 'VLOS_RAW']
+
         d_cols = [c for c in gis_data_scalar.columns if c.startswith('D') and len(c) == 9]
         cols_to_keep = [col for col in required_cols if col in gis_data_scalar.columns] + d_cols
         gis_data_scalar = gis_data_scalar[cols_to_keep]
@@ -1173,10 +1178,6 @@ class StaMPSEXE:
             vlos_values = interpolated_data['VLOS'].apply(extract_scalar_value)
             interpolated_data['VLOS'] = [[v, np.nan, np.nan, np.nan] for v in vlos_values]
         
-        # Convert VLOS_UPDATED to vector format [vlos_updated_value, NaN, NaN, NaN]
-        if 'VLOS_UPDATED' in interpolated_data.columns:
-            vlos_updated_values = interpolated_data['VLOS_UPDATED'].apply(extract_scalar_value)
-            interpolated_data['VLOS_UPDATED'] = [[v, np.nan, np.nan, np.nan] for v in vlos_updated_values]
         
         # Convert all D columns to vector format [Global, NaN, NaN, NaN, sigma_residual, NaN, NaN, NaN]
         # Format matches 3D decomposition: [Global, E, N, U, global_err, errE, errN, errU]
@@ -1199,7 +1200,8 @@ class StaMPSEXE:
         gis_data = pd.DataFrame(interpolated_data.drop(columns=["geometry"]))
         
         # Keep only required columns: CODE, LON, LAT, HEIGHT, COHERENCE, INC, VLOS, VLOS_UPDATED, DYYYYMMDD
-        required_cols = ['CODE', 'LON', 'LAT', 'HEIGHT', 'COHERENCE', 'INC', 'VLOS', 'VLOS_UPDATED']
+        required_cols = ['CODE', 'LON', 'LAT', 'HEIGHT', 'COHERENCE', 'INC', 'VLOS', 'VLOS_RAW']
+
         d_cols = [c for c in gis_data.columns if c.startswith('D') and len(c) == 9]
         cols_to_keep = [col for col in required_cols if col in gis_data.columns] + d_cols
         gis_data = gis_data[cols_to_keep]
