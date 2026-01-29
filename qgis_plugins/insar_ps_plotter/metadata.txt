@@ -1,0 +1,11 @@
+[general]
+name=InSAR PS Plotter
+description=Plot time-series from PS points (supports 1D and 3D StaMPS outputs).
+about=This plugin allows users to click on a PS point in a vector layer and instantly view its displacement time-series. It handles both scalar (1D) and vector (3D decomposed) attributes.
+version=1.0
+qgisMinimumVersion=3.0
+author=Antigravity
+email=agent@antigravity.ai
+repository=https://github.com/viphap/insar
+category=Plugins
+tags=insar,stamps,timeseries,displacement
