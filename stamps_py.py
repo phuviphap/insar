@@ -2205,102 +2205,95 @@ class StaMPSEXE:
         print(f"\n-> Processing {orbit_name} result folder: {result_folder}")
         print(f"   Folder name: {main_folder_name}")
             
-        # Check if StaMPS processing is already complete
         if self._is_stamps_complete(result_folder):
             print(f"-> StaMPS processing already complete for {main_folder_name}, skipping...")
             skip_processing = True
         else:
             skip_processing = False
         
-        if not skip_processing:
-            # Run StaMPS flow for this result folder
-            print(f"-> Running StaMPS flow for {main_folder_name}...")
-            try:
-                # Determine the correct project_name for this orbit
-                # If base project name, use direction-specific sub-project name
-                if orbit_name == "DESCENDING":
-                    orbit_project_name = self.project_name if self.project_name.endswith("_DESC") else f"{self.project_name}_DESC"
-                elif orbit_name == "ASCENDING":
-                    orbit_project_name = self.project_name if self.project_name.endswith("_ASC") else f"{self.project_name}_ASC"
-                else:
-                    orbit_project_name = self.project_name
-                
-                # Get the orbit-specific config
-                orbit_config = self.config_parser.get_project_config(orbit_project_name)
-                
-                # Store original current_result
-                original_current_result = orbit_config["processing_parameters"]["current_result"]
+        # Determine the correct project_name for this orbit
+        # Strip existing _DESC or _ASC suffix from self.project_name to get the base name
+        base_project_name = self.project_name
+        if base_project_name.endswith("_DESC"):
+            base_project_name = base_project_name[:-5]
+        elif base_project_name.endswith("_ASC"):
+            base_project_name = base_project_name[:-4]
 
-                # Update config for this result folder so run_normal uses the correct path
-                # Always update current_result to point to the parent folder of result_folder
-                # This ensures each orbit is processed separately
-                # For raw folders: /path/to/INSAR_XXX/raw -> /path/to/INSAR_XXX
-                # For PART folders: /path/to/INSAR_XXX/PART_1 -> /path/to/INSAR_XXX
-                orbit_config["processing_parameters"]["current_result"] = os.path.dirname(result_folder)
-                
-                # Debug: Print the updated current_result
-                print(f"-> Updated current_result for {orbit_project_name} to: {orbit_config['processing_parameters']['current_result']}")
+        if orbit_name == "DESCENDING":
+            orbit_project_name = f"{base_project_name}_DESC"
+        elif orbit_name == "ASCENDING":
+            orbit_project_name = f"{base_project_name}_ASC"
+        else:
+            orbit_project_name = self.project_name
+            
+        # Save current state to restore after orbit processing
+        original_config = self.config
+        original_project_name = self.project_name
+        original_current_result_base = self.current_result_base
 
-                # Temporarily save config so run_normal() can read the updated current_result
-                # Only update the orbit-specific project, not the base project
-                self.config_parser.update_project_config(orbit_project_name, orbit_config)
-
-                # Run the complete StaMPS workflow using run_normal function
-                # Pass the orbit-specific project_name to ensure it uses the correct config
-                run_normal(project_name=orbit_project_name)
-
-                # Restore the original config after processing
-                # Restore for the orbit-specific project, not the base project
-                restored_config = self.config_parser.get_project_config(orbit_project_name)
-                # Keep the current_result as the base path, not the PART-specific path
-                # Normalize to ensure it's always the main folder
-                restored_config["processing_parameters"]["current_result"] = self._normalize_to_main_folder(self.current_result_base)
-                self.config_parser.update_project_config(orbit_project_name, restored_config)
-
-                print(f"-> StaMPS flow completed for {main_folder_name}")
-
-            except Exception as e:
-                print(f"-> Error running StaMPS flow for {main_folder_name}: {e}")
-                raise
-
-        # Export CSV data and Shapefiles for this result folder (always run, even if StaMPS was skipped)
-        print(f'-> Exporting CSV data and Shapefiles for {main_folder_name}...')
         try:
-            patch_paths = [os.path.join(os.path.dirname(result_folder), "process", f)
-                            for f in os.listdir(os.path.join(os.path.dirname(result_folder), "process"))
+            # Get the orbit-specific config
+            orbit_config = self.config_parser.get_project_config(orbit_project_name)
+            
+            # Update config for this result folder so run_normal and GIS export use the correct path
+            orbit_main_folder = os.path.dirname(result_folder)
+            orbit_config["processing_parameters"]["current_result"] = orbit_main_folder
+            
+            # Temporarily update instance state to this orbit's context
+            self.config = orbit_config
+            self.project_name = orbit_project_name
+            self.current_result_base = self._normalize_to_main_folder(orbit_main_folder)
+
+            # 1. Run StaMPS flow if not already complete
+            if not skip_processing:
+                print(f"-> Running StaMPS flow for {main_folder_name}...")
+                try:
+                    # Temporarily save config so run_normal() can read the updated current_result
+                    self.config_parser.update_project_config(orbit_project_name, orbit_config)
+
+                    # Run the complete StaMPS workflow using run_normal function
+                    run_normal(project_name=orbit_project_name)
+                    print(f"-> StaMPS flow completed for {main_folder_name}")
+                except Exception as e:
+                    print(f"-> Error running StaMPS flow for {main_folder_name}: {e}")
+                    raise
+
+            # 2. Export CSV data and Shapefiles for this result folder
+            print(f'-> Exporting CSV data and Shapefiles for {main_folder_name}...')
+            
+            # Use the updated current_result from self.config (which is orbit_main_folder)
+            process_dir = os.path.join(orbit_main_folder, "process")
+            if not os.path.exists(process_dir):
+                print(f"   -> Warning: Process directory not found: {process_dir}")
+                return
+
+            patch_paths = [os.path.join(process_dir, f)
+                            for f in os.listdir(process_dir)
                             if f.startswith('PATCH_')]
-            patch_identifier = [f for f in os.listdir(os.path.join(os.path.dirname(result_folder), "process"))
+            patch_identifier = [f for f in os.listdir(process_dir)
                                 if f.startswith('PATCH_')]
 
             if not patch_paths or not patch_identifier:
-                print(f"   -> Warning: No PATCH folders found in {main_folder_name}/process")
+                print(f"   -> Warning: No PATCH folders found in {process_dir}")
                 return
 
             for path, identity in zip(patch_paths, patch_identifier):
                 try:
-                    # Extract the main folder path for consistent naming
-                    main_folder_path = os.path.dirname(result_folder)
-                    main_folder_name = os.path.basename(main_folder_path)
-
                     # Create output folder inside main result folder
-                    output_folder = os.path.join(main_folder_path, "output")
+                    output_folder = os.path.join(orbit_main_folder, "output")
                     os.makedirs(output_folder, exist_ok=True)
 
                     csv_filename = os.path.join(output_folder, f"{main_folder_name}_{identity}_cr.csv")
                     shp_filename = os.path.join(output_folder, f"{main_folder_name}_{identity}.shp")
-                    
                     vector_filename = os.path.join(output_folder, f"{main_folder_name}_{identity}_vector.csv")
                     
-                    # Skip export if _vector.csv already exists (implies subsequent steps completed)
+                    # Skip export if _vector.csv already exists
                     if os.path.exists(vector_filename):
                         print(f"   -> Vector CSV exists: {os.path.basename(vector_filename)}, skipping GIS export for {identity}...")
-                        # Append the CR CSV to self.csv_files if checking dependent logic requires it,
-                        # assuming it exists if vector exists.
                         if os.path.exists(csv_filename):
                             self.csv_files.append(csv_filename)
                         continue
                     
-                    # Export only if CSV doesn't exist
                     print(f"   -> Exporting CSV for {identity}...")
                     self.csv_files.append(csv_filename)
                     self.ps_dem_err(identity)
@@ -2311,16 +2304,20 @@ class StaMPSEXE:
                     import traceback
                     print(f"   -> Error exporting CSV for {identity}: {e}")
                     print(f"   -> Traceback: {traceback.format_exc()}")
-                    # Continue with next patch instead of failing completely
                     continue
 
             print(f"-> CSV and Shapefile export completed for {main_folder_name}")
 
         except Exception as e:
             import traceback
-            print(f"-> Error exporting CSV/Shapefiles for {main_folder_name}: {e}")
+            print(f"-> Error in _process_single_orbit for {main_folder_name}: {e}")
             print(f"-> Traceback: {traceback.format_exc()}")
             raise
+        finally:
+            # Restore original instance state
+            self.config = original_config
+            self.project_name = original_project_name
+            self.current_result_base = original_current_result_base
     
     def run(self):
         self.csv_files = []
