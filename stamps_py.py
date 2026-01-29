@@ -517,7 +517,12 @@ class StaMPSEXE:
             Polynomial order for Savitzky-Golay filter (default: 2)
         """
         # --- Prepare date/time basis ---
-        date_cols = [c for c in ts_df.columns if c.startswith('D')]
+        # Robustly find date columns starting with D, E, or U followed by 8 digits
+        date_cols = [c for c in ts_df.columns if len(c) == 9 and c[0] in ['D', 'E', 'U'] and c[1:].isdigit()]
+        if not date_cols:
+            print("   -> Warning: No date columns found (format [DEU]YYYYMMDD)")
+            return pd.DataFrame()
+            
         dates = pd.to_datetime([c[1:] for c in date_cols], format='%Y%m%d')
         t_months = (dates - dates.min()).days / 30.437
         n_dates = len(dates)
@@ -585,7 +590,12 @@ class StaMPSEXE:
         """
 
         ts_df = ts_df.copy()
-        date_cols = [c for c in ts_df.columns if c.startswith('D')]
+        # Robustly find date columns starting with D, E, or U followed by 8 digits
+        date_cols = [c for c in ts_df.columns if len(c) == 9 and c[0] in ['D', 'E', 'U'] and c[1:].isdigit()]
+        if not date_cols:
+            print("   -> Warning: No date columns found for update_ts_auto")
+            return ts_df
+            
         data = ts_df[date_cols].to_numpy(dtype=float)
 
         # Extract arrays from result_df
@@ -603,6 +613,13 @@ class StaMPSEXE:
         imp_trend_seasonal_arr = np.zeros(n_rows)
 
         # === Phase 1: Update time series based on improvement + residual ratio ===
+        # Ensure zero-referencing: models should start at 0 at the first acquisition date
+        dates_dt = pd.to_datetime([c[1:] for c in date_cols], format='%Y%m%d')
+        # Use simple argmin to find the first chronological date
+        master_idx = np.argmin(dates_dt)
+        first_date_str = date_cols[master_idx][1:]
+        print(f"   -> Zero-referencing time-series models at first date: {first_date_str}")
+        
         for i in range(n_rows):
             y = data[i]
             valid = ~np.isnan(y)
@@ -614,9 +631,13 @@ class StaMPSEXE:
             ys = seasonals[i]
             yr = residuals[i]
 
+            # Zero-reference models at master_idx
+            yt_zeroed = yt - yt[master_idx]
+            ys_zeroed = ys - ys[master_idx] if not np.all(ys == 0) else ys
+            
             y_valid = y[valid]
-            yt_valid = yt[valid]
-            ys_valid = ys[valid]
+            yt_valid = yt_zeroed[valid]
+            ys_valid = ys_zeroed[valid]
             yr_valid = yr[valid]
 
             # --- RMSE computation ---
@@ -642,10 +663,10 @@ class StaMPSEXE:
             if residual_ratio > residual_threshold:
                 model_used[i] = "original"
             elif imp_trend_seasonal > imp_trend and imp_trend_seasonal > min_improvement:
-                data[i] = yt + ys
+                data[i] = yt_zeroed + ys_zeroed
                 model_used[i] = "trend+seasonal"
             elif imp_trend > min_improvement:
-                data[i] = yt
+                data[i] = yt_zeroed
                 model_used[i] = "trend"
             else:
                 model_used[i] = "original"
@@ -1784,26 +1805,67 @@ class StaMPSEXE:
             df_desc.drop(columns=[col_d], inplace=True)
             print(f"   ✔ {date}: decomposed")
         
-        # Apply time-series decomposition
+        return self._finalize_3d_results(df_desc, output_path, descending_color_schema)
+
+    def _finalize_3d_results(self, df_3d, output_path, descending_color_schema=None):
+        """Finalize 3D decomposition: apply time-series refinement and zero-referencing."""
+        # Apply time-series decomposition (Trend + Seasonal)
         print("\n🧮 Applying time-series decomposition to 3D result...")
-        df_desc = self._apply_ts_decomposition_to_3d(df_desc, descending_color_schema)
+        df_3d = self._apply_ts_decomposition_to_3d(df_3d, descending_color_schema)
         
-        # Keep only required columns: CODE, LON, LAT, HEIGHT, COHERENCE, INC, VLOS, VLOS_UPDATED, DYYYYMMDD
+        # Final Zero-Referencing Pass: ensure all components (Global, East, Up) start at zero
+        print("\n🧮 Enforcing zero-referencing at first acquisition date...")
+        d_cols = sorted([c for c in df_3d.columns if c.startswith('D') and len(c) == 9], key=lambda x: int(x[1:]))
+        if d_cols:
+            first_col = d_cols[0]
+            # Extract first image values
+            first_vals = df_3d[first_col].tolist()
+            
+            for col in d_cols:
+                updated_col = []
+                for i, val in enumerate(df_3d[col]):
+                    # val and first_val are vectors: [d_global, dE, dN, dU, err_global, errE, errN, errU]
+                    f_v = first_val = first_vals[i]
+                    
+                    # Handle string-formatted vectors if loading from existing CSV
+                    if isinstance(val, str) and val.startswith('['):
+                        try:
+                            import ast
+                            val = ast.literal_eval(val)
+                        except: pass
+                    if isinstance(f_v, str) and f_v.startswith('['):
+                        try:
+                            import ast
+                            f_v = ast.literal_eval(f_v)
+                        except: pass
+
+                    if isinstance(val, (list, tuple)) and isinstance(f_v, (list, tuple)):
+                        new_val = list(val)
+                        # Zero-reference first 4 components: Global, East, North, Up
+                        for j in range(4):
+                            if not np.isnan(new_val[j]) and not np.isnan(f_v[j]):
+                                new_val[j] -= f_v[j]
+                        updated_col.append(new_val)
+                    else:
+                        updated_col.append(val)
+                df_3d[col] = updated_col
+            print(f"   ✔ All components zero-referenced at {first_col[1:]}")
+
+        # Keep only required columns
         required_cols = ['CODE', 'LON', 'LAT', 'HEIGHT', 'COHERENCE', 'INC', 'VLOS', 'VLOS_UPDATED']
-        d_cols = [c for c in df_desc.columns if c.startswith('D') and len(c) == 9]
-        cols_to_keep = [col for col in required_cols if col in df_desc.columns] + d_cols
-        df_desc = df_desc[cols_to_keep]
+        cols_to_keep = [col for col in required_cols if col in df_3d.columns] + d_cols
+        df_3d = df_3d[cols_to_keep]
         
         # Save
         os.makedirs(os.path.dirname(output_path), exist_ok=True)
-        df_desc.to_csv(output_path, index=False)
+        df_3d.to_csv(output_path, index=False)
         
         print("\n" + "=" * 80)
-        print("✅ COMBINED DECOMPOSITION COMPLETE")
+        print("✅ 3D DECOMPOSITION REFINEMENT COMPLETE")
         print(f"Saved to: {output_path}")
         print("=" * 80)
         
-        return df_desc
+        return df_3d
     
     def _extract_vector_component(self, series, index):
         """Extract component from vector column (handles both list/tuple and string formats)."""
@@ -2013,7 +2075,9 @@ class StaMPSEXE:
             
             if os.path.exists(output_path):
                 print(f"-> 3D decomposition output already exists: {output_filename}")
-                print("-> Skipping 3D decomposition (already complete)")
+                print("-> Skipping geometry decomposition, jumping to time-series refinement...")
+                df_existing = pd.read_csv(output_path)
+                self._finalize_3d_results(df_existing, output_path)
                 return
             
             # Verify both orbits have completed exports
@@ -2322,69 +2386,75 @@ class StaMPSEXE:
     def run(self):
         self.csv_files = []
         
-        # Check if we have both DESCENDING and ASCENDING orbits
-        desc_folder, asc_folder = self._find_latest_result_folders()
-        has_dual_orbits = desc_folder is not None and asc_folder is not None
+        # Check if we are running for a specific orbit or the base project
+        is_specific_orbit = self.project_name.endswith("_DESC") or self.project_name.endswith("_ASC")
         
-        if has_dual_orbits:
-            print("\n" + "=" * 80)
-            print("DUAL ORBIT MODE DETECTED")
-            print("=" * 80)
-            print(f"-> DESCENDING orbit: {os.path.basename(desc_folder)}")
-            print(f"-> ASCENDING orbit: {os.path.basename(asc_folder)}")
-            print("-> Will process both orbits before running 3D decomposition")
-            print("=" * 80)
-            
-            # Process DESCENDING orbit
-            desc_raw_folder = os.path.join(desc_folder, "raw")
-            desc_processed = False
-            if os.path.exists(desc_raw_folder):
-                self._process_single_orbit(desc_raw_folder, "DESCENDING")
-                desc_processed = True
-            else:
-                print(f"-> Warning: DESCENDING raw folder not found: {desc_raw_folder}")
-            
-            # Process ASCENDING orbit
-            asc_raw_folder = os.path.join(asc_folder, "raw")
-            asc_processed = False
-            if os.path.exists(asc_raw_folder):
-                self._process_single_orbit(asc_raw_folder, "ASCENDING")
-                asc_processed = True
-            else:
-                print(f"-> Warning: ASCENDING raw folder not found: {asc_raw_folder}")
-            
-            # Run 3D decomposition after both orbits are complete
-            # Pass the folders directly to ensure they are used
-            if desc_processed and asc_processed:
-                print("\n-> Both orbits processed successfully, starting 3D decomposition...")
-                self._run_3d_decomposition(desc_folder=desc_folder, asc_folder=asc_folder)
-            else:
-                print("\n-> Warning: Could not process both orbits, skipping 3D decomposition")
-                if desc_processed or asc_processed:
-                    # Try to run anyway with available folders
+        # Initialize folders
+        desc_folder, asc_folder = None, None
+        
+        if not is_specific_orbit:
+            # Base project: try to find and process both orbits (Dual Orbit Mode)
+            desc_folder, asc_folder = self._find_latest_result_folders()
+            has_dual_orbits = desc_folder is not None and asc_folder is not None
+        
+            if has_dual_orbits:
+                print("\n" + "=" * 80)
+                print("DUAL ORBIT MODE DETECTED")
+                print("=" * 80)
+                print(f"-> DESCENDING orbit: {os.path.basename(desc_folder)}")
+                print(f"-> ASCENDING orbit: {os.path.basename(asc_folder)}")
+                print("-> Will process both orbits before running 3D decomposition")
+                print("=" * 80)
+                
+                # Process DESCENDING orbit
+                desc_raw_folder = os.path.join(desc_folder, "raw")
+                desc_processed = False
+                if os.path.exists(desc_raw_folder):
+                    self._process_single_orbit(desc_raw_folder, "DESCENDING")
+                    desc_processed = True
+                else:
+                    print(f"-> Warning: DESCENDING raw folder not found: {desc_raw_folder}")
+                
+                # Process ASCENDING orbit
+                asc_raw_folder = os.path.join(asc_folder, "raw")
+                asc_processed = False
+                if os.path.exists(asc_raw_folder):
+                    self._process_single_orbit(asc_raw_folder, "ASCENDING")
+                    asc_processed = True
+                else:
+                    print(f"-> Warning: ASCENDING raw folder not found: {asc_raw_folder}")
+                
+                # Run 3D decomposition after both orbits are complete
+                if desc_processed and asc_processed:
+                    print("\n-> Both orbits processed successfully, starting 3D decomposition...")
+                    self._run_3d_decomposition(desc_folder=desc_folder, asc_folder=asc_folder)
+                else:
                     self._run_3d_decomposition(desc_folder=desc_folder if desc_processed else None,
                                               asc_folder=asc_folder if asc_processed else None)
-        else:
-            # Single orbit mode - process folders from self.result_folders
-            print("\n-> Single orbit mode - processing detected result folders")
-            process_okay = 0
-            for result_folder in self.result_folders:
-                try:
-                    self._process_single_orbit(result_folder)
-                    process_okay += 1
-                except Exception as e:
-                    import traceback
-                    print(f"-> Error processing {result_folder}: {e}")
-                    print(f"-> Traceback: {traceback.format_exc()}")
-                    # Continue with next folder instead of failing completely
-                    continue
+                return self.csv_files
+        
+        # Context-aware single orbit processing (or orbit-specific project context)
+        print(f"\n-> Processing project: {self.project_name}")
+        process_okay = 0
+        for result_folder in self.result_folders:
+            try:
+                self._process_single_orbit(result_folder)
+                process_okay += 1
+            except Exception as e:
+                import traceback
+                print(f"-> Error processing {result_folder}: {e}")
+                print(f"-> Traceback: {traceback.format_exc()}")
+                continue
             
-            if process_okay == 0:
-                print("-> No valid result folders found for processing")
-                return
+        if process_okay == 0:
+            print(f"-> No valid result folders found for {self.project_name}")
+            return self.csv_files
 
-            # Running 3D decomposition
+        # Only run 3D decomposition here if we are the base project
+        if not is_specific_orbit:
             self._run_3d_decomposition(desc_folder=desc_folder, asc_folder=asc_folder)
+        else:
+            print(f"-> Finished orbit-specific processing for {self.project_name}")
 
         return self.csv_files
 

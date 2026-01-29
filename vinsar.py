@@ -60,15 +60,13 @@ if __name__ == "__main__":
         time.sleep(1)
     if control["stamps_run"]:
         if direction is None:
-            # DESCENDING
-            print("\n>>> Launching StaMPS DESCENDING chain <<<")
-            ps_results_desc = StaMPSEXE(oobj, f"{project_name}_DESC").run()
-            time.sleep(2)
-
-            # ASCENDING
-            print("\n>>> Launching StaMPS ASCENDING chain <<<")
-            ps_results_asc = StaMPSEXE(oobj, f"{project_name}_ASC").run()
-            time.sleep(2)
+            # First, process each orbit separately (no 3D decomposition here)
+            StaMPSEXE(oobj, f"{project_name}_DESC").run()
+            StaMPSEXE(oobj, f"{project_name}_ASC").run()
+            
+            # Then, run the final 3D decomposition and refinement using the base project
+            print("\n>>> Finalizing 3D Decomposition and Refinement <<<")
+            StaMPSEXE(oobj, project_name).run()
         else:
             ps_results = StaMPSEXE(oobj, project_name).run()
             time.sleep(2)
@@ -76,12 +74,10 @@ if __name__ == "__main__":
     if control["crlink_run"]:
         if direction is None:
             # DESCENDING
-            print("\n>>> Launching CRLink DESCENDING chain <<<")
             if ps_results_desc: # Check if results exist
                 CRLink(ps_results_desc, n_rovers, f"{project_name}_DESC").run()
 
             # ASCENDING
-            print("\n>>> Launching CRLink ASCENDING chain <<<")
             if ps_results_asc: # Check if results exist
                 CRLink(ps_results_asc, n_rovers, f"{project_name}_ASC").run()
              
