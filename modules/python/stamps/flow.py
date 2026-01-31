@@ -1396,8 +1396,8 @@ class StaMPSStep:
         coh_thresh[coh_thresh < 0] = 0
         print(f'   -> Initial gamma threshold: {min(coh_thresh)} at D_A={min(D_A_mean)[0]} to {max(coh_thresh)} at D_A={max(D_A_mean)[0]}')
 
-        # Initial PS selection
-        self.ix = np.where((pm['coh_ps'] > coh_thresh) | (ps['forced_tag'].flatten() == 1))[0]
+        # Initial PS selection - Flatten all to avoid (N,1) | (N,) broadcasting into (N,N)
+        self.ix = np.where((pm['coh_ps'].flatten() > coh_thresh.flatten()) | (ps['forced_tag'].flatten() == 1))[0]
         n_ps = len(self.ix)
         print(f'      -> {n_ps} PS selected initially (including protected CR points)')
         
@@ -1620,7 +1620,13 @@ class StaMPSStep:
             # Calculate final selection, protecting forced points
             bperp_range = np.amax(bperp) - np.amin(bperp)
             forced_tag_subset = ps['forced_tag'].flatten()[self.ix]
-            keep_ix = (coh_ps2 > coh_thresh) & (np.abs(pm['K_ps'][self.ix] - K_ps2) < 2 * np.pi / bperp_range)
+            # Flatten everything to avoid broadcasting errors
+            coh_ps2_flat = coh_ps2.flatten()
+            coh_thresh_flat = coh_thresh.flatten()
+            K_ps_subset = pm['K_ps'][self.ix].flatten()
+            K_ps2_flat = K_ps2.flatten()
+            
+            keep_ix = (coh_ps2_flat > coh_thresh_flat) & (np.abs(K_ps_subset - K_ps2_flat) < 2 * np.pi / bperp_range)
             keep_ix = keep_ix | (forced_tag_subset == 1)
             
             del pm
@@ -1839,6 +1845,18 @@ class StaMPSStep:
         n_ps = n_ps_low_D_A + n_ps_other
         ix_weed = np.ones((n_ps, 1), dtype=bool)
         print(f'      -> {n_ps_low_D_A} low D_A PS, {n_ps_other} high D_A PS')
+
+        if n_ps < 4:
+            print(f"      -> Warning: Only {n_ps} PS. Skipping weeding (need at least 4 points for triangulation).")
+            # Save minimal ps_weed.mat to allow Step 5+ to run
+            save_dict = {
+                'ph_patch2': ph_patch2, 'ph_res2': ph_res2, 'coh_ps2': coh_ps2,
+                'K_ps2': K_ps2, 'C_ps2': C_ps2, 'forced_tag2': forced_tag2,
+                'ij2': ij2, 'xy2': xy2, 'ph2': ph2, 'lonlat2': lonlat2, 'ix_weed': ix_weed
+            }
+            if 'hgt' in locals(): save_dict['hgt'] = hgt
+            sio.savemat(os.path.join(self.current_result, self.patch_dir, 'step4/ps_weed.mat'), save_dict)
+            return
         
         if no_weed_adjacent == False:
             print('      -> Removing adjacent PS')
@@ -8128,23 +8146,34 @@ class StaMPSStep:
         image_indices = np.setdiff1d(np.arange(ps['n_image'][0][0]), master_ix)
         days_relative = ps['day'][0][image_indices] - ps['day'][0][master_ix]
         
-        # New Model: y = K1*t + A*cos(2pi*f*t) + B*sin(2pi*f*t) + C
+        # Decide on model: Linear or Seasonal
         t_years = days_relative / 365.25
-        f = 1.0 # Annual frequency (1/year)
-        G = np.column_stack((
-            t_years, 
-            np.cos(2 * np.pi * f * t_years), 
-            np.sin(2 * np.pi * f * t_years),
-            np.ones(len(image_indices))
-        ))
+        t_span = np.max(t_years) - np.min(t_years)
+        
+        # Use seasonal only if more than ~10 months and enough images
+        if len(image_indices) >= 15 and t_span >= 0.8:
+            f = 1.0 # Annual frequency (1/year)
+            G = np.column_stack((
+                t_years, 
+                np.cos(2 * np.pi * f * t_years), 
+                np.sin(2 * np.pi * f * t_years),
+                np.ones(len(image_indices))
+            ))
+            print(f"      -> Using seasonal model (n_ifg={len(image_indices)}, span={t_span:.2f} yr)")
+        else:
+            # Fallback to simple linear model
+            G = np.column_stack((
+                t_years, 
+                np.ones(len(image_indices))
+            ))
+            print(f"      -> Using linear model (n_ifg={len(image_indices)}, span={t_span:.2f} yr)")
         
         disp = -ph_uw.astype('float64') # (n_ps, n_ifg)
         GTWG = G.T @ sm_cov @ G
         GTWd = G.T @ sm_cov @ disp.T
-        m = np.linalg.solve(GTWG, GTWd).T # (n_ps, 4)
+        m = np.linalg.solve(GTWG, GTWd).T # (n_ps, num_params)
         
-        # Velocity (K1) is the coefficient of t_years (result in rad/year)
-        # Convert to mm/year: rad/year * (lambda / 4pi) * 1000
+        # Velocity (K1) is the coefficient of t_years (always index 0)
         v_dao = m[:, 0] * (self.lambda_ / (4 * np.pi)) * 1000 # mm/yr
         
         # Original Linear LS (Commented out as requested)
