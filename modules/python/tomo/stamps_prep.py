@@ -6,6 +6,7 @@ import sys
 import time
 from datetime import datetime
 from pathlib import Path
+import numpy as np
 
 project_path = os.path.abspath(os.path.join(os.path.dirname(__file__), '../../..'))
 sys.path.append(project_path)
@@ -14,10 +15,17 @@ from modules.python.tomo.extract_pixels import MTExtractCands
 from modules.python.tomo.ps_parms import Parms
 from config.parser import ConfigParser
 
+try:
+    import pandas as pd
+    from scipy.spatial import cKDTree
+except ImportError:
+    pd = None
+    cKDTree = None
+
 
 class StampsPrep:
     def __init__(self, master_date, data_dir, da_thresh=None, rg_patches=1, az_patches=1, 
-                 rg_overlap=50, az_overlap=50, maskfile=None, project_name="default"):
+                 rg_overlap=50, az_overlap=50, maskfile=None, project_name="default", forced_points_file=None):
         """
         Initialize Stamps preparation class
         
@@ -46,6 +54,7 @@ class StampsPrep:
         self.rg_overlap = int(rg_overlap)
         self.az_overlap = int(az_overlap)
         self.maskfile = maskfile
+        self.forced_points_file = forced_points_file
         
         # Set work_dir: if data_dir is 'raw', work_dir should be parent
         if self.data_dir.name == 'raw':
@@ -173,6 +182,110 @@ class StampsPrep:
                     
                 with open(self.work_dir / "input/patch.list", 'a') as f:
                     f.write(f"PATCH_{patch_num}\n")
+
+    def _get_patch_for_pixel(self, y, x):
+        """Find which patch(es) a pixel belongs to, including overlaps."""
+        width_p = self.width // self.rg_patches
+        length_p = self.length // self.az_patches
+        
+        patches = []
+        patch_num = 0
+        for irg in range(self.rg_patches):
+            for iaz in range(self.az_patches):
+                patch_num += 1
+                
+                # Boundaries (1-based)
+                start_rg1 = width_p * irg + 1
+                start_rg = max(1, start_rg1 - self.rg_overlap)
+                end_rg1 = width_p * (irg + 1)
+                end_rg = min(self.width, end_rg1 + self.rg_overlap)
+                
+                start_az1 = length_p * iaz + 1
+                start_az = max(1, start_az1 - self.az_overlap)
+                end_az1 = length_p * (iaz + 1)
+                end_az = min(self.length, end_az1 + self.az_overlap)
+                
+                # Check if pixel (y, x) is inside (1-based)
+                if start_az <= y <= end_az and start_rg <= x <= end_rg:
+                    patches.append(f"PATCH_{patch_num}")
+        return patches
+
+    def _map_forced_points(self):
+        """Map Lon/Lat points from file to pixel coordinates and patches."""
+        if not self.forced_points_file or not os.path.exists(self.forced_points_file):
+            return {}
+            
+        try:
+            if pd is None or cKDTree is None:
+                print("-> Error: pandas and scipy are required for forced points extraction. Skipping.")
+                return {}
+            
+            df = pd.read_csv(self.forced_points_file)
+            if df.empty or 'lon' not in df.columns or 'lat' not in df.columns:
+                print(f"-> Forced points file {self.forced_points_file} is empty or invalid (header: lon,lat required). Skipping.")
+                return {}
+            
+            print(f"-> Mapping {len(df)} forced points to pixel coordinates...")
+            
+            # Load Lon/Lat grids
+            str_data_dir = str(self.data_dir).replace('\\', '/')
+            if str_data_dir.endswith('/raw') or "/raw/" in str_data_dir or "PART" in str_data_dir:
+                base_path = self.data_dir
+                raw_prefix = ""
+            else:
+                base_path = self.data_dir
+                raw_prefix = "raw/"
+                
+            lon_files = list(base_path.glob(f"{raw_prefix}geo/*.lon"))
+            lat_files = list(base_path.glob(f"{raw_prefix}geo/*.lat"))
+            
+            if not lon_files or not lat_files:
+                print("-> Error: Could not find lon/lat files in geo/ for coordinate mapping.")
+                return {}
+                
+            lon_grid = np.fromfile(lon_files[0], dtype=">f4").reshape(-1, self.width)
+            lat_grid = np.fromfile(lat_files[0], dtype=">f4").reshape(-1, self.width)
+            
+            # Subsample for faster tree building if image is huge? 
+            # For now, build on full grid.
+            # To be efficient, only use valid pixels (non-zero)
+            mask = (lon_grid != 0) & (lat_grid != 0)
+            y_coords, x_coords = np.where(mask)
+            grid_points = np.column_stack([lon_grid[mask], lat_grid[mask]])
+            
+            tree = cKDTree(grid_points)
+            
+            query_points = df[['lon', 'lat']].values
+            dist, indices = tree.query(query_points, k=1)
+            
+            # Resulting y, x (0-based)
+            res_y = y_coords[indices]
+            res_x = x_coords[indices]
+            
+            # Filter by distance (if point is way outside, discard)
+            # 0.01 degree is ~1km, reasonable threshold?
+            valid = dist < 0.1 
+            
+            patch_points = {} # patch_name -> list of (y, x)
+            for i in range(len(df)):
+                if not valid[i]: continue
+                
+                # Convert to 1-based for Stamps/mt_extract_cands compatibility
+                y1, x1 = res_y[i] + 1, res_x[i] + 1
+                
+                target_patches = self._get_patch_for_pixel(y1, x1)
+                for p_name in target_patches:
+                    if p_name not in patch_points:
+                        patch_points[p_name] = []
+                    patch_points[p_name].append((y1, x1))
+            
+            print(f"   -> Successfully mapped {len(patch_points)} patches with forced points.")
+            return patch_points
+        except Exception as e:
+            print(f"-> Error in forced points mapping: {e}")
+            import traceback
+            traceback.print_exc()
+            return {}
                     
     def prepare_files(self):
         """Prepare PSDs files for processing"""
@@ -256,7 +369,9 @@ class StampsPrep:
             for file in glob.glob(f"{base_path}/{raw_prefix}*slc/*.*slc"):
                 file = file.replace('\\', '/')
                 f.write(f"{file}\n")
-        command = f"{self.calamp_path} {self.work_dir}/input/calamp.in {self.width} {self.work_dir}/input/calamp.out f 1 {self.maskfile}"
+        # Construct calamp command string
+        mask_arg = self.maskfile if self.maskfile else ""
+        command = f"{self.calamp_path} {self.work_dir}/input/calamp.in {self.width} {self.work_dir}/input/calamp.out f 1 {mask_arg}"
         
         # Run calamp and log its output
         with open(self.log_file, 'w') as log:
@@ -315,9 +430,13 @@ class StampsPrep:
         print(f"-> Processing {self.rg_patches} patch(es) in range and {self.az_patches} in azimuth")
         print(f"-> Amplitude Dispersion Threshold: {self.da_thresh}")
 
+        # Map forced points (if any)
+        forced_points_dict = self._map_forced_points()
+
         # Run mt_extract_cands
         print("-> Extracting candidate PS pixels...")
-        mt_extract_cands = MTExtractCands(self.project_name, str(self.work_dir))
+        mt_extract_cands = MTExtractCands(self.project_name, str(self.work_dir), forced_points_dict=forced_points_dict)
+        mt_extract_cands.maskfile = self.maskfile
         mt_extract_cands.run()
 
         end_time = time.time()

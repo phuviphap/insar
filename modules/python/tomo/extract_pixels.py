@@ -11,6 +11,7 @@ from functools import partial
 from pathlib import Path
 from typing import List, Optional
 import json
+import numpy as np
 
 project_path = os.path.abspath(os.path.join(__file__, '../../../..')).replace("/config", "")
 sys.path.append(project_path)
@@ -25,7 +26,7 @@ class MTExtractCands:
     Extract candidate pixels data from patches
     """
     
-    def __init__(self, project_name: str = "default", data_dir: str = None):
+    def __init__(self, project_name: str = "default", data_dir: str = None, forced_points_dict: dict = None):
         """Initialize MTExtractCands class"""
         self.logger = self._setup_logger()
         self.config_parser = ConfigParser(os.path.join(project_path, "config", "config.json"))
@@ -34,6 +35,7 @@ class MTExtractCands:
         if data_dir:
             self.work_dir = data_dir
 
+        self.forced_points_dict = forced_points_dict or {}
         self.dophase = 1
         self.dolonlat = 1
         self.dodem = 1
@@ -131,7 +133,8 @@ class MTExtractCands:
                      docands: bool = True,
                      precision: str = "f",
                      byteswap: bool = False,
-                     maskfile: Optional[str] = None) -> bool:
+                     maskfile: Optional[str] = None,
+                     forced_points: Optional[list] = None) -> bool:
         """
         Process a single patch
         
@@ -144,16 +147,21 @@ class MTExtractCands:
             precision: Data precision ('s' for short, 'f' for float)
             byteswap: Whether to byteswap the data
             maskfile: Optional mask file path
+            forced_points: Optional list of (y, x) forced points
             
         Returns:
             bool: True if processing succeeded, False otherwise
         """
         try:
             print(f"   -> Patch: {patch}")
+            patch_name = os.path.basename(patch)
             os.chdir(patch)
             
             # Process candidates
             if docands:
+                # Use passed maskfile or class-level maskfile
+                current_mask = maskfile if maskfile else self.maskfile
+                
                 if os.path.exists(f"{self.work_dir}/input/selsbc.in"):
                     # Select SB candidates
                     cmd = [
@@ -166,8 +174,8 @@ class MTExtractCands:
                         precision,
                         str(int(self.byteswap))
                     ]
-                    if maskfile:
-                        cmd.append(maskfile)
+                    if current_mask:
+                        cmd.append(current_mask)
                 else:
                     # Select PS candidates
                     cmd = [
@@ -180,12 +188,66 @@ class MTExtractCands:
                         precision,
                         str(int(self.byteswap))
                     ]
-                    if maskfile:
-                        cmd.append(maskfile)
+                    if current_mask:
+                        cmd.append(current_mask)
                         
                 with open(self.log_file, 'a') as log:
                     log.write(f"\n=== Processing {patch} with {'selsbc_patch' if os.path.exists(f'{self.work_dir}/input/selsbc.in') else 'selpsc_patch'} ===\n")
-                    subprocess.run(' '.join(cmd), shell=True, stdout=log, stderr=log)
+                    # Construct clean command string (omitting empty mask if needed)
+                    cmd_str = ' '.join([c for c in cmd if c])
+                    subprocess.run(cmd_str, shell=True, stdout=log, stderr=log)
+
+                # --- Append forced points ---
+                if forced_points:
+                    print(f"      -> Appending {len(forced_points)} forced points to {patch_name}")
+                    last_id = 0
+                    natural_count = 0
+                    if os.path.exists("pscands.1.ij"):
+                        try:
+                            # Read the IDs from existing file to avoid collision
+                            # pscands.1.ij format: ID Y X
+                            existing = np.loadtxt("pscands.1.ij")
+                            if existing.ndim == 2 and len(existing) > 0:
+                                last_id = int(existing[:, 0].max())
+                                natural_count = len(existing)
+                            elif existing.ndim == 1 and len(existing) > 0: # Handle case with single point
+                                last_id = int(existing[0])
+                                natural_count = 1
+                        except Exception as e:
+                            self.logger.warning(f"Could not read existing pscands.1.ij for last_id in {patch_name}: {e}. Starting IDs from 0.")
+                            last_id = 0
+                            natural_count = 0
+                    
+                    # Create/Initialize pscands.1.forced
+                    # 0 for naturally selected points
+                    with open("pscands.1.forced", "w") as f_forced:
+                        for _ in range(natural_count):
+                            f_forced.write("0\n")
+
+                    with open("pscands.1.ij", "a") as f_ij:
+                        for y, x in forced_points:
+                            last_id += 1
+                            f_ij.write(f"{last_id} {y} {x}\n")
+                    
+                    # Also append to pscands.1.da and pscands.1.forced
+                    if os.path.exists("pscands.1.da"):
+                        with open("pscands.1.da", "a") as f_da:
+                            with open("pscands.1.forced", "a") as f_forced:
+                                for _ in forced_points:
+                                    # Use a low D_A value (0.01) for forced points to ensure they are kept
+                                    f_da.write("0.010000\n")
+                                    # Mark as forced point (1)
+                                    f_forced.write("1\n")
+                    
+                    # Log the addition to the main log file
+                    if self.log_file:
+                        try:
+                            with open(self.log_file, "a") as f_log:
+                                f_log.write(f"\n--- FORCED POINTS ---\n")
+                                f_log.write(f"Successfully appended {len(forced_points)} forced points (CR) to pscands.1.ij, pscands.1.da, and pscands.1.forced\n")
+                                f_log.write(f"---------------------\n\n")
+                        except Exception:
+                            pass
                     
             # Process lon/lat
             if dolonlat:
@@ -221,10 +283,14 @@ class MTExtractCands:
         patch_list_file = f"{self.work_dir}/input/patch.list"
         try:
             with open(patch_list_file, 'r') as f:
-                patches = [f"{str(self.work_dir)}/process/{line.strip()}" for line in f if line.strip()]
+                patch_names = [line.strip() for line in f if line.strip()]
+                patches = [f"{str(self.work_dir)}/process/{p}" for p in patch_names]
         except FileNotFoundError:
             self.logger.error(f"Patch list file {patch_list_file} not found")
             return False
+
+        # Gather forced points for each patch
+        forced_points_list = [self.forced_points_dict.get(p) for p in patch_names]
 
         # Set number of cores to use
         if num_cores is None:
@@ -232,21 +298,24 @@ class MTExtractCands:
         else:
             num_cores = min(num_cores, self.num_cores)
             
-        # Create a partial function with the fixed parameters
-        process_func = partial(
-            self.process_patch,
-            dophase=self.dophase,
-            dolonlat=self.dolonlat,
-            dodem=self.dodem,
-            docands=self.docands,
-            precision=self.precision,
-            byteswap=self.byteswap,
-            maskfile=self.maskfile
-        )
+        # Create a list of tuples for starmap
+        patch_args = []
+        for i, patch in enumerate(patches):
+            patch_args.append((
+                patch,
+                self.dophase,
+                self.dolonlat,
+                self.dodem,
+                self.docands,
+                self.precision,
+                self.byteswap,
+                self.maskfile,
+                forced_points_list[i]
+            ))
             
         # Process patches in parallel
         with multiprocessing.Pool(processes=num_cores) as pool:
-            results = pool.map(process_func, patches)
+            results = pool.starmap(self.process_patch, patch_args)
                 
         # Check if all patches were processed successfully
         success = all(results)

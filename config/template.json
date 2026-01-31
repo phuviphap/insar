@@ -13,6 +13,8 @@
     "TILE_OVERLAP_RATE": 0.2,
     "MAX_PERP": 150.0,
     "DA": 0.4,
+    "MASK": "",
+    "FORCED_POINTS": "",
     "RENEW": 0,
     "PROCESS_RANGE": [null, null],
     "STAMPS": null,

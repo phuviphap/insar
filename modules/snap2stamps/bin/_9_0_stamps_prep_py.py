@@ -288,8 +288,10 @@ class StaMPSPrep:
 
                 # Run PSDS prep for each PART folder before merging
                 # Use direction-specific project_name so Parms reads from correct config
+                mask_file = folder_config.get("MASK")
+                forced_points = folder_config.get("FORCED_POINTS")
                 if self.stamps_flag == 'NORMAL':
-                    StampsPrep(folder_master_date, result_folder, self.threshold, self.patch_info[0], self.patch_info[1], self.patch_info[2], self.patch_info[-1], None, folder_project_name).run()
+                    StampsPrep(folder_master_date, result_folder, self.threshold, self.patch_info[0], self.patch_info[1], self.patch_info[2], self.patch_info[-1], mask_file, folder_project_name, forced_points).run()
                 else:
                     # Run TomoSARControl for each PART folder in tiling
                     TomoSARControl(project_name=folder_project_name, result_folder=result_folder).run()
@@ -297,9 +299,9 @@ class StaMPSPrep:
                     print(f"-> Preparing {flag} patches for PART folder...")
                     os.chdir(result_folder)
                     if flag == 'comsar':
-                        ComSAR_Prep(folder_master_date, result_folder, self.threshold, self.patch_info[0], self.patch_info[1], self.patch_info[2], self.patch_info[-1], None, folder_project_name).run()
+                        ComSAR_Prep(folder_master_date, result_folder, self.threshold, self.patch_info[0], self.patch_info[1], self.patch_info[2], self.patch_info[-1], mask_file, folder_project_name).run()
                     else:
-                        PSDS_Prep(folder_master_date, result_folder, self.threshold, self.patch_info[0], self.patch_info[1], self.patch_info[2], self.patch_info[-1], None, folder_project_name).run() 
+                        PSDS_Prep(folder_master_date, result_folder, self.threshold, self.patch_info[0], self.patch_info[1], self.patch_info[2], self.patch_info[-1], mask_file, folder_project_name).run() 
         else:
             # Update project.conf for each folder
             with open(os.path.join(project_path, "config", "project.conf"), "w") as f:
@@ -310,8 +312,10 @@ class StaMPSPrep:
                 f.write(f"MAX_PERP={self.config['processing_parameters']['max_perp']}")
                 f.close()
 
+            mask_file = self.config.get("MASK")
+            forced_points = self.config.get("FORCED_POINTS")
             if self.stamps_flag == 'NORMAL':
-                StampsPrep(self.master_date, result_folder, self.threshold, self.patch_info[0], self.patch_info[1], self.patch_info[2], self.patch_info[-1], None, self.project_name).run()
+                StampsPrep(self.master_date, result_folder, self.threshold, self.patch_info[0], self.patch_info[1], self.patch_info[2], self.patch_info[-1], mask_file, self.project_name, forced_points).run()
             else:
                 flag = 'comsar' if self.config["api_flags"]["comsar"] == "1" else 'psds'
 
@@ -322,9 +326,9 @@ class StaMPSPrep:
                 print(f"-> Preparing {flag} patches for {os.path.dirname(self.config['processing_parameters']['current_result'])}...")
                 os.chdir(self.config['processing_parameters']['current_result'])
                 if flag == 'comsar':
-                    ComSAR_Prep(self.master_date, result_folder, self.threshold, self.patch_info[0], self.patch_info[1], self.patch_info[2], self.patch_info[-1], None, self.project_name).run()
+                    ComSAR_Prep(self.master_date, result_folder, self.threshold, self.patch_info[0], self.patch_info[1], self.patch_info[2], self.patch_info[-1], mask_file, self.project_name).run()
                 else:
-                    PSDS_Prep(self.master_date, result_folder, self.threshold, self.patch_info[0], self.patch_info[1], self.patch_info[2], self.patch_info[-1], None, self.project_name).run()
+                    PSDS_Prep(self.master_date, result_folder, self.threshold, self.patch_info[0], self.patch_info[1], self.patch_info[2], self.patch_info[-1], mask_file, self.project_name).run()
             
         timeDelta = time.time() - timeStarted
         print(f'-> Finished processing all folders in {timeDelta} seconds.')

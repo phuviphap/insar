@@ -82,6 +82,8 @@ class ConfigParser:
         
         bbox_from_json = None
         frame_from_json = None
+        mask_from_json = None
+        forced_points_from_json = None
         
         if os.path.exists(in_json_path):
             try:
@@ -110,6 +112,10 @@ class ConfigParser:
                             frame_from_json = frame_val[0]
                         else:
                             frame_from_json = frame_val
+                            
+                    # Get MASK and FORCED_POINTS
+                    mask_from_json = in_config.get('MASK')
+                    forced_points_from_json = in_config.get('FORCED_POINTS')
             except (FileNotFoundError, json.JSONDecodeError, KeyError):
                 pass
         
@@ -192,6 +198,12 @@ class ConfigParser:
             aoi_bbox['lat_min'] = bbox_from_json[1]
             aoi_bbox['lon_max'] = bbox_from_json[2]
             aoi_bbox['lat_max'] = bbox_from_json[3]
+            
+        # Update MASK and FORCED_POINTS
+        if mask_from_json is not None:
+            config['MASK'] = mask_from_json
+        if forced_points_from_json is not None:
+            config['FORCED_POINTS'] = forced_points_from_json
         
         # Update snap_gpt path based on platform
         plf = platform.system()

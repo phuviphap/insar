@@ -377,6 +377,7 @@ class StaMPSStep:
         llname = os.path.join(self.current_result, self.patch_dir, 'pscands.1.ll')
         hgtname = os.path.join(self.current_result, self.patch_dir, 'pscands.1.hgt')
         daname = os.path.join(self.current_result, self.patch_dir, 'pscands.1.da')
+        forcedname = os.path.join(self.current_result, self.patch_dir, 'pscands.1.forced')
         pscname = os.path.join(self.current_result.replace("process", "input"), 'pscphase.in')
 
         self._update_psver(1, self.patch_dir)
@@ -476,12 +477,19 @@ class StaMPSStep:
         with open(llname, 'r') as f:
             lonlat = np.loadtxt(f, dtype=np.float32).reshape(-1, 2)
 
+        # Read forced tag data
+        if os.path.exists(forcedname):
+            forced_tag = np.loadtxt(forcedname, dtype=np.uint8).reshape(-1, 1)
+        else:
+            forced_tag = np.zeros((ij.shape[0], 1), dtype=np.uint8)
+
         # Remove rows where lonlat has any NaNs
         ix_nan = np.isnan(lonlat).sum(axis=1) >= 1
         lonlat = lonlat[~ix_nan, :]
         ij = ij[~ix_nan, :]
         ph = np.delete(ph, ix_nan, axis=0)
         bperp_mat = np.delete(bperp_mat, ix_nan, axis=0)
+        forced_tag = np.delete(forced_tag, ix_nan, axis=0)
         n_ps = lonlat.shape[0]
 
         # Calculate center coordinates
@@ -529,6 +537,7 @@ class StaMPSStep:
         ij[:, 0] = np.arange(n_ps)
         lonlat = lonlat[sort_ix, :]
         bperp_mat = bperp_mat[sort_ix, :]
+        forced_tag = forced_tag[sort_ix, :]
 
         # Remove rows where ph has any NaNs
         ix_nan = np.isnan(ph).sum(axis=1) >= 1
@@ -537,6 +546,7 @@ class StaMPSStep:
         xy = xy[~ix_nan, :]
         ph = np.delete(ph, ix_nan, axis=0)
         bperp_mat = np.delete(bperp_mat, ix_nan, axis=0)
+        forced_tag = np.delete(forced_tag, ix_nan, axis=0)
         n_ps = lonlat.shape[0]
 
         # Update the first column of ij and xy
@@ -550,6 +560,7 @@ class StaMPSStep:
         bperp_mat = np.delete(bperp_mat, ix_0, axis=0)
         ij = np.delete(ij, ix_0, axis=0)
         xy = np.delete(xy, ix_0, axis=0)
+        forced_tag = np.delete(forced_tag, ix_0, axis=0)
 
         n_ps = lonlat.shape[0]
 
@@ -596,6 +607,7 @@ class StaMPSStep:
             'n_image': n_image,
             'n_ps': n_ps,
             'sort_ix': sort_ix,
+            'forced_tag': forced_tag,
             'll0': ll0,
             'mean_incidence': mean_incidence,
             'mean_range': mean_range
@@ -1385,9 +1397,9 @@ class StaMPSStep:
         print(f'   -> Initial gamma threshold: {min(coh_thresh)} at D_A={min(D_A_mean)[0]} to {max(coh_thresh)} at D_A={max(D_A_mean)[0]}')
 
         # Initial PS selection
-        self.ix = np.where(pm['coh_ps'] > coh_thresh)[0]
+        self.ix = np.where((pm['coh_ps'] > coh_thresh) | (ps['forced_tag'].flatten() == 1))[0]
         n_ps = len(self.ix)
-        print(f'      -> {n_ps} PS selected initially')
+        print(f'      -> {n_ps} PS selected initially (including protected CR points)')
         
         n_boot = 100
         if gamma_stdev_reject > 0:
@@ -1411,9 +1423,11 @@ class StaMPSStep:
                 denom = max(n_boot - 1, 1)
                 coh_std = np.sqrt(boot_M2 / denom)
             del ph_res_cpx
-            self.ix = self.ix[coh_std < gamma_stdev_reject]
+            # Protect forced points from pps rejection
+            forced_in_ix = ps['forced_tag'].flatten()[self.ix] == 1
+            self.ix = self.ix[(coh_std.flatten() < gamma_stdev_reject) | forced_in_ix]
             n_ps = len(self.ix)
-            print(f'      -> {n_ps} PS left after pps rejection')
+            print(f'      -> {n_ps} PS left after pps rejection (protected points exempt)')
 
         if reselect != 1:
             if reselect != 2:
@@ -1603,12 +1617,14 @@ class StaMPSStep:
             coh_thresh[coh_thresh < 0] = 0
             print(f'   -> Reestimation gamma threshold: {np.amin(coh_thresh)} at D_A={np.amin(D_A_mean)} to {np.amax(coh_thresh)} at D_A={np.amax(D_A_mean)}')
             
-            # Calculate final selection
+            # Calculate final selection, protecting forced points
             bperp_range = np.amax(bperp) - np.amin(bperp)
+            forced_tag_subset = ps['forced_tag'].flatten()[self.ix]
             keep_ix = (coh_ps2 > coh_thresh) & (np.abs(pm['K_ps'][self.ix] - K_ps2) < 2 * np.pi / bperp_range)
+            keep_ix = keep_ix | (forced_tag_subset == 1)
             
             del pm
-            print(f'      -> {np.sum(keep_ix)} PS selected after re-estimation')
+            print(f'      -> {np.sum(keep_ix)} PS selected after re-estimation (protected points exempt)')
         else:
             pm.pop('ph_grid', None)
             ph_patch2 = pm['ph_patch'][self.ix, :]
@@ -1762,6 +1778,7 @@ class StaMPSStep:
         xy2 = ps['xy'][ix2, :]
         ph2 = ph[ix2, :]
         lonlat2 = ps['lonlat'][ix2, :]
+        forced_tag2 = ps['forced_tag'].flatten()[ix2]
 
         pm = sio.loadmat(pmname)
         ph_patch2 = pm['ph_patch'][ix2, :]
@@ -1804,6 +1821,8 @@ class StaMPSStep:
             coh_ps2 = np.concatenate((coh_ps2, coh_ps_other2), axis=0)
             ph_patch2 = np.concatenate((ph_patch2, ph_patch_other2), axis=0)
             ph_res2 = np.concatenate((ph_res2, ph_res_other2), axis=0)
+            # Add zeros for forced_tag for other points
+            forced_tag2 = np.concatenate((forced_tag2, np.zeros((n_ps_other, 1), dtype=forced_tag2.dtype)), axis=0)
         else:
             n_ps_other = 0
 
@@ -1851,10 +1870,20 @@ class StaMPSStep:
                         i2 += 1
                     
                     same_ps = np.unique(same_ps)
-                    high_coh_idx = np.argmax(coh_ps2[same_ps])
-                    low_coh_idx = np.ones(same_ps.shape[0], dtype=bool)
-                    low_coh_idx[high_coh_idx] = False
-                    ix_weed[same_ps[low_coh_idx]] = False
+                    same_ps = np.unique(same_ps)
+                    # Protect forced points: if any in group is forced, prioritize it
+                    forced_in_group = forced_tag2[same_ps] == 1
+                    if np.any(forced_in_group):
+                        # Keep the first forced point found (or keep all forced if preferred, but usually we just want to protect the CR)
+                        # To be safe, let's keep all forced points in the group and only weed non-forced ones
+                        # Actually, usually there's only one CR at a location.
+                        # Let's mark all non-forced ones in this group for weeding
+                        ix_weed[same_ps[~forced_in_group]] = False
+                    else:
+                        high_coh_idx = np.argmax(coh_ps2[same_ps])
+                        low_coh_idx = np.ones(same_ps.shape[0], dtype=bool)
+                        low_coh_idx[high_coh_idx] = False
+                        ix_weed[same_ps[low_coh_idx]] = False
 
             print(f'         -> {np.sum(ix_weed)} PS kept after dropping adjacent pixels')
 
@@ -1879,8 +1908,17 @@ class StaMPSStep:
             matching_group = np.where((xy_weed[:, 1] == lon_val) & (xy_weed[:, 2] == lat_val))[0]
             global_indices = ix_weed_num[matching_group]
             group_coh = coh_ps2[matching_group]
-            max_idx_relative = np.argmax(group_coh)
-            keep_index = global_indices[max_idx_relative]
+            group_forced = forced_tag2[global_indices] == 1
+            
+            if np.any(group_forced):
+                # If there are forced points, keep the one with highest coherence among forced ones
+                forced_indices = global_indices[group_forced]
+                forced_coh = group_coh[group_forced]
+                keep_index = forced_indices[np.argmax(forced_coh)]
+            else:
+                max_idx_relative = np.argmax(group_coh)
+                keep_index = global_indices[max_idx_relative]
+            
             mask = (global_indices != keep_index)
             ix_weed[global_indices[mask]] = False
 
@@ -2084,10 +2122,13 @@ class StaMPSStep:
                 ps_std[edgs[i]] = np.min([ps_std[edgs[i]], [edge_std[i], edge_std[i]]], axis=0)
                 ps_max[edgs[i]] = np.min([ps_max[edgs[i]], [edge_max[i], edge_max[i]]], axis=0)
             ix_weed2 = (ps_std < weed_standard_dev) & (ps_max < weed_max_noise)
-            ix_weed[ix_weed] = ix_weed2
+            # Protect forced points in ix_weed2 (which corresponds to points currently in ix_weed)
+            forced_in_ix_weed = forced_tag2[ix_weed.flatten()].flatten() == 1
+            ix_weed2 = ix_weed2 | forced_in_ix_weed
+            
+            ix_weed[ix_weed.flatten()] = ix_weed2.reshape(-1, 1)
             n_ps = np.sum(ix_weed)
-
-            print(f"      -> {n_ps} PS kept after dropping noisy pixels")
+            print(f"      -> {n_ps} PS kept after dropping noisy pixels (protected points exempt)")
 
         if not os.path.exists(os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, 'no_ps_info.mat')):
             self.stamps_step_no_ps = np.zeros((5, 1))

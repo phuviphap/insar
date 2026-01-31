@@ -58,9 +58,40 @@ class StaMPSExporter:
             if hasattr(self, 'outputexportfolder'):
                 delattr(self, 'outputexportfolder')
         
+        # Determine the direction for current processing
+        direction = None
+        if hasattr(self, 'direction') and self.direction:
+            direction = self.direction
+        elif self.project_name.endswith("_DESC"):
+            direction = "DESCENDING"
+        elif self.project_name.endswith("_ASC"):
+            direction = "ASCENDING"
+        else:
+            # Detect if we're in dual direction mode
+            # Check if both DESCENDING and ASCENDING coreg/ifg folders exist
+            coreg_desc = os.path.join(self.config["project_definition"]["coreg_folder"], "DESCENDING")
+            coreg_asc = os.path.join(self.config["project_definition"]["coreg_folder"], "ASCENDING")
+            has_desc = os.path.exists(coreg_desc) and any(os.listdir(coreg_desc)) if os.path.exists(coreg_desc) else False
+            has_asc = os.path.exists(coreg_asc) and any(os.listdir(coreg_asc)) if os.path.exists(coreg_asc) else False
+            
+            if has_desc and has_asc:
+                # Dual direction mode - determine from config direction setting
+                config_direction = self.config.get("search_parameters", {}).get("direction")
+                if config_direction and "DESCENDING" in config_direction.upper():
+                    direction = "DESCENDING"
+                elif config_direction and "ASCENDING" in config_direction.upper():
+                    direction = "ASCENDING"
+                else:
+                    # Default to DESCENDING for base project when called from dual mode
+                    direction = "DESCENDING"
+            elif has_desc:
+                direction = "DESCENDING"
+            elif has_asc:
+                direction = "ASCENDING"
+            else:
+                direction = "DESCENDING"  # Default fallback
+
         # If renew_flag=0, try to use current_result from config first
-        # But only if direction is already set (when called from _process_direction with force_recalculate=True)
-        # If direction is not set yet (called from __init__), skip folder setup - let _process_direction handle it
         if not self.renew_flag:
             # Check if direction is set (means we're in _process_direction, not __init__)
             if not hasattr(self, 'direction') or not self.direction:
@@ -72,9 +103,9 @@ class StaMPSExporter:
             config_to_check = self.config
             if not self.project_name.endswith("_DESC") and not self.project_name.endswith("_ASC"):
                 # Base project: use direction-specific sub-project config
-                if self.direction == "DESCENDING":
+                if direction == "DESCENDING":
                     sub_project_name = f"{self.project_name}_DESC"
-                elif self.direction == "ASCENDING":
+                elif direction == "ASCENDING":
                     sub_project_name = f"{self.project_name}_ASC"
                 else:
                     sub_project_name = None
@@ -133,22 +164,19 @@ class StaMPSExporter:
                     return
                 else:
                     # Folder from config doesn't exist - try to find correct existing folder
-                    # This can happen if config has wrong version number
                     print(f"-> Warning: renew_flag=0 but current_result folder not found: {current_result}")
                     print(f"->   Will try to find existing folder with correct master date and core type...")
-                    # Fall through to folder detection logic below - it will find the correct folder
             else:
                 # No current_result in config - try to find existing folder
                 print(f"-> Warning: renew_flag=0 but no current_result in config")
                 print(f"->   Will try to find existing folder...")
-                # Fall through to folder detection logic below
         
         # Get master based on current direction (if set)
         master_path = self.config["project_definition"]["master"]
-        if hasattr(self, 'direction') and self.direction:
+        if direction:
             # Use direction-specific master
             data_folder = self.config["project_definition"]["data_folder"]
-            master_folder = os.path.join(data_folder, "master", self.direction)
+            master_folder = os.path.join(data_folder, "master", direction)
             if os.path.exists(master_folder):
                 # Find master .dim file in direction-specific folder
                 found_master = False
@@ -175,47 +203,13 @@ class StaMPSExporter:
         elif comsar and self.stamps_flag != "NORMAL":
             self.core = "ComSAR"
         
-        # Use direction from self.direction if set (from _process_direction)
-        direction = None
-        if hasattr(self, 'direction') and self.direction:
-            direction = self.direction
-        elif self.project_name.endswith("_DESC"):
-            direction = "DESCENDING"
-        elif self.project_name.endswith("_ASC"):
-            direction = "ASCENDING"
-        else:
-            # Detect if we're in dual direction mode
-            # Check if both DESCENDING and ASCENDING coreg/ifg folders exist
-            data_folder = self.config["project_definition"]["data_folder"]
-            coreg_desc = os.path.join(self.config["project_definition"]["coreg_folder"], "DESCENDING")
-            coreg_asc = os.path.join(self.config["project_definition"]["coreg_folder"], "ASCENDING")
-            has_desc = os.path.exists(coreg_desc) and any(os.listdir(coreg_desc)) if os.path.exists(coreg_desc) else False
-            has_asc = os.path.exists(coreg_asc) and any(os.listdir(coreg_asc)) if os.path.exists(coreg_asc) else False
-            
-            if has_desc and has_asc:
-                # Dual direction mode - determine from config direction setting
-                config_direction = self.config.get("search_parameters", {}).get("direction")
-                if config_direction and "DESCENDING" in config_direction.upper():
-                    direction = "DESCENDING"
-                elif config_direction and "ASCENDING" in config_direction.upper():
-                    direction = "ASCENDING"
-                else:
-                    # Default to DESCENDING for base project when called from dual mode
-                    direction = "DESCENDING"
-            elif has_desc:
-                direction = "DESCENDING"
-            elif has_asc:
-                direction = "ASCENDING"
-            else:
-                direction = "DESCENDING"  # Default fallback
-        
         # Check both locations: stamp_folder directly and stamp_folder/project_result
         search_paths = [stamp_folder]
         if self.project_result:
             search_paths.append(os.path.join(stamp_folder, self.project_result))
         
         # If processing ASCENDING in dual mode, refresh folder list to see DESCENDING's folder
-        if hasattr(self, 'direction') and self.direction == "ASCENDING":
+        if direction == "ASCENDING":
             import time
             time.sleep(0.5)  # Brief delay to ensure filesystem sees DESCENDING's folder
         
@@ -238,7 +232,7 @@ class StaMPSExporter:
         coreg_asc = os.path.join(self.config["project_definition"]["coreg_folder"], "ASCENDING")
         has_desc = os.path.exists(coreg_desc) and any(os.listdir(coreg_desc)) if os.path.exists(coreg_desc) else False
         has_asc = os.path.exists(coreg_asc) and any(os.listdir(coreg_asc)) if os.path.exists(coreg_asc) else False
-        is_dual_mode = has_desc and has_asc and hasattr(self, 'direction') and self.direction
+        is_dual_mode = has_desc and has_asc and direction
         
         if is_dual_mode:
             # In dual mode, check ALL folders with same core type (regardless of date) to find max version
@@ -266,9 +260,9 @@ class StaMPSExporter:
                 new_version = largest_version + 1
                 
                 # Enforce odd for DESCENDING, even for ASCENDING for compatibility with ConfigParser.py scan logic
-                if self.direction == "DESCENDING" and new_version % 2 == 0:
+                if direction == "DESCENDING" and new_version % 2 == 0:
                     new_version += 1
-                elif self.direction == "ASCENDING" and new_version % 2 != 0:
+                elif direction == "ASCENDING" and new_version % 2 != 0:
                     new_version += 1
                     
                 self.main_result_folder = os.path.join(base_path, f"INSAR_{tail[:8]}_{self.core}_v{new_version}")
@@ -302,14 +296,28 @@ class StaMPSExporter:
                                     break
                     
                     if not found_existing:
-                        # No folders exist at all - this is an error case
-                        print(f"-> Error: renew_flag=0 but no existing result folders found for {self.project_name} (date: {tail[:8]}, core: {self.core})")
-                        print(f"->   Please set current_result in config or set renew_flag=1 to create a new folder")
-                        raise ValueError(f"No existing result folders found for {self.project_name} with renew_flag=0")
+                        # Fallback to creating a new folder if none found correctly
+                        print(f"-> Warning: renew_flag=0 but no matching folders found for {tail[:8]}. Falling back to creating a new version.")
+                        self.renew_flag = True
+                        force_restep = True
                 else:
-                    # No folders exist at all - this is an error case
-                    print(f"-> Error: renew_flag=0 but no result folders exist. Please set current_result in config or set renew_flag=1")
-                    raise ValueError(f"No result folders exist for {self.project_name} with renew_flag=0")
+                    # Fallback to creating a new folder
+                    print(f"-> Warning: renew_flag=0 but no result folders exist. Falling back to creating a new version.")
+                    self.renew_flag = True
+                    force_restep = True
+
+            # If we switched to renew_flag=True, recalculate version
+            if self.renew_flag:
+                # Create a new version: largest version + 1
+                new_version = largest_version + 1
+                
+                # Enforce odd for DESCENDING, even for ASCENDING for compatibility with ConfigParser.py scan logic
+                if direction == "DESCENDING" and new_version % 2 == 0:
+                    new_version += 1
+                elif direction == "ASCENDING" and new_version % 2 != 0:
+                    new_version += 1
+                    
+                self.main_result_folder = os.path.join(base_path, f"INSAR_{tail[:8]}_{self.core}_v{new_version}")
         else:
             # Single direction mode: find folders matching our specific prefix (date + core)
             version_numbers = []
@@ -335,9 +343,9 @@ class StaMPSExporter:
                 new_version = largest_version + 1
                 
                 # Enforce odd for DESCENDING, even for ASCENDING for compatibility with ConfigParser.py scan logic
-                if self.direction == "DESCENDING" and new_version % 2 == 0:
+                if direction == "DESCENDING" and new_version % 2 == 0:
                     new_version += 1
-                elif self.direction == "ASCENDING" and new_version % 2 != 0:
+                elif direction == "ASCENDING" and new_version % 2 != 0:
                     new_version += 1
                     
                 self.main_result_folder = os.path.join(base_path, f"INSAR_{tail[:8]}_{self.core}_v{new_version}")
@@ -353,13 +361,26 @@ class StaMPSExporter:
                         self.main_result_folder = existing_path
                         print(f"-> renew_flag=0: Using existing folder: {os.path.basename(self.main_result_folder)}")
                     else:
-                        # No folder found with our prefix - this is an error case
-                        print(f"-> Error: renew_flag=0 but no existing result folder found for {tail[:8]}. Please set current_result in config or set renew_flag=1")
-                        raise ValueError(f"No existing result folder found for {self.project_name} (date: {tail[:8]}) with renew_flag=0")
+                        # Fallback
+                        print(f"-> Warning: renew_flag=0 but no existing result folder found for {tail[:8]}. Falling back to creation.")
+                        self.renew_flag = True
                 else:
-                    # No folders exist at all - this is an error case
-                    print(f"-> Error: renew_flag=0 but no result folders exist. Please set current_result in config or set renew_flag=1")
-                    raise ValueError(f"No result folders exist for {self.project_name} with renew_flag=0")
+                    # Fallback
+                    print(f"-> Warning: renew_flag=0 but no result folders exist. Falling back to creation.")
+                    self.renew_flag = True
+
+            # If we switched to renew_flag=True, recalculate version
+            if self.renew_flag:
+                # Create a new version: largest version + 1
+                new_version = largest_version + 1
+                
+                # Enforce odd for DESCENDING, even for ASCENDING for compatibility with ConfigParser.py scan logic
+                if direction == "DESCENDING" and new_version % 2 == 0:
+                    new_version += 1
+                elif direction == "ASCENDING" and new_version % 2 != 0:
+                    new_version += 1
+                    
+                self.main_result_folder = os.path.join(base_path, f"INSAR_{tail[:8]}_{self.core}_v{new_version}")
         
         # Store direction for later use (for reading direction-specific coreg/ifg folders)
         self.direction = direction
