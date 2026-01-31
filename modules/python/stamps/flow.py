@@ -6255,6 +6255,101 @@ class StaMPSStep:
         
         return ph_smooth
 
+    @staticmethod
+    def _temporal_irls_phase_batch(ph_ts_batch, max_iter=10, tol=1e-3, lambda_reg=1.0, epsilon=1e-6):
+        """
+        Vectorized temporal IRLS smoothing for a batch of PS points (Robust L1-L1 Version).
+        Process points in batches using dense batch solvers for maximum performance.
+        
+        ph_ts_batch: (N, T) array of valid phase time series
+        """
+        import numpy as np
+        from scipy.ndimage import median_filter
+        
+        N, T = ph_ts_batch.shape
+        if T < 3:
+            return ph_ts_batch
+            
+        # Ensure float64 for numerical stability in the solver
+        y = ph_ts_batch.astype(np.float64)
+        
+        # Initial smoothing with median filter (vectorized across points)
+        # size=(1, 5) means we smooth over only the second dimension (time)
+        ph_smooth = median_filter(y, size=(1, 5), mode='mirror')
+        
+        # Scale lambda by data magnitude (std is fast for batch processing)
+        # We use a robust-ish scaling factor
+        data_scale = np.std(y, axis=1, keepdims=True)
+        lambda_scaled = lambda_reg * np.clip(data_scale, 1e-6, None)
+        
+        # D2 difference operator applied to current ph_smooth for initial diff2
+        diff2 = ph_smooth[:, 0:-2] - 2*ph_smooth[:, 1:-1] + ph_smooth[:, 2:]
+        
+        for iteration in range(max_iter):
+            ph_smooth_old = ph_smooth.copy()
+            
+            # 1. Update Regularization weights: w_reg = 1 / (|D2 * x| + eps)
+            weights_reg = 1.0 / (np.abs(diff2) + epsilon)
+            
+            # 2. Update Data weights: w_data = 1 / (|x - y| + eps) for robust fit
+            residuals = np.abs(ph_smooth - y)
+            weights_data = 1.0 / (residuals + epsilon)
+            weights_data = np.clip(weights_data, 1e-6, 1e6)
+            
+            # 3. Build Batch System: A * x = b
+            # A is (N, T, T) dense matrix. T is small (usually < 200), so dense solve is efficient.
+            A = np.zeros((N, T, T), dtype=np.float64)
+            
+            # Data Fidelity part (diagonal matrix)
+            for t in range(T):
+                A[:, t, t] = weights_data[:, t]
+                
+            # Regularization part (D2.T @ W_reg @ D2)
+            # This matrix is pentadiagonal, we construct it directly for speed
+            l_reg = lambda_scaled * weights_reg # (N, T-2)
+            
+            for t in range(T-2):
+                w = l_reg[:, t]
+                # Diagonal entries affected by w*(x_t - 2*x_{t+1} + x_{t+2})^2
+                A[:, t, t] += w
+                A[:, t+1, t+1] += 4*w
+                A[:, t+2, t+2] += w
+                
+                # First off-diagonals
+                A[:, t, t+1] -= 2*w
+                A[:, t+1, t] -= 2*w
+                A[:, t+1, t+2] -= 2*w
+                A[:, t+2, t+1] -= 2*w
+                
+                # Second off-diagonals
+                A[:, t, t+2] += w
+                A[:, t+2, t] += w
+                
+            # RHS: b = W_data * y
+            b = weights_data * y
+            
+            # Add small regularization to diagonal for numeric stability
+            for t in range(T):
+                A[:, t, t] += 1e-10
+                
+            # 4. Solve the batch of systems
+            try:
+                # np.linalg.solve is highly optimized and handles batches (N, T, T) correctly
+                ph_smooth = np.linalg.solve(A, b)
+            except np.linalg.LinAlgError:
+                # Fallback or break if matrix is singular (unlikely with regularization)
+                break
+                
+            # Compute new diff2 for next iteration
+            diff2 = ph_smooth[:, 0:-2] - 2*ph_smooth[:, 1:-1] + ph_smooth[:, 2:]
+            
+            # Convergence check (vectorized max relative change)
+            max_diff = np.max(np.abs(ph_smooth - ph_smooth_old))
+            if max_diff < tol:
+                break
+                
+        return ph_smooth.astype(np.float32)
+
     def _uw_irls(self, options={}):
         """
         Integration method for IRLS unwrapping in StaMPS flow.
@@ -6700,62 +6795,60 @@ class StaMPSStep:
         temporal_irls_tol = options.get('temporal_irls_tol', 5e-3)  # Relaxed for faster convergence (was 1e-3)
         temporal_irls_parallel = options.get('temporal_irls_parallel', True)  # Enable parallel processing by default
         
-        print("         -> Applying temporal smoothing...")
+        print("         -> Applying temporal smoothing (Vectorized)...")
         
-        # Prepare data for parallel processing
-        ps_indices_to_process = []
-        for ps_idx in range(n_ps):
-            ph_ts = ph_uw_all[ps_idx, :]
-            valid = ph_ts != 0.0
-            if np.sum(valid) >= 3:
-                ps_indices_to_process.append(ps_idx)
-        
+        # Vectorized identification of points to process
+        valid_mask = (ph_uw_all != 0.0)
+        valid_counts = np.sum(valid_mask, axis=1)
+        ps_indices_to_process = np.where(valid_counts >= 3)[0]
         smoothed_count = len(ps_indices_to_process)
         
         if smoothed_count > 0:
-            # Use parallel processing for speed
-            if temporal_irls_parallel and smoothed_count > 50:  # Lower threshold for parallelization
-                # Use more workers for better parallelization
-                n_workers = min(multiprocessing.cpu_count(), 16, max(2, smoothed_count // 50))
-                print(f"            -> Processing {smoothed_count} PS points in parallel ({n_workers} workers)...")
+            # Group points by unique valid_mask to process in batches
+            # Usually in StaMPS, most PS points share the same mask
+            masks_to_process = valid_mask[ps_indices_to_process]
+            unique_masks, inverse_indices = np.unique(masks_to_process, axis=0, return_inverse=True)
+            
+            print(f"            -> Applied temporal smoothing to {smoothed_count} PS points ({len(unique_masks)} unique mask group(s))")
+            
+            for mask_idx, mask in enumerate(unique_masks):
+                group_indices = ps_indices_to_process[inverse_indices == mask_idx]
+                n_group = len(group_indices)
+                valid_cols = np.where(mask)[0]
+                T_valid = len(valid_cols)
                 
-                # Use ThreadPoolExecutor (avoids pickling issues with class methods)
-                # For CPU-bound tasks, threads work well here due to GIL release in NumPy/SciPy operations
-                def process_single_ps(ps_idx):
-                    ph_ts = ph_uw_all[ps_idx, :]
-                    valid = ph_ts != 0.0
-                    ph_smooth = StaMPSStep._temporal_irls_phase(
-                        ph_ts, valid,
+                if T_valid < 3:
+                    continue
+                
+                # Extract data for this group
+                data_group = ph_uw_all[group_indices[:, None], valid_cols]
+                
+                # Process in large chunks to leverage dense BLAS/LAPACK performance
+                # Block size of 5000 is a good trade-off between performance and memory usage
+                chunk_size = 5000
+                
+                desc = f"               Processing Group {mask_idx+1}/{len(unique_masks)}"
+                pbar = tqdm(total=n_group, desc=desc, leave=False) if n_group > chunk_size else None
+                
+                for start_idx in range(0, n_group, chunk_size):
+                    end_idx = min(start_idx + chunk_size, n_group)
+                    chunk = data_group[start_idx:end_idx]
+                    actual_indices = group_indices[start_idx:end_idx]
+                    
+                    # Call vectorized batch smoother
+                    smoothed_chunk = StaMPSStep._temporal_irls_phase_batch(
+                        chunk,
                         max_iter=temporal_irls_max_iter,
                         tol=temporal_irls_tol,
                         lambda_reg=temporal_irls_lambda
                     )
-                    return ps_idx, ph_smooth
+                    
+                    # Update back to original array
+                    ph_uw_all[actual_indices[:, None], valid_cols] = smoothed_chunk
+                    
+                    if pbar: pbar.update(end_idx - start_idx)
                 
-                # Process in batches to reduce overhead
-                batch_size = max(100, smoothed_count // (n_workers * 4))
-                results = []
-                with ThreadPoolExecutor(max_workers=n_workers) as executor:
-                    for i in range(0, len(ps_indices_to_process), batch_size):
-                        batch = ps_indices_to_process[i:i+batch_size]
-                        batch_results = list(executor.map(process_single_ps, batch))
-                        results.extend(batch_results)
-                
-                # Update results
-                for ps_idx, ph_smooth in results:
-                    ph_uw_all[ps_idx, :] = ph_smooth
-            else:
-                # Sequential processing (faster for small datasets)
-                for ps_idx in ps_indices_to_process:
-                    ph_ts = ph_uw_all[ps_idx, :]
-                    valid = ph_ts != 0.0
-                    ph_smooth = StaMPSStep._temporal_irls_phase(
-                        ph_ts, valid,
-                        max_iter=temporal_irls_max_iter,
-                        tol=temporal_irls_tol,
-                        lambda_reg=temporal_irls_lambda
-                    )
-                    ph_uw_all[ps_idx, :] = ph_smooth
+                if pbar: pbar.close()
             
             print(f"            -> Applied temporal smoothing to {smoothed_count} PS points (lambda={temporal_irls_lambda}, max_iter={temporal_irls_max_iter})")
         
