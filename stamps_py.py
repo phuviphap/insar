@@ -169,9 +169,9 @@ class StaMPSEXE:
             raw_folder = result_folder_path
         else:
             # Fallback to original logic
-            raw_folder = self.config['processing_parameters']['current_result'].replace('process', 'raw')
+            raw_folder = os.path.join(self.current_result_base, 'raw')
 
-        master_date = os.path.basename(self.config['processing_parameters']['current_result'].replace('/process', '')).split('_')[1]
+        master_date = os.path.basename(self.current_result_base).split('_')[1]
         with open(os.path.join(raw_folder, f'rslc/{master_date}.rslc.par'), 'r') as file:
             for line in file.readlines():
                 line = line.strip().split('\t')
