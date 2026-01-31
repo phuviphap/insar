@@ -2249,8 +2249,11 @@ class StaMPSEXE:
                     shp_filename = os.path.join(output_folder, f"{main_folder_name}_{identity}.shp")
                     vector_filename = os.path.join(output_folder, f"{main_folder_name}_{identity}_vector.csv")
                     
-                    # Skip export if _vector.csv already exists
-
+                    # Skip export if _vector.csv already exists and RENEW is False
+                    if os.path.exists(vector_filename) and not getattr(self, 'RENEW', 0):
+                        print(f"   -> Export files for {identity} already exist, skipping...")
+                        self.csv_files.append(csv_filename)
+                        continue
                     
                     print(f"   -> Exporting CSV for {identity}...")
                     self.csv_files.append(csv_filename)

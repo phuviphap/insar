@@ -58,29 +58,29 @@ if __name__ == "__main__":
                         stamps_flag=stamps_flag, ptype=ptype,
                         stack_size=ministack_size, uni=unified_flag, project_name=project_name).run_stages()
         time.sleep(1)
+    
+    ps_results = None
     if control["stamps_run"]:
         if direction is None:
             # First, process each orbit separately (no 3D decomposition here)
             StaMPSEXE(oobj, f"{project_name}_DESC").run()
             StaMPSEXE(oobj, f"{project_name}_ASC").run()
-            
-            # Then, run the final 3D decomposition and refinement using the base project
-            print("\n>>> Finalizing 3D Decomposition and Refinement <<<")
-            StaMPSEXE(oobj, project_name).run()
         else:
             ps_results = StaMPSEXE(oobj, project_name).run()
-            time.sleep(2)
+        time.sleep(2)
 
     if control["crlink_run"]:
         if direction is None:
-            # DESCENDING
-            if ps_results_desc: # Check if results exist
-                CRLink(ps_results_desc, n_rovers, f"{project_name}_DESC").run()
-
-            # ASCENDING
-            if ps_results_asc: # Check if results exist
-                CRLink(ps_results_asc, n_rovers, f"{project_name}_ASC").run()
-             
+            # Handle list of results from dual orbit mode
+            if isinstance(ps_results, list):
+                for res_path in ps_results:
+                    # Determine orbit tag for naming
+                    if "_DESC" in res_path or "DESC" in res_path.upper():
+                        CRLink(res_path, n_rovers, f"{project_name}_DESC").run()
+                    elif "_ASC" in res_path or "ASC" in res_path.upper():
+                        CRLink(res_path, n_rovers, f"{project_name}_ASC").run()
+                    else:
+                        CRLink(res_path, n_rovers, project_name).run()
         else:
             CRLink(ps_results, n_rovers, project_name).run()
 
