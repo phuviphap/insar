@@ -63,12 +63,9 @@ if __name__ == "__main__":
             time.sleep(1)
         if control["stamps_run"]:
             if direction is None:
-                # First, process each orbit separately (no 3D decomposition here)
-                StaMPSEXE(oobj, f"{project_name}_DESC").run()
-                StaMPSEXE(oobj, f"{project_name}_ASC").run()
-                
-                # Then, run the final 3D decomposition and refinement using the base project
-                print("\n>>> Finalizing 3D Decomposition and Refinement <<<")
+                # Run the final 3D decomposition and refinement using the base project
+                # This will automatically handle processing both orbits if they exist (Dual Orbit Mode)
+                print("\n>>> Running StaMPS Flow (Dual Orbit Mode) <<<")
                 StaMPSEXE(oobj, project_name).run()
             else:
                 ps_results = StaMPSEXE(oobj, project_name).run()
