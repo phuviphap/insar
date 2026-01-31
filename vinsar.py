@@ -61,12 +61,9 @@ if __name__ == "__main__":
     
     ps_results = None
     if control["stamps_run"]:
-        if direction is None:
-            # First, process each orbit separately (no 3D decomposition here)
-            StaMPSEXE(oobj, f"{project_name}_DESC").run()
-            StaMPSEXE(oobj, f"{project_name}_ASC").run()
-        else:
-            ps_results = StaMPSEXE(oobj, project_name).run()
+        # StaMPSEXE.run() intelligently handles single orbit (if direction is set)
+        # or dual orbit combined with 3D decomposition (if direction is None).
+        ps_results = StaMPSEXE(oobj, project_name).run()
         time.sleep(2)
 
     if control["crlink_run"]:
