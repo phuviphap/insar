@@ -495,239 +495,197 @@ class StaMPSEXE:
 
     def extract_seasonal(self, ts_df, min_points=6, season_period_months=3, hampel_window=12, hampel_n_sigma=3, savgol_window=12, savgol_polyorder=2):
         """
-        Faster seasonal extraction:
-        - Precompute sin/cos basis (with configurable period)
-        - Hampel filter for outlier detection
-        - Adaptive Savitzky - Golay smoothing for trend
-        - Seasonal regression only when valid points >= min_points
-        
-        Parameters
-        ----------
-        min_points : int
-            Minimum number of points required for seasonal regression (default: 6)
-        season_period_months : float
-            Seasonal period in months (default: 3)
-        hampel_window : int
-            Window size for Hampel filter (default: 12)
-        hampel_n_sigma : float
-            Number of standard deviations for Hampel filter threshold (default: 3)
-        savgol_window : int
-            Window length for Savitzky-Golay filter (default: 12)
-        savgol_polyorder : int
-            Polynomial order for Savitzky-Golay filter (default: 2)
+        Hyper-fast vectorized seasonal extraction. 
+        Processes all points simultaneously using matrix operations.
         """
         # --- Prepare date/time basis ---
-        # Robustly find date columns starting with D, E, or U followed by 8 digits
         date_cols = [c for c in ts_df.columns if len(c) == 9 and c[0] in ['D', 'E', 'U'] and c[1:].isdigit()]
         if not date_cols:
-            print("   -> Warning: No date columns found (format [DEU]YYYYMMDD)")
             return pd.DataFrame()
             
         dates = pd.to_datetime([c[1:] for c in date_cols], format='%Y%m%d')
         t_months = (dates - dates.min()).days / 30.437
         n_dates = len(dates)
+        n_rows = len(ts_df)
 
-        # Precompute sin/cos basis with configurable period
         sin_basis = np.sin(2 * np.pi * t_months / season_period_months)
         cos_basis = np.cos(2 * np.pi * t_months / season_period_months)
         A = np.vstack((sin_basis, cos_basis)).T  # (n_dates, 2)
 
-        # --- Initialize result containers ---
-        n_rows = len(ts_df)
-        trend_arr = np.full((n_rows, n_dates), np.nan)
-        seasonal_arr = np.zeros((n_rows, n_dates), dtype=float)
-        residual_arr = np.full((n_rows, n_dates), np.nan)
-        codes = ts_df['CODE'].values if 'CODE' in ts_df.columns else [None] * n_rows
+        # Raw data matrix
+        disp_raw = ts_df[date_cols].to_numpy(dtype=float)
+        valid_mask = ~np.isnan(disp_raw)
+        
+        # 1. Vectorized Hampel Filter
+        from scipy.ndimage import median_filter
+        # median_filter size is (rows, cols). We want rolling window along cols (dates).
+        win_size = 2 * hampel_window + 1
+        medians = median_filter(disp_raw, size=(1, win_size), mode='reflect')
+        mads = median_filter(np.abs(disp_raw - medians), size=(1, win_size), mode='reflect')
+        thresholds = hampel_n_sigma * 1.4826 * mads
+        outlier_mask = np.abs(disp_raw - medians) > thresholds
+        
+        disp_hampel = disp_raw.copy()
+        disp_hampel[outlier_mask] = medians[outlier_mask]
+        # Fill remaining NaNs with row medians for SavGol/Regression
+        row_medians = np.nanmedian(disp_hampel, axis=1, keepdims=True)
+        # If a row is all NaNs, use 0
+        row_medians = np.nan_to_num(row_medians, nan=0.0)
+        disp_filled = np.where(np.isnan(disp_hampel), row_medians, disp_hampel)
 
-        # --- Main loop over each time series ---
-        for i, (_, row) in enumerate(ts_df.iterrows()):
-            disp_raw = row[date_cols].values.astype(float)
-            valid = ~np.isnan(disp_raw)
+        # 2. Vectorized Trend (Savitzky-Golay)
+        # savgol_filter supports 2D arrays directly
+        if n_dates >= savgol_window:
+            trend_arr = savgol_filter(disp_filled, savgol_window, savgol_polyorder, axis=1)
+        else:
+            trend_arr = disp_filled # Fallback
+            
+        # 3. Detrend
+        detrended = disp_filled - trend_arr
 
-            if valid.sum() < min_points:
-                # not enough data
-                residual_arr[i, :] = disp_raw
-                continue
+        # 4. Vectorized Harmonic Regression
+        # If masks are different, we can't do a single simple matrix mult easily for all.
+        # However, for most cases, harmonic regression is very fast.
+        # We can optimize by solving C = (A^T A)^-1 A^T Y
+        # For simplicity and robustness with NaNs, we'll use a very fast loop for lsq
+        # but we can vectorize the case where all dates are valid.
+        seasonal_arr = np.zeros((n_rows, n_dates))
+        
+        # Check if we can do full vectorized regression (no NaNs in detrended)
+        row_valid_count = np.sum(valid_mask, axis=1)
+        full_valid_rows = (row_valid_count == n_dates)
+        
+        if np.any(full_valid_rows):
+            Y_full = detrended[full_valid_rows].T # (n_dates, n_full)
+            # A is (n_dates, 2)
+            # coef: (2, n_full)
+            coef_full, _, _, _ = np.linalg.lstsq(A, Y_full, rcond=None)
+            seasonal_arr[full_valid_rows] = (A @ coef_full).T
 
-            # 1. Hampel filter for outlier detection
-            disp_hampel, _ = self._hampel_filter(disp_raw, window_size=hampel_window, n_sigma=hampel_n_sigma)
+        # Process remaining rows (those with NaNs or not enough points)
+        remaining_indices = np.where(~full_valid_rows & (row_valid_count >= min_points))[0]
+        if remaining_indices.size > 0:
+            # We can still vectorize here by grouping by NaN mask if many points share the same mask,
+            # but usually the remaining count is small or regression is fast enough.
+            at_a_inv_at = np.linalg.pinv(A) # pseudo-inverse for general case
+            for idx in remaining_indices:
+                mask = valid_mask[idx]
+                A_v = A[mask]
+                y_v = detrended[idx, mask]
+                # Solve lsq for this row
+                c, _, _, _ = np.linalg.lstsq(A_v, y_v, rcond=None)
+                seasonal_arr[idx] = A @ c
 
-            # 2. Trend using Savitzky-Golay filter
-            trend = self._adaptive_savgol(disp_hampel, window_length=savgol_window, polyorder=savgol_polyorder)
-            trend_arr[i, :] = trend
+        # 5. Residuals
+        residual_arr = disp_raw - trend_arr - seasonal_arr
 
-            # 3. Detrend (use hampel-filtered data)
-            detrended = disp_hampel - trend
-
-            # 4. Harmonic regression (annual)
-            valid_idx = np.where(valid)[0]
-            if len(valid_idx) >= min_points:
-                A_valid = A[valid_idx]
-                y_valid = detrended[valid_idx]
-                coef, _, _, _ = np.linalg.lstsq(A_valid, y_valid, rcond=None)
-                seasonal_arr[i, :] = A @ coef
-            else:
-                seasonal_arr[i, :] = 0.0
-
-            # 5. Residual (use original data, not filtered)
-            residual_arr[i, :] = disp_raw - trend - seasonal_arr[i, :]
-
-        # --- Construct result DataFrame ---
-        out = pd.DataFrame({
-            'CODE': codes,
+        return pd.DataFrame({
+            'CODE': ts_df['CODE'].values if 'CODE' in ts_df.columns else [None]*n_rows,
             'TREND': list(trend_arr),
             'SEASONAL': list(seasonal_arr),
             'RESIDUAL': list(residual_arr)
         })
 
-        return out
-
     def update_ts_auto(self, ts_df, result_df, min_improvement=0.05, residual_threshold=0.4, master_date_str="20240515"):
-        """
-        Ultra-fast version: Auto-updates time-series using trend or trend+seasonal
-        based on RMSE improvement and residual contribution percentage.
-        Adds VLOS re-estimation logic depending on MODEL_USED.
-        """
-
+        """Vectorized auto-update for time-series and VLOS."""
         ts_df = ts_df.copy()
-        # Robustly find date columns starting with D, E, or U followed by 8 digits
         date_cols = [c for c in ts_df.columns if len(c) == 9 and c[0] in ['D', 'E', 'U'] and c[1:].isdigit()]
-        if not date_cols:
-            print("   -> Warning: No date columns found for update_ts_auto")
-            return ts_df
+        if not date_cols: return ts_df
             
         data = ts_df[date_cols].to_numpy(dtype=float)
-
-        # Extract arrays from result_df
         trends = np.vstack(result_df['TREND'].values)
         seasonals = np.vstack(result_df['SEASONAL'].values)
         residuals = np.vstack(result_df['RESIDUAL'].values)
-
         n_rows, n_dates = data.shape
-        model_used = np.empty(n_rows, dtype=object)
-        rmse_raw_arr = np.zeros(n_rows)
-        rmse_trend_arr = np.zeros(n_rows)
-        rmse_trend_seasonal_arr = np.zeros(n_rows)
-        residual_ratio_arr = np.zeros(n_rows)
-        imp_trend_arr = np.zeros(n_rows)
-        imp_trend_seasonal_arr = np.zeros(n_rows)
 
-        # === Phase 1: Update time series based on improvement + residual ratio ===
-        # Ensure zero-referencing: models should start at 0 at the first acquisition date
+        # Zero-referencing models
         dates_dt = pd.to_datetime([c[1:] for c in date_cols], format='%Y%m%d')
-        # Use simple argmin to find the first chronological date
-        master_idx = np.argmin(dates_dt)
-        first_date_str = date_cols[master_idx][1:]
-        print(f"   -> Zero-referencing time-series models at first date: {first_date_str}")
+        m_idx = np.argmin(dates_dt)
         
-        for i in range(n_rows):
-            y = data[i]
-            valid = ~np.isnan(y)
-            if not np.any(valid):
-                model_used[i] = "original"
-                continue
+        yt_z = trends - trends[:, [m_idx]]
+        ys_z = seasonals - seasonals[:, [m_idx]]
+        
+        # --- Fast Vectorized RMSE ---
+        # Instead of looping, compute RMSE for all rows at once
+        # Handle NaNs: use np.nanmean
+        def row_rmse(arr):
+            return np.sqrt(np.nanmean(arr**2, axis=1))
 
-            yt = trends[i]
-            ys = seasonals[i]
-            yr = residuals[i]
+        # RMSE RAW (centered at 0 for comparison)
+        y_centered = data - np.nanmean(data, axis=1, keepdims=True)
+        rmse_raw = row_rmse(y_centered)
+        
+        # RMSE TREND
+        rmse_trend = row_rmse(data - yt_z)
+        
+        # RMSE TREND+SEASONAL
+        rmse_ts = row_rmse(data - (yt_z + ys_z))
+        
+        # RMSE RESIDUAL
+        resid_centered = residuals - np.nanmean(residuals, axis=1, keepdims=True)
+        rmse_resid = row_rmse(resid_centered)
+        
+        # Ratios and Improvements
+        resid_ratio = np.where(rmse_raw > 0, rmse_resid / rmse_raw, np.nan)
+        imp_trend = np.where(rmse_raw > 0, (rmse_raw - rmse_trend) / rmse_raw, 0)
+        imp_ts = np.where(rmse_raw > 0, (rmse_raw - rmse_ts) / rmse_raw, 0)
 
-            # Zero-reference models at master_idx
-            yt_zeroed = yt - yt[master_idx]
-            ys_zeroed = ys - ys[master_idx] if not np.all(ys == 0) else ys
-            
-            y_valid = y[valid]
-            yt_valid = yt_zeroed[valid]
-            ys_valid = ys_zeroed[valid]
-            yr_valid = yr[valid]
-
-            # --- RMSE computation ---
-            y_mean = np.nanmean(y_valid)
-            rmse_raw = np.sqrt(np.nanmean((y_valid - y_mean) ** 2))
-            rmse_trend = np.sqrt(np.nanmean((y_valid - yt_valid) ** 2))
-            rmse_trend_seasonal = np.sqrt(np.nanmean((y_valid - (yt_valid + ys_valid)) ** 2))
-            rmse_residual = np.sqrt(np.nanmean((yr_valid - np.nanmean(yr_valid)) ** 2))
-
-            rmse_raw_arr[i] = rmse_raw
-            rmse_trend_arr[i] = rmse_trend
-            rmse_trend_seasonal_arr[i] = rmse_trend_seasonal
-            residual_ratio = rmse_residual / rmse_raw if rmse_raw > 0 else np.nan
-            residual_ratio_arr[i] = residual_ratio
-
-            # --- Improvement ratios ---
-            imp_trend = (rmse_raw - rmse_trend) / rmse_raw if rmse_raw > 0 else 0
-            imp_trend_seasonal = (rmse_raw - rmse_trend_seasonal) / rmse_raw if rmse_raw > 0 else 0
-            imp_trend_arr[i] = imp_trend
-            imp_trend_seasonal_arr[i] = imp_trend_seasonal
-
-            # --- Decision logic ---
-            if residual_ratio > residual_threshold:
-                model_used[i] = "original"
-            elif imp_trend_seasonal > imp_trend and imp_trend_seasonal > min_improvement:
-                data[i] = yt_zeroed + ys_zeroed
-                model_used[i] = "trend+seasonal"
-            elif imp_trend > min_improvement:
-                data[i] = yt_zeroed
-                model_used[i] = "trend"
-            else:
-                model_used[i] = "original"
-
-        # === Update DataFrame with decision metrics ===
-        ts_df[date_cols] = data
+        # Decision Logic (Vectorized)
+        model_used = np.full(n_rows, "original", dtype=object)
+        
+        # Successively apply conditions
+        # Default is original. 
+        # If imp_trend > min and ratio <= threshold
+        mask_trend = (imp_trend > min_improvement) & (resid_ratio <= residual_threshold)
+        model_used[mask_trend] = "trend"
+        
+        # If imp_ts > imp_trend AND imp_ts > min AND ratio <= threshold
+        mask_ts = (imp_ts > imp_trend) & (imp_ts > min_improvement) & (resid_ratio <= residual_threshold)
+        model_used[mask_ts] = "trend+seasonal"
+        
+        # Update data array based on decisions
+        data_updated = data.copy()
+        data_updated[model_used == "trend"] = yt_z[model_used == "trend"]
+        data_updated[model_used == "trend+seasonal"] = (yt_z + ys_z)[model_used == "trend+seasonal"]
+        
+        ts_df[date_cols] = data_updated
         ts_df["MODEL_USED"] = model_used
-        ts_df["RMSE_RAW"] = rmse_raw_arr
-        ts_df["RMSE_TREND"] = rmse_trend_arr
-        ts_df["RMSE_TREND_SEASONAL"] = rmse_trend_seasonal_arr
-        ts_df["IMP_TREND"] = imp_trend_arr
-        ts_df["IMP_TREND_SEASONAL"] = imp_trend_seasonal_arr
-        ts_df["RESIDUAL_RATIO"] = residual_ratio_arr
+        ts_df["RMSE_RAW"] = rmse_raw
+        ts_df["RMSE_TREND"] = rmse_trend
+        ts_df["RMSE_TREND_SEASONAL"] = rmse_ts
+        ts_df["IMP_TREND"] = imp_trend
+        ts_df["IMP_TREND_SEASONAL"] = imp_ts
+        ts_df["RESIDUAL_RATIO"] = resid_ratio
 
-        # === Phase 2: Re-estimate VLOS (based on MODEL_USED) ===
+        # Phase 2: VLOS Re-estimation (Vectorized)
         master_date = pd.to_datetime(master_date_str)
-        col_dates = [pd.to_datetime(c[1:], errors="coerce") for c in date_cols]
-        valid_idx = [i for i, dt in enumerate(col_dates) if pd.notnull(dt)]
-        valid_d_cols = [date_cols[i] for i in valid_idx]
-        col_dates = [col_dates[i] for i in valid_idx]
-
-        delta_days = np.array([(dt - master_date).days for dt in col_dates])
-        delta_years = delta_days / 365.25
-        G = np.column_stack([delta_years, np.ones_like(delta_years)])  # (n_dates, 2)
-        y_array = ts_df[valid_d_cols].to_numpy()
-
-        vlos_estimates = []
-        intercept_estimates = []
-
-        existing_vlos = ts_df["vlos_lsq"] if "vlos_lsq" in ts_df.columns else pd.Series([np.nan] * len(ts_df))
-        existing_intercept = ts_df["vlos_lsq_intercept"] if "vlos_lsq_intercept" in ts_df.columns else pd.Series([np.nan] * len(ts_df))
-
-        for i, row in enumerate(y_array):
-            mdl = model_used[i].lower() if model_used[i] is not None else "original"
-            if mdl == "original":
-                vlos_estimates.append(existing_vlos.iloc[i])
-                intercept_estimates.append(existing_intercept.iloc[i])
-            else:
-                mask = ~np.isnan(row)
-                if np.sum(mask) >= 2:
-                    G_valid = G[mask]
-                    y_valid = row[mask]
-                    coef, _, _, _ = np.linalg.lstsq(G_valid, y_valid, rcond=None)
-                    vlos_estimates.append(coef[0])
-                    intercept_estimates.append(coef[1])
-                else:
-                    vlos_estimates.append(np.nan)
-                    intercept_estimates.append(np.nan)
-
-        ts_df["vlos_lsq"] = vlos_estimates
-        ts_df["vlos_lsq_intercept"] = intercept_estimates
-        # Save RAW VLOS and Update VLOS
-        if "VLOS" in ts_df.columns:
-            ts_df["VLOS_RAW"] = ts_df["VLOS"]
-
-        ts_df["VLOS"] = np.where(
-            ts_df["MODEL_USED"].astype(str).str.lower() == "original",
-            ts_df.get("VLOS_RAW", ts_df.get("VLOS", ts_df["vlos_lsq"])), 
-            ts_df["vlos_lsq"]
-        )
-
+        delta_years = (dates_dt - master_date).days / 365.25
+        G = np.column_stack([delta_years, np.ones_like(delta_years)]) # (T, 2)
+        
+        vlos_est = np.full(n_rows, np.nan)
+        intercept_est = np.full(n_rows, np.nan)
+        
+        # Points where we use the model
+        refined_mask = (model_used != "original")
+        if np.any(refined_mask):
+            Y_ref = data_updated[refined_mask].T # (T, N_ref)
+            # Solve G * C = Y -> C = (G^T G)^-1 G^T Y
+            # Since G is the same for all points, we can solve all at once
+            coefs, _, _, _ = np.linalg.lstsq(G, Y_ref, rcond=None)
+            vlos_est[refined_mask] = coefs[0]
+            intercept_est[refined_mask] = coefs[1]
+            
+        # For 'original' points, keep existing if available
+        if "vlos_lsq" in ts_df.columns:
+            vlos_est[~refined_mask] = ts_df.loc[~refined_mask, "vlos_lsq"]
+            
+        ts_df["vlos_lsq"] = vlos_est
+        ts_df["vlos_lsq_intercept"] = intercept_est
+        if "VLOS" in ts_df.columns: ts_df["VLOS_RAW"] = ts_df["VLOS"]
+        
+        # Update primary VLOS
+        ts_df["VLOS"] = np.where(refined_mask, vlos_est, ts_df.get("VLOS_RAW", vlos_est))
+        
         return ts_df
 
     def compute_trend_from_result(self, df, result_df):
@@ -1406,81 +1364,81 @@ class StaMPSEXE:
         return time_cols, time_years, time_map
     
     def _extract_scalar_from_vector(self, series, index=0):
-        """Extract scalar value from vector column (handles both list/tuple and string formats)."""
-        result = []
-        for val in series:
-            if isinstance(val, (list, tuple)) and len(val) > index:
-                result.append(float(val[index]))
-            elif isinstance(val, str) and val.startswith('['):
-                try:
-                    import ast
-                    parsed = ast.literal_eval(val)
-                    if isinstance(parsed, (list, tuple)) and len(parsed) > index:
-                        result.append(float(parsed[index]))
-                    else:
-                        result.append(float(val) if not np.isnan(float(val)) else np.nan)
-                except:
-                    try:
-                        result.append(float(val))
-                    except:
-                        result.append(np.nan)
+        """Ultra-fast vectorized extraction of scalar value from vector column."""
+        if series.empty: return np.array([])
+        
+        # Check if first element is already a list/tuple
+        first = series.iloc[0]
+        if isinstance(first, (list, tuple, np.ndarray)):
+            # Fast numpy indexing (using a loop over rows but no parsing)
+            # Actually, np.vstack/np.array can be used
+            try:
+                # If they are all the same length, this is very fast
+                return np.array(series.tolist())[:, index]
+            except:
+                # Fallback for ragged or other issues
+                return np.array([float(v[index]) if isinstance(v, (list, tuple, np.ndarray)) and len(v) > index else np.nan for v in series])
+        
+        # If it's a string format like "[1.2, 3.4]"
+        if isinstance(first, str) and first.startswith('['):
+            # Optimized parsing: strip [] and split by comma
+            # This is much faster than ast.literal_eval for simple numeric lists
+            temp = series.str.strip('[]').str.split(',', expand=True)
+            if temp.shape[1] > index:
+                return temp[index].astype(float).values
             else:
-                try:
-                    result.append(float(val))
-                except:
-                    result.append(np.nan)
-        return np.array(result)
-    
+                return np.full(len(series), np.nan)
+        
+        # Fallback: just convert to float
+        return pd.to_numeric(series, errors='coerce').values
+
     def _compute_ps_residuals(self, df, time_years, verbose=True):
-        """Fast, vectorized computation of PS residuals."""
+        """Fast, fully vectorized computation of PS residuals."""
         if verbose:
-            print("=" * 80)
-            print("FAST residual computation (vectorized)")
-            print("=" * 80)
+            print("   -> Computing PS residuals (Vectorized)...")
         
         time_years = np.asarray(time_years, dtype=float)
         static_cols = ['CODE', 'LON', 'LAT', 'VLOS', 'INC', 'HEIGHT', 'COHERENCE']
-        time_cols = [c for c in df.columns if c.startswith('D')]
+        time_cols = sorted([c for c in df.columns if c.startswith('D') and len(c) == 9])
         
         if len(time_cols) != len(time_years):
-            raise ValueError("time_years length mismatch")
-        
+            # Try to match the time_years to the columns if possible
+            if len(time_cols) > 0:
+                print(f"   -> Warning: time_years mismatch ({len(time_years)} vs {len(time_cols)})")
+            
         D = df[time_cols].to_numpy(dtype=float)
-        # Extract scalar VLOS (first element if vector, otherwise use as-is)
-        V = self._extract_scalar_from_vector(df['VLOS'], index=0)[:, None]
-        t = time_years[None, :]
+        # Extract scalar VLOS using our fast helper
+        V = self._extract_scalar_from_vector(df['VLOS'], index=0)[:, np.newaxis]
+        t = time_years[np.newaxis, :]
         
         N, T = D.shape
+        if T < 2: return df[static_cols].copy() # Not enough data
         
-        t_mean = t.mean()
-        d_mean = D.mean(axis=1)
-        denom = ((t - t_mean) ** 2).sum()
-        slope = ((t - t_mean) * (D - d_mean[:, None])).sum(axis=1) / denom
-        intercept = d_mean - slope * t_mean
+        t_mean = np.mean(t)
+        d_mean = np.nanmean(D, axis=1, keepdims=True)
+        denom = np.sum((t - t_mean) ** 2)
         
-        D_model = V * t + intercept[:, None]
+        # Vectorized slope/intercept
+        slope = np.nansum((t - t_mean) * (D - d_mean), axis=1) / denom
+        intercept = d_mean.flatten() - slope * t_mean
+        
+        D_model = V * t + intercept[:, np.newaxis]
         E = D - D_model
         
-        ss_tot = ((D - d_mean[:, None]) ** 2).sum(axis=1)
-        ss_res = ((D - (slope[:, None] * t + intercept[:, None])) ** 2).sum(axis=1)
-        r_squared = 1.0 - ss_res / ss_tot
+        # Stats
+        ss_res = np.nansum((D - (slope[:, np.newaxis] * t + intercept[:, np.newaxis])) ** 2, axis=1)
         velocity_std_err = np.sqrt(ss_res / (T - 2) / denom)
-        mean_residual_mag = np.mean(np.abs(E), axis=1)
+        mean_residual_mag = np.nanmean(np.abs(E), axis=1)
         
         result = df[static_cols].copy()
         result['REGRESSED_INTERCEPT_b'] = intercept
-        # Store scalar VLOS (extract first element if vector)
-        vlos_scalar = self._extract_scalar_from_vector(df['VLOS'], index=0)
-        result['VLOS_USED_FOR_EPSILON'] = vlos_scalar
-        result['R_SQUARED_OF_FIT'] = r_squared
+        result['VLOS_USED_FOR_EPSILON'] = V.flatten()
         result['VELOCITY_STD_ERR'] = velocity_std_err
         result['MEAN_RESIDUAL_MAG'] = mean_residual_mag
         
-        for i, col in enumerate(time_cols):
-            result['E' + col[1:]] = E[:, i]
-        
-        if verbose:
-            print(f"✅ Processed {N} PS points × {T} epochs (vectorized)")
+        # Add residual columns EYYYYMMDD
+        e_data = pd.DataFrame(E, columns=['E' + col[1:] for col in time_cols], index=df.index)
+        result = pd.concat([result, e_data], axis=1)
         
         return result
     
@@ -1576,86 +1534,67 @@ class StaMPSEXE:
         return df_incidence
     
     def _fast_interpolate(self, src_x, src_y, src_v, target_x, target_y, max_distance_km=5.0, power=2):
-        """Interpolate values from source grid to target grid.
-        
-        Uses:
-        - Linear interpolation (Delaunay triangulation) for points inside convex hull
-        - Inverse Distance Weighting (IDW) for edge points with distance threshold
-        - Points beyond threshold remain NaN (excluded from decomposition)
-        
-        Parameters
-        ----------
-        src_x, src_y : array-like
-            Source grid coordinates (longitude, latitude)
-        src_v : array-like
-            Source values to interpolate
-        target_x, target_y : array-like
-            Target grid coordinates
-        max_distance_km : float, optional
-            Maximum distance (in km) for IDW interpolation at edges. Default: 5.0 km
-        power : float, optional
-            Power parameter for IDW (higher = more weight to closer points). Default: 2
-        
-        Returns
-        -------
-        result : ndarray
-            Interpolated values on target grid
-        n_nans : int
-            Number of points that remain NaN (beyond threshold)
         """
-        points_src = list(zip(src_x, src_y))
-        
-        # Step 1: Linear interpolation (high accuracy inside convex hull)
-        lin_interp = LinearNDInterpolator(points_src, src_v)
-        result = lin_interp(target_x, target_y)
-        
-        # Step 2: Handle edge points (NaNs) with IDW
-        nan_mask = np.isnan(result)
-        n_nans_before = np.sum(nan_mask)
-        
-        if n_nans_before > 0:
-            # Convert lat/lon to approximate km for distance calculation
-            # 1 degree lat ≈ 111 km, 1 degree lon ≈ 111 km * cos(lat)
-            from scipy.spatial.distance import cdist
+        Hyper-fast vectorized interpolation from source to target points.
+        Supports multi-column src_v (shape N_src, C).
+        """
+        is_multi = (src_v.ndim > 1)
+        if is_multi:
+            res_shape = (len(target_x), src_v.shape[1])
+            src_v_arr = src_v
+        else:
+            res_shape = (len(target_x),)
+            src_v_arr = src_v[:, np.newaxis]
             
-            # Use approximate km conversion (good enough for distance threshold)
-            # For more accuracy, could use geopy or similar, but this is faster
-            src_coords_km = np.column_stack([
-                src_y * 111.0,  # latitude to km
-                src_x * 111.0 * np.cos(np.radians(np.mean(src_y)))  # longitude to km
+        # Step 1: Linear interpolation
+        # Using LinearNDInterpolator once for all values
+        points_src = np.column_stack([src_x, src_y])
+        lin_interp = LinearNDInterpolator(points_src, src_v_arr)
+        result_mat = lin_interp(target_x, target_y) # (N_target, C)
+        
+        # Step 2: Handle NaNs with KDTree IDW
+        nan_mask = np.isnan(result_mat[:, 0])
+        if nan_mask.any():
+            from scipy.spatial import KDTree
+            
+            mean_y = np.mean(src_y)
+            src_km = np.column_stack([
+                src_y * 111.0, 
+                src_x * 111.0 * np.cos(np.deg2rad(mean_y))
             ])
-            target_coords_km = np.column_stack([
+            target_km = np.column_stack([
                 target_y[nan_mask] * 111.0,
-                target_x[nan_mask] * 111.0 * np.cos(np.radians(np.mean(target_y[nan_mask])))
+                target_x[nan_mask] * 111.0 * np.cos(np.deg2rad(mean_y))
             ])
             
-            # Calculate distances from each NaN point to all source points
-            distances = cdist(target_coords_km, src_coords_km)  # shape: (n_nans, n_src)
+            tree = KDTree(src_km)
+            # Use k=8 nearest neighbors for local IDW
+            dists, indices = tree.query(target_km, k=8, distance_upper_bound=max_distance_km)
             
-            # Apply IDW for points within threshold
-            max_distance_km_val = max_distance_km
-            for i, (tgt_idx, dist_row) in enumerate(zip(np.where(nan_mask)[0], distances)):
-                # Find source points within threshold
-                within_threshold = dist_row < max_distance_km_val
+            nan_indices = np.where(nan_mask)[0]
+            for i, actual_idx in enumerate(nan_indices):
+                d_row = dists[i]
+                idx_row = indices[i]
                 
-                if np.any(within_threshold):
-                    # Get distances and values for points within threshold
-                    valid_distances = dist_row[within_threshold]
-                    valid_values = src_v[within_threshold]
+                mask = d_row < max_distance_km
+                if np.any(mask):
+                    v_d = d_row[mask]
+                    v_idx = idx_row[mask]
                     
-                    # Avoid division by zero (if distance is exactly 0, use that value)
-                    zero_dist_mask = valid_distances < 1e-6
-                    if np.any(zero_dist_mask):
-                        result[tgt_idx] = valid_values[zero_dist_mask][0]
+                    z_mask = v_d < 1e-6
+                    if np.any(z_mask):
+                        result_mat[actual_idx] = src_v_arr[v_idx[np.where(z_mask)[0][0]]]
                     else:
-                        # IDW: weighted average where weight = 1 / distance^power
-                        weights = 1.0 / (valid_distances ** power)
-                        result[tgt_idx] = np.average(valid_values, weights=weights)
-                # else: remains NaN (beyond threshold)
+                        w = 1.0 / (v_d ** power)
+                        w /= np.sum(w)
+                        result_mat[actual_idx] = w @ src_v_arr[v_idx]
         
-        n_nans_after = np.sum(np.isnan(result))
+        n_nans = np.sum(np.isnan(result_mat[:, 0]))
         
-        return result, n_nans_after
+        if is_multi:
+            return result_mat, n_nans
+        else:
+            return result_mat[:, 0], n_nans
     
     def _decompose_vlos_and_displacement(self, df_desc, df_asc, df_out, heading_df_desc, output_path, descending_color_schema=None):
         """Decompose VLOS and displacement into East and Up components."""
@@ -1718,94 +1657,157 @@ class StaMPSEXE:
         print(f"   ✔ Velocity solved for {valid.sum()}/{len(df_desc)} points")
         
         # Displacement decomposition
-        print("\n🧮 Decomposing displacement residuals...")
+        print("\n🧮 Decomposing displacement residuals (Vectorized)...")
         
-        e_cols_desc = [c for c in df_desc.columns if c.startswith("E")]
-        e_cols_asc = [c for c in df_asc.columns if c.startswith("E")]
+        e_cols_desc = sorted([c for c in df_desc.columns if c.startswith("E") and len(c) == 9])
+        e_cols_asc = sorted([c for c in df_asc.columns if c.startswith("E") and len(c) == 9])
         
+        if not e_cols_desc or not e_cols_asc:
+            print("   -> Warning: No displacement columns found for decomposition")
+            return self._finalize_3d_results(df_desc, output_path, descending_color_schema)
+
+        # 1. Align dates: for each DESC date, find nearest ASC date
+        desc_dates = pd.to_datetime([c[1:] for c in e_cols_desc], format='%Y%m%d')
+        asc_dates = pd.to_datetime([c[1:] for c in e_cols_asc], format='%Y%m%d')
+        
+        # Mapping indices
+        asc_idx_map = []
+        for d_date in desc_dates:
+            nearest_idx = np.argmin(np.abs(asc_dates - d_date))
+            asc_idx_map.append(nearest_idx)
+        
+        # 2. Extract and stack raw displacement data
+        u_desc_all = df_desc[e_cols_desc].to_numpy(dtype=float)  # (N_desc, T_desc)
+        asc_cols_aligned = [e_cols_asc[idx] for idx in asc_idx_map]
+        u_asc_aligned = df_asc[asc_cols_aligned].to_numpy(dtype=float) # (N_asc, T_desc)
+        
+        # 3. Vectorized Interpolation
         lon_asc, lat_asc = df_asc["LON"].values, df_asc["LAT"].values
         lon_desc, lat_desc = df_desc["LON"].values, df_desc["LAT"].values
         pts_asc = np.column_stack([lon_asc, lat_asc])
         
-        for col_d in e_cols_desc:
-            date = col_d[1:]
-            col_a = min(e_cols_asc, key=lambda c: abs(
-                pd.to_datetime(c[1:], format='%Y%m%d', errors='coerce') - pd.to_datetime(date, format='%Y%m%d', errors='coerce')
-            ))
+        # Use LinearNDInterpolator on all columns at once
+        # This is much faster as triangulation is only computed once
+        lin = LinearNDInterpolator(pts_asc, u_asc_aligned)
+        u_asc_interp = lin(lon_desc, lat_desc) # (N_desc, T_desc)
+        
+        # Handle NaNs with optimized IDW
+        nan_mask = np.isnan(u_asc_interp)
+        if nan_mask.any():
+            print(f"   -> Filling {nan_mask.sum()} NaNs in interpolated ASC data using IDW...")
+            from scipy.spatial import KDTree
             
-            u_desc = df_desc[col_d].values
-            u_asc = df_asc[col_a].values
+            # Use mean latitude for approximate km scaling
+            mean_lat = np.mean(lat_asc)
+            src_coords_km = np.column_stack([
+                lat_asc * 111.0,
+                lon_asc * 111.0 * np.cos(np.radians(mean_lat))
+            ])
             
-            # Use the same interpolation approach as _fast_interpolate
-            # First try linear interpolation
-            lin = LinearNDInterpolator(pts_asc, u_asc)
-            u_asc_i = lin(lon_desc, lat_desc)
+            # Find points that have NaNs (any date is NaN for a point, or specific cells)
+            # Actually we can do it row-wise or for all NaN entries
+            # To be efficient, we find the unique target points that have at least one NaN
+            nan_rows = np.any(nan_mask, axis=1)
+            target_coords_km = np.column_stack([
+                lat_desc[nan_rows] * 111.0,
+                lon_desc[nan_rows] * 111.0 * np.cos(np.radians(mean_lat))
+            ])
             
-            # Fill edge points with IDW (same approach as _fast_interpolate)
-            nan = np.isnan(u_asc_i)
-            if nan.any():
-                from scipy.spatial.distance import cdist
+            tree = KDTree(src_coords_km)
+            max_dist = 5.0
+            power = 2
+            
+            # Query nearest neighbors within threshold
+            # Using 8 neighbors for IDW is usually enough and much faster
+            dists, indices = tree.query(target_coords_km, k=8, distance_upper_bound=max_dist)
+            
+            # Process each row that has NaNs
+            nan_indices = np.where(nan_rows)[0]
+            for i, target_idx in enumerate(nan_indices):
+                d_row = dists[i]
+                idx_row = indices[i]
                 
-                # Convert to approximate km
-                src_coords_km = np.column_stack([
-                    lat_asc * 111.0,
-                    lon_asc * 111.0 * np.cos(np.radians(np.mean(lat_asc)))
-                ])
-                target_coords_km = np.column_stack([
-                    lat_desc[nan] * 111.0,
-                    lon_desc[nan] * 111.0 * np.cos(np.radians(np.mean(lat_desc[nan])))
-                ])
-                
-                distances = cdist(target_coords_km, src_coords_km)
-                max_distance_km = 5.0
-                power = 2
-                
-                for i, (tgt_idx, dist_row) in enumerate(zip(np.where(nan)[0], distances)):
-                    within_threshold = dist_row < max_distance_km
-                    if np.any(within_threshold):
-                        valid_distances = dist_row[within_threshold]
-                        valid_values = u_asc[within_threshold]
-                        
-                        zero_dist_mask = valid_distances < 1e-6
-                        if np.any(zero_dist_mask):
-                            u_asc_i[tgt_idx] = valid_values[zero_dist_mask][0]
-                        else:
-                            weights = 1.0 / (valid_distances ** power)
-                            u_asc_i[tgt_idx] = np.average(valid_values, weights=weights)
-                # Points beyond threshold remain NaN
+                # Filter out points beyond max_dist (indices == tree.n)
+                mask = d_row < max_dist
+                if np.any(mask):
+                    valid_d = d_row[mask]
+                    valid_idx = idx_row[mask]
+                    
+                    # Weights for IDW
+                    zero_mask = valid_d < 1e-6
+                    if np.any(zero_mask):
+                        # Use nearest point directly
+                        weight = np.zeros_like(valid_d)
+                        weight[np.where(zero_mask)[0][0]] = 1.0
+                    else:
+                        weight = 1.0 / (valid_d ** power)
+                        weight /= np.sum(weight)
+                    
+                    # Values from ASC (all dates at once!)
+                    src_vals = u_asc_aligned[valid_idx] # (K, T_desc)
+                    interp_val = weight @ src_vals # (T_desc,)
+                    
+                    # Fill NaNs only
+                    u_asc_interp[target_idx, nan_mask[target_idx]] = interp_val[nan_mask[target_idx]]
+
+        # 4. Vectorized Decomposition
+        print("   -> Running matrix decomposition for all dates...")
+        # Recast geometry variables to correct shapes for broadcasting
+        # u_asc_interp: (N_desc, T_desc)
+        # u_desc_all: (N_desc, T_desc)
+        # A1_E, A1_U, A2_E, A2_U, w1, w2: (N_desc,)
+        
+        # Reshape broadcasters to (N_desc, 1)
+        B1E = A1_E[:, np.newaxis]; B1U = A1_U[:, np.newaxis]
+        B2E = A2_E[:, np.newaxis]; B2U = A2_U[:, np.newaxis]
+        BW1 = w1[:, np.newaxis]; BW2 = w2[:, np.newaxis]
+        BDET = Det[:, np.newaxis]
+        BM11 = M11[:, np.newaxis]; BM12 = M12[:, np.newaxis]; BM22 = M22[:, np.newaxis]
+        
+        V1d = B1E*BW1*u_asc_interp + B2E*BW2*u_desc_all
+        V2d = B1U*BW1*u_asc_interp + B2U*BW2*u_desc_all
+        
+        DE = np.full_like(u_desc_all, np.nan)
+        DU = np.full_like(u_desc_all, np.nan)
+        DN = np.zeros_like(u_desc_all) # Reserved
+        
+        # Apply solution where Det is valid
+        mask_v = valid # (N_desc,)
+        DE[mask_v] = (BM22[mask_v]*V1d[mask_v] - BM12[mask_v]*V2d[mask_v]) / BDET[mask_v]
+        DU[mask_v] = (-BM12[mask_v]*V1d[mask_v] + BM11[mask_v]*V2d[mask_v]) / BDET[mask_v]
+        
+        # Errors (constant over time for each point)
+        ERRE = np.full(DE.shape[0], np.nan)
+        ERRU = np.full(DU.shape[0], np.nan)
+        ERRE[mask_v] = np.sqrt(M22[mask_v] / Det[mask_v])
+        ERRU[mask_v] = np.sqrt(M11[mask_v] / Det[mask_v])
+        
+        # 5. Pack into vector columns
+        print("   -> Packing results into 3D vectors...")
+        T_desc = u_desc_all.shape[1]
+        N_desc = u_desc_all.shape[0]
+        
+        # d_global = u_desc_all
+        # err_global = s2
+        
+        for t in range(T_desc):
+            date = e_cols_desc[t][1:]
+            # Vector format: [d_global, dE, dN, dU, err_global, errE, errN, errU]
+            # Optimization: Use list comprehension only for the final column creation
+            data_stacked = np.column_stack([
+                u_desc_all[:, t], # global
+                DE[:, t],         # East
+                DN[:, t],         # North
+                DU[:, t],         # Up
+                s2,               # err_global
+                ERRE,             # errE
+                np.full(N_desc, np.nan), # errN
+                ERRU              # errU
+            ])
+            df_desc[f"D{date}"] = data_stacked.tolist()
             
-            # Global value is the DESCENDING value (ASCENDING already interpolated to DESCENDING grid)
-            d_global = u_desc.copy()
-            
-            V1d = A1_E*w1*u_asc_i + A2_E*w2*u_desc
-            V2d = A1_U*w1*u_asc_i + A2_U*w2*u_desc
-            
-            dE = np.full_like(d_global, np.nan)
-            dU = np.full_like(d_global, np.nan)
-            dN = np.full_like(d_global, np.nan)
-            
-            dE[valid] = (M22[valid]*V1d[valid] - M12[valid]*V2d[valid]) / Det[valid]
-            dU[valid] = (-M12[valid]*V1d[valid] + M11[valid]*V2d[valid]) / Det[valid]
-            
-            # Calculate errors for each component from covariance matrix
-            errE = np.full_like(dE, np.nan)
-            errU = np.full_like(dU, np.nan)
-            errN = np.full_like(dE, np.nan)
-            # Error for East component: sqrt(M22 / Det)
-            errE[valid] = np.sqrt(M22[valid] / Det[valid])
-            # Error for Up component: sqrt(M11 / Det)
-            errU[valid] = np.sqrt(M11[valid] / Det[valid])
-            # Error for North component: NaN (not decomposed)
-            # Global error is sigma_residual of DESCENDING
-            err_global = s2.copy()
-            
-            df_desc[f"D{date}"] = [
-                [d_global[i], dE[i], dN[i], dU[i], err_global[i], errE[i], errN[i], errU[i]]
-                for i in range(len(df_desc))
-            ]
-            
-            df_desc.drop(columns=[col_d], inplace=True)
-            print(f"   ✔ {date}: decomposed")
+        df_desc.drop(columns=e_cols_desc, inplace=True)
+        print(f"   ✔ Processed {T_desc} dates for {N_desc} points")
         
         return self._finalize_3d_results(df_desc, output_path, descending_color_schema)
 
@@ -1816,42 +1818,27 @@ class StaMPSEXE:
         df_3d = self._apply_ts_decomposition_to_3d(df_3d, descending_color_schema)
         
         # Final Zero-Referencing Pass: ensure all components (Global, East, Up) start at zero
-        print("\n🧮 Enforcing zero-referencing at first acquisition date...")
+        print("\n🧮 Enforcing zero-referencing (Vectorized)...")
         d_cols = sorted([c for c in df_3d.columns if c.startswith('D') and len(c) == 9], key=lambda x: int(x[1:]))
         if d_cols:
-            first_col = d_cols[0]
-            # Extract first image values
-            first_vals = df_3d[first_col].tolist()
+            n_rows = len(df_3d)
+            n_cols = len(d_cols)
             
-            for col in d_cols:
-                updated_col = []
-                for i, val in enumerate(df_3d[col]):
-                    # val and first_val are vectors: [d_global, dE, dN, dU, err_global, errE, errN, errU]
-                    f_v = first_val = first_vals[i]
-                    
-                    # Handle string-formatted vectors if loading from existing CSV
-                    if isinstance(val, str) and val.startswith('['):
-                        try:
-                            import ast
-                            val = ast.literal_eval(val)
-                        except: pass
-                    if isinstance(f_v, str) and f_v.startswith('['):
-                        try:
-                            import ast
-                            f_v = ast.literal_eval(f_v)
-                        except: pass
-
-                    if isinstance(val, (list, tuple)) and isinstance(f_v, (list, tuple)):
-                        new_val = list(val)
-                        # Zero-reference first 4 components: Global, East, North, Up
-                        for j in range(4):
-                            if not np.isnan(new_val[j]) and not np.isnan(f_v[j]):
-                                new_val[j] -= f_v[j]
-                        updated_col.append(new_val)
-                    else:
-                        updated_col.append(val)
-                df_3d[col] = updated_col
-            print(f"   ✔ All components zero-referenced at {first_col[1:]}")
+            # Stack all D columns into a 3D numpy array (N, T, 8)
+            # This is much faster for zero-referencing than looping
+            data_all = np.array([df_3d[col].tolist() for col in d_cols]) # (T, N, 8)
+            data_all = np.transpose(data_all, (1, 0, 2)) # (N, T, 8)
+            
+            # Zero-reference: Subtract first date values from all dates for each component
+            # components 0-3: Global, East, North, Up
+            first_vals = data_all[:, 0, :4][:, np.newaxis, :] # (N, 1, 4)
+            data_all[:, :, :4] -= first_vals
+            
+            # Put back into DataFrame
+            for i, col in enumerate(d_cols):
+                df_3d[col] = data_all[:, i, :].tolist()
+                
+            print(f"   ✔ All components zero-referenced at {d_cols[0][1:]}")
 
         # Keep only required columns
         required_cols = ['CODE', 'LON', 'LAT', 'HEIGHT', 'COHERENCE', 'INC', 'VLOS', 'VLOS_UPDATED']
@@ -1869,156 +1856,65 @@ class StaMPSEXE:
         
         return df_3d
     
-    def _extract_vector_component(self, series, index):
-        """Extract component from vector column (handles both list/tuple and string formats)."""
-        result = []
-        for val in series:
-            if isinstance(val, (list, tuple)) and len(val) > index:
-                result.append(val[index])
-            elif isinstance(val, str) and val.startswith('['):
-                try:
-                    import ast
-                    parsed = ast.literal_eval(val)
-                    if isinstance(parsed, (list, tuple)) and len(parsed) > index:
-                        result.append(parsed[index])
-                    else:
-                        result.append(np.nan)
-                except:
-                    result.append(np.nan)
-            else:
-                result.append(np.nan)
-        return result
-    
     def _apply_ts_decomposition_to_3d(self, df_3d, descending_color_schema=None):
-        """Apply time-series decomposition to 3D decomposition result and apply color schema.
-        
-        Parameters
-        ----------
-        df_3d : pd.DataFrame
-            3D decomposition result DataFrame
-        descending_color_schema : dict, optional
-            Color schema from descending orbit CSV COLOR column (already computed during export)
-        """
-        # Extract D columns (displacement time series)
-        d_cols = [c for c in df_3d.columns if c.startswith('D') and len(c) == 9]  # DYYYYMMDD format
-        
+        """Apply time-series decomposition to 3D result (East and Up) using vectorized ops."""
+        d_cols = sorted([c for c in df_3d.columns if c.startswith('D') and len(c) == 9], key=lambda x: int(x[1:]))
         if not d_cols:
-            print("   -> Warning: No displacement columns found for time-series decomposition")
             return df_3d
         
-        # Extract East and Up components from vector columns
-        # D columns are vectors: [d_global, dE, dN, dU, err_global, errE, errN, errU]
-        # VLOS is also vector: [vlos_global, vE, vN, vU]
-        east_cols = {}
-        up_cols = {}
+        n_rows = len(df_3d)
+        n_dates = len(d_cols)
         
-        for col in d_cols:
-            # Extract East (index 1) and Up (index 3) components from vector
-            east_vals = self._extract_vector_component(df_3d[col], index=1)  # dE
-            up_vals = self._extract_vector_component(df_3d[col], index=3)     # dU
-            east_cols[f'E{col[1:]}'] = east_vals
-            up_cols[f'U{col[1:]}'] = up_vals
+        # 1. Vectorized extraction of components
+        # (N, T, 8) array
+        data_all = np.array([df_3d[col].tolist() for col in d_cols])
+        data_all = np.transpose(data_all, (1, 0, 2))
         
-        # Create temporary DataFrames for time-series decomposition
-        df_east = df_3d[['CODE', 'LON', 'LAT']].copy()
-        df_up = df_3d[['CODE', 'LON', 'LAT']].copy()
+        # Extract East (1) and Up (3)
+        east_mat = data_all[:, :, 1] # (N, T)
+        up_mat = data_all[:, :, 3]   # (N, T)
         
-        for col_name, values in east_cols.items():
-            df_east[col_name] = values
-        for col_name, values in up_cols.items():
-            df_up[col_name] = values
-        
-        # Apply time-series decomposition to East component
-        print("   -> Extracting seasonal components for East component...")
+        # 2. Refine East
+        print("   -> Refining East component...")
         try:
+            df_east = df_3d[['CODE', 'LON', 'LAT']].copy()
+            e_col_names = [f'E{c[1:]}' for c in d_cols]
+            for i, col_name in enumerate(e_col_names):
+                df_east[col_name] = east_mat[:, i]
+            
             season_df_east = self.extract_seasonal(df_east)
             df_east = self.update_ts_auto(df_east, season_df_east, residual_threshold=0.0, 
-                                         master_date_str=sorted(d_cols, key=lambda x: int(x[1:]))[0][1:9])
+                                         master_date_str=d_cols[0][1:9])
             
-            # Update D columns with decomposed East values
-            for col in d_cols:
-                date = col[1:]
-                east_col = f'E{date}'
-                if east_col in df_east.columns:
-                    # Update the East component (index 1) in the vector
-                    updated_vectors = []
-                    for i, val in enumerate(df_3d[col]):
-                        if isinstance(val, (list, tuple)) and len(val) >= 4:
-                            new_val = list(val)
-                            new_val[1] = df_east[east_col].iloc[i]  # Update dE
-                            updated_vectors.append(new_val)
-                        elif isinstance(val, str) and val.startswith('['):
-                            try:
-                                import ast
-                                parsed = ast.literal_eval(val)
-                                if isinstance(parsed, (list, tuple)) and len(parsed) >= 4:
-                                    new_val = list(parsed)
-                                    new_val[1] = df_east[east_col].iloc[i]
-                                    updated_vectors.append(new_val)
-                                else:
-                                    updated_vectors.append(val)
-                            except:
-                                updated_vectors.append(val)
-                        else:
-                            updated_vectors.append(val)
-                    df_3d[col] = updated_vectors
-            print("   -> ✅ East component time-series decomposition complete")
+            # Update data_all with refined East values
+            data_all[:, :, 1] = df_east[e_col_names].to_numpy()
+            print("   -> ✅ East component refined")
         except Exception as e:
-            print(f"   -> Warning: Could not apply time-series decomposition to East component: {e}")
-        
-        # Apply time-series decomposition to Up component
-        print("   -> Extracting seasonal components for Up component...")
+            print(f"   -> Warning: East refinement failed: {e}")
+            
+        # 3. Refine Up
+        print("   -> Refining Up component...")
         try:
+            df_up = df_3d[['CODE', 'LON', 'LAT']].copy()
+            u_col_names = [f'U{c[1:]}' for c in d_cols]
+            for i, col_name in enumerate(u_col_names):
+                df_up[col_name] = up_mat[:, i]
+                
             season_df_up = self.extract_seasonal(df_up)
             df_up = self.update_ts_auto(df_up, season_df_up, residual_threshold=0.0, 
-                                        master_date_str=sorted(d_cols, key=lambda x: int(x[1:]))[0][1:9])
+                                        master_date_str=d_cols[0][1:9])
             
-            # Update D columns with decomposed Up values
-            for col in d_cols:
-                date = col[1:]
-                up_col = f'U{date}'
-                if up_col in df_up.columns:
-                    # Update the Up component (index 3) in the vector
-                    updated_vectors = []
-                    for i, val in enumerate(df_3d[col]):
-                        if isinstance(val, (list, tuple)) and len(val) >= 4:
-                            new_val = list(val)
-                            new_val[3] = df_up[up_col].iloc[i]  # Update dU
-                            updated_vectors.append(new_val)
-                        elif isinstance(val, str) and val.startswith('['):
-                            try:
-                                import ast
-                                parsed = ast.literal_eval(val)
-                                if isinstance(parsed, (list, tuple)) and len(parsed) >= 4:
-                                    new_val = list(parsed)
-                                    new_val[3] = df_up[up_col].iloc[i]
-                                    updated_vectors.append(new_val)
-                                else:
-                                    updated_vectors.append(val)
-                            except:
-                                updated_vectors.append(val)
-                        else:
-                            updated_vectors.append(val)
-                    df_3d[col] = updated_vectors
-            print("   -> ✅ Up component time-series decomposition complete")
+            # Update data_all with refined Up values
+            data_all[:, :, 3] = df_up[u_col_names].to_numpy()
+            print("   -> ✅ Up component refined")
         except Exception as e:
-            print(f"   -> Warning: Could not apply time-series decomposition to Up component: {e}")
-        
-        # Temporarily disabled: Use descending color schema from COLOR column (already computed during export)
-        # if descending_color_schema is not None:
-        #     # Use the color schema directly from descending result COLOR column
-        #     legend_values = descending_color_schema
-        # else:
-        #     # Fallback: if color schema not found, create a simple default one
-        #     print("   -> Warning: Color schema not found in descending result, using default")
-        #     legend_values = {"legend_settings": [{"upper_threshold": 0, "color": "#000000"}]}
-        #
-        # # Add COLOR column to result
-        # df_3d["COLOR"] = None
-        # df_3d.at[0, "COLOR"] = legend_values
-        
-        print("   ✅ Time-series decomposition (East and Up) complete")
-        
+            print(f"   -> Warning: Up refinement failed: {e}")
+            
+        # 4. Write back to DataFrame
+        print("   -> Updating displacement vectors...")
+        for i, col in enumerate(d_cols):
+            df_3d[col] = data_all[:, i, :].tolist()
+            
         return df_3d
     
     def _run_3d_decomposition(self, desc_folder=None, asc_folder=None):
