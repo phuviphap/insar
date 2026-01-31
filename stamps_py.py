@@ -1824,10 +1824,21 @@ class StaMPSEXE:
             n_rows = len(df_3d)
             n_cols = len(d_cols)
             
-            # Stack all D columns into a 3D numpy array (N, T, 8)
-            # This is much faster for zero-referencing than looping
-            data_all = np.array([df_3d[col].tolist() for col in d_cols]) # (T, N, 8)
-            data_all = np.transpose(data_all, (1, 0, 2)) # (N, T, 8)
+            # Stack all D columns based on type
+            sample_val = df_3d[d_cols[0]].iloc[0]
+            if isinstance(sample_val, str) and sample_val.startswith('['):
+                data_list = []
+                for col in d_cols:
+                    col_mat = df_3d[col].str.strip('[]').str.split(',', expand=True).astype(float).to_numpy()
+                    data_list.append(col_mat)
+                data_all = np.array(data_list)
+            else:
+                data_all = np.array([df_3d[col].tolist() for col in d_cols]) # (T, N, 8)
+                
+            if data_all.ndim == 3:
+                data_all = np.transpose(data_all, (1, 0, 2)) # (N, T, 8)
+            else:
+                raise ValueError(f"Failed to stack displacement for zero-referencing. Got {data_all.ndim}D instead of 3D. Sample: {type(sample_val)}")
             
             # Zero-reference: Subtract first date values from all dates for each component
             # components 0-3: Global, East, North, Up
@@ -1866,9 +1877,25 @@ class StaMPSEXE:
         n_dates = len(d_cols)
         
         # 1. Vectorized extraction of components
-        # (N, T, 8) array
-        data_all = np.array([df_3d[col].tolist() for col in d_cols])
-        data_all = np.transpose(data_all, (1, 0, 2))
+        # We need to ensure that d_cols contain lists/tuples. If they are strings (e.g. from existing CSV), we parse them.
+        sample_val = df_3d[d_cols[0]].iloc[0]
+        if isinstance(sample_val, str) and sample_val.startswith('['):
+            print("   -> Parsing string-formatted vectors (detected existing CSV format)...")
+            data_list = []
+            for col in d_cols:
+                # Fast vectorized parsing of "[val1, val2, ...]" strings
+                col_mat = df_3d[col].str.strip('[]').str.split(',', expand=True).astype(float).to_numpy()
+                data_list.append(col_mat)
+            data_all = np.array(data_list) # (T, N, 8)
+        else:
+            # Already objects (lists/tuples/numpy arrays)
+            data_all = np.array([df_3d[col].tolist() for col in d_cols]) # (T, N, 8)
+            
+        # Reshape to (N, T, 8)
+        if data_all.ndim == 3:
+            data_all = np.transpose(data_all, (1, 0, 2))
+        else:
+            raise ValueError(f"Failed to stack displacement data. Expected 3D array, got {data_all.ndim}D with shape {data_all.shape}. Sample value type: {type(sample_val)}")
         
         # Extract East (1) and Up (3)
         east_mat = data_all[:, :, 1] # (N, T)
