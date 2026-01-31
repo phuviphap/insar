@@ -2354,11 +2354,7 @@ class StaMPSEXE:
                     vector_filename = os.path.join(output_folder, f"{main_folder_name}_{identity}_vector.csv")
                     
                     # Skip export if _vector.csv already exists
-                    if os.path.exists(vector_filename):
-                        print(f"   -> Vector CSV exists: {os.path.basename(vector_filename)}, skipping GIS export for {identity}...")
-                        if os.path.exists(csv_filename):
-                            self.csv_files.append(csv_filename)
-                        continue
+
                     
                     print(f"   -> Exporting CSV for {identity}...")
                     self.csv_files.append(csv_filename)

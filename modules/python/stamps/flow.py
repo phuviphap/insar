@@ -8309,7 +8309,7 @@ class StaMPSStep:
                         # Resume from the saved step, but cap it at end_step
                         self.start_step = min(saved_step, self.end_step)
                         if saved_step > self.end_step:
-                            print(f"   -> {patch_dir}: Found left-off.txt at step {saved_step}, but end_step is {self.end_step}, skipping this run")
+
                             # Don't clear left-off.txt - it will be used for next end_step
                             continue  # Skip this patch for this end_step
                         else:
@@ -8320,14 +8320,12 @@ class StaMPSStep:
                                 if current_subtr_tropo != saved_subtr_tropo:
                                     self.parms.set('subtr_tropo', saved_subtr_tropo)
                                     self.parms.save()
-                            # Only print resume message if resuming from a step > 1
-                            if self.start_step > 1:
-                                print(f"   -> {patch_dir}: Resuming from step {self.start_step}")
+
                     else:
                         self.start_step = 1
                     
                     if self.start_step > self.end_step:
-                        print(f"   -> {patch_dir}: Already completed up to end stage {self.end_step}")
+
                         # Don't clear left-off.txt here - it might be needed for next end_step
                         continue  # Skip this patch for this end_step
                 elif start_step is not None and start_step > 0:
@@ -8499,9 +8497,7 @@ class StaMPSStep:
                             if current_subtr_tropo != saved_subtr_tropo:
                                 self.parms.set('subtr_tropo', saved_subtr_tropo)
                                 self.parms.save()
-                        # Only print resume message if resuming from a step > 1
-                        if self.start_step > 1:
-                            print(f"   -> {self.patch_dir}: Resuming from step {self.start_step}")
+
                 else:
                     # Explicit start_step provided, use it directly (ignore left-off.txt)
                     self.start_step = start_step
@@ -8547,7 +8543,7 @@ class StaMPSStep:
                     if current_subtr_tropo == 'n':
                         # This is step7(n) - don't clear left-off.txt, need to continue with second pass
                         should_clear_left_off = False
-                        print(f"   -> {self.patch_dir}: Step 7 (first pass) completed. Keeping left-off.txt for second pass.")
+
                 
                 if should_clear_left_off:
                     # Clear left-off.txt when processing completes successfully (both passes done)
