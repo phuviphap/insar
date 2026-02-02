@@ -939,14 +939,15 @@ class StaMPSEXE:
         gdf.to_file(temp_shp_path, driver='ESRI Shapefile')
 
         # Snap points to 10m grid while preserving original point count
-        print("   -> Snapping points to 10m grid...")
+        # print("   -> Snapping points to 10m grid...")
         gdf = gpd.read_file(temp_shp_path)  # or create it manually
         gdf = gdf.set_crs(4326)
         if gdf.crs.is_geographic:
             gdf = gdf.to_crs(epsg=32648)
         
         # Snap points to grid - set aggregate_overlaps=False to preserve original count
-        interpolated_data = self.snap_points_to_grid(gdf, pixel_size=10, aggregate_overlaps=False)
+        # interpolated_data = self.snap_points_to_grid(gdf, pixel_size=10, aggregate_overlaps=False)
+        interpolated_data = gdf
         
         # Ensure proper coordinate conversion back to WGS84
         interpolated_data = interpolated_data.to_crs(epsg=4326)
