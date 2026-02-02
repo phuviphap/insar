@@ -208,3 +208,9 @@ modules/snaphu/bin/
 modules/snaphu/bin/LI 
 test/
 web/server/cache/
+
+# Web / Frontend
+**/node_modules/
+**/dist/
+web/.env*
+web/*.log
