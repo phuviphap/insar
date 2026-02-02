@@ -10,6 +10,7 @@ export const updateConfig = (data: any) => api.post('/config', data);
 export const startProcess = () => api.post('/start');
 export const stopProcess = () => api.post('/queue/stop');
 export const getLogs = () => api.get('/logs'); // Global logs
+export const getDashboardStats = () => api.get('/stats/dashboard');
 
 // Queue API
 export const getQueue = (params?: any) => api.get('/queue', { params });

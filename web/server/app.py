@@ -253,6 +253,26 @@ def get_status():
         traceback.print_exc()
         return jsonify({"error": str(e)}), 500
 
+@app.route('/api/stats/dashboard', methods=['GET'])
+def get_dashboard_stats():
+    try:
+        completed_tasks = len([t for t in task_queue if t['status'] == STATUS_COMPLETED])
+        failed_tasks = len([t for t in task_queue if t['status'] == STATUS_FAILED])
+        total_tasks = len(task_queue)
+        project_count = 0
+        if os.path.exists(RESULTS_DIR):
+            for root, _, files in os.walk(RESULTS_DIR):
+                for f in files:
+                    if f.endswith('.csv'):
+                        project_count += 1
+        return jsonify({
+            "tasks": {"total": total_tasks, "completed": completed_tasks, "failed": failed_tasks},
+            "projects_count": project_count,
+            "system": {"cpu": psutil.cpu_percent(), "ram": psutil.virtual_memory().percent}
+        })
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+
 @app.route('/api/queue', methods=['GET'])
 def get_queue():
     try:
@@ -483,9 +503,13 @@ def load_data():
         else:
             df_display = df.copy()
             
+        # Basic Anomaly Detection: Points with high VLOS (> 20mm/yr)
+        anomalies_count = len(df[abs(df['VLOS']) > 20])
+
         return jsonify({
             "points": df_display.to_dict(orient='records'),
-            "total_points": len(df)
+            "total_points": len(df),
+            "anomalies_found": anomalies_count
         })
     except Exception as e:
         import traceback
