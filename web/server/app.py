@@ -483,8 +483,13 @@ def load_data():
         return jsonify({"error": "File not found"}), 404
         
     try:
-        # Optimization: Only load coordinate columns to save memory and bandwidth
-        df = pd.read_csv(file_path, usecols=['LAT', 'LON', 'CODE', 'VLOS'])
+        # Load only necessary metadata + all date columns (DYYYYMMDD)
+        # First read just the header to identify date columns
+        temp_df = pd.read_csv(file_path, nrows=0)
+        date_cols = [c for c in temp_df.columns if str(c).startswith('D')]
+        load_cols = ['LAT', 'LON', 'CODE', 'VLOS'] + date_cols
+        
+        df = pd.read_csv(file_path, usecols=load_cols)
         df['LAT'] = pd.to_numeric(df['LAT'], errors='coerce')
         df['LON'] = pd.to_numeric(df['LON'], errors='coerce')
         df = df.dropna(subset=['LAT', 'LON'])
@@ -495,6 +500,10 @@ def load_data():
             return v
 
         df['VLOS'] = df['VLOS'].apply(clean_vlos_val)
+        
+        # Process date columns to ensure they are numeric
+        for col in date_cols:
+            df[col] = df[col].apply(lambda x: pick_best_val(parse_vector(x), preferred_idx=3)[0])
         
         # Take a subset if extremely large to prevent browser lag (e.g., 100,000 pts)
         MAX_PTS = 100000
