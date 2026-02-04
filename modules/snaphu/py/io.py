@@ -231,21 +231,54 @@ class SNAPHUIO:
         col_maxshort = colcost_stamps[:, 2::4]                   # large cost flag
         col_stats = colcost_stamps[:, 3::4]                      # validity flag
         
-        # Convert to cost arrays using sigsq as base cost
-        # Apply large cost where flagged invalid
-        row_costs = row_sigsq.copy()
-        col_costs = col_sigsq.copy()
+        # Convert to cost arrays using sigsq
+        # StaMPS sigsq is variance (stable points have small sigsq)
+        # In SNAPHU, cost should be high for stable points to prevent jumps.
+        # Cost C proportional to 1/variance.
         
-        # Apply maxshort cost for invalid arcs (where stats flag indicates invalid)
-        # StaMPS uses (-1 - maxshort) for invalid, 1 for valid
-        maxshort_val = 32000  # LARGESHORT equivalent
-        row_invalid = row_stats != 1
-        col_invalid = col_stats != 1
+        maxshort_val = 32000
+        
+        row_raw = row_sigsq.astype(np.float32)
+        col_raw = col_sigsq.astype(np.float32)
+        
+        # Avoid division by zero
+        row_raw[row_raw < 0.001] = 0.001
+        col_raw[col_raw < 0.001] = 0.001
+        
+        # Invert: Higher cost for lower variance
+        # We scale so that a 'typical' low variance maps to a high cost
+        row_costs = (1.0 / row_raw)
+        col_costs = (1.0 / col_raw)
+        
+        # Scale to maxshort
+        if np.max(row_costs) > 0:
+            row_costs = (row_costs / np.max(row_costs) * (maxshort_val - 100))
+        if np.max(col_costs) > 0:
+            col_costs = (col_costs / np.max(col_costs) * (maxshort_val - 100))
+            
+        # Stats Flag Handling (StaMPS: 1 = Valid, else Invalid)
+        # However, some files don't use this flag correctly. 
+        # We'll treat an arc as invalid ONLY if it's explicitly marked bad.
+        # Explicit bad: stats == 0 (if 1s are present elsewhere) or sigsq >= maxshort
+        
+        row_has_stats = np.any(row_stats == 1)
+        col_has_stats = np.any(col_stats == 1)
+        
+        if row_has_stats:
+            row_invalid = (row_stats != 1)
+        else:
+            # Fallback to sigsq or maxshort flag
+            row_invalid = (row_sigsq >= maxshort_val - 1) | (row_maxshort == maxshort_val - 1)
+
+        if col_has_stats:
+            col_invalid = (col_stats != 1)
+        else:
+            col_invalid = (col_sigsq >= maxshort_val - 1) | (col_maxshort == maxshort_val - 1)
         
         row_costs[row_invalid] = maxshort_val
         col_costs[col_invalid] = maxshort_val
         
-        # Ensure minimum cost
+        # Ensure minimum cost for numerical stability
         row_costs[row_costs < 1] = 1
         col_costs[col_costs < 1] = 1
         
@@ -257,9 +290,9 @@ class SNAPHUIO:
         return {
             'row_costs': row_costs,
             'col_costs': col_costs,
-            'row_offset': row_offset,  # Keep offset for potential use
+            'row_offset': row_offset,
             'col_offset': col_offset,
-            'row_stats': row_stats,    # Keep validity flags
+            'row_stats': row_stats,
             'col_stats': col_stats
         }
 

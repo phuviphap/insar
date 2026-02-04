@@ -92,7 +92,11 @@ class CostCalculator:
             return LARGEFLOAT
         
         # Calculate based on correlation and incidence angle
-        dzrhomax = (1.0 - rho) * self.config.lambda_ / (4.0 * np.sin(nominc))
+        sin_inc = np.sin(nominc)
+        if sin_inc < 1e-6:
+            return LARGEFLOAT
+            
+        dzrhomax = (1.0 - rho) * self.config.lambda_ / (4.0 * sin_inc)
         
         return max(dzrhomax, 0.1)  # Minimum value
     

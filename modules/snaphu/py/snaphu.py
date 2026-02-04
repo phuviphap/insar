@@ -14,12 +14,14 @@ from typing import Any, Dict, Optional, Tuple
 
 import numpy as np
 
-from modules.snaphu.py.config import (DEFO, PROGRAMNAME, SMOOTH, TOPO, VERSION,
-                                      SNAPHUConfig)
+from modules.snaphu.py.config import (ALT_LINE_DATA, ALT_SAMPLE_DATA, COMPLEX_DATA,
+                                      DEFO, FLOAT_DATA, PROGRAMNAME, SMOOTH, TOPO, 
+                                      VERSION, SNAPHUConfig, MSTINIT, MCFINIT, IRLSINIT)
 from modules.snaphu.py.cost import CostCalculator
 from modules.snaphu.py.io import SNAPHUIO
 from modules.snaphu.py.solver import NetworkSolver
 from modules.snaphu.py.tiler import SNAPHUTiler
+from modules.snaphu.py.irls_solver import RefinedIRLSSolver
 
 
 class SNAPHU:
@@ -95,11 +97,32 @@ class SNAPHU:
         # Validate input files
         self.io.validate_input_files()
         
-        # Get file dimensions
-        nlines, actual_linelen = self.io.get_file_size(infile)
-        if actual_linelen != linelen:
-            print(f"Warning: Expected linelen {linelen}, got {actual_linelen}")
-            linelen = actual_linelen
+        # Get raw file size to determining dimensions
+        if not os.path.exists(infile):
+             raise FileNotFoundError(f"Input file not found: {infile}")
+        file_size = os.path.getsize(infile)
+        
+        # Determine bytes per pixel logic (matching io.py)
+        bytes_per_pixel = 4
+        if self.config.infileformat in [COMPLEX_DATA, ALT_LINE_DATA, ALT_SAMPLE_DATA]:
+            bytes_per_pixel = 8
+            
+        total_pixels = file_size // bytes_per_pixel
+        
+        # Determine dimensions
+        if linelen is not None and linelen > 0:
+            if total_pixels % linelen == 0:
+                nlines = total_pixels // linelen
+            else:
+                 print(f"Warning: File size implies {total_pixels} pixels, which is not divisible by provided linelen {linelen}")
+                 # Attempt to use provided linelen anyway, nlines will be int (floor)
+                 # This will likely fail in io.py for size mismatch, which is correct behavior for bad input
+                 nlines = total_pixels // linelen
+        else:
+            # Heuristic for square-ish images if no linelen provided
+            linelen = int(np.sqrt(total_pixels))
+            nlines = total_pixels // linelen
+            print(f"Calculated dimensions from file size: {linelen} x {nlines}")
         
         # Check parameters
         self._check_parameters(linelen, nlines)
@@ -147,6 +170,9 @@ class SNAPHU:
         if self.config.ntilerow <= 0 or self.config.ntilecol <= 0:
             raise ValueError(f"Invalid tile dimensions: {self.config.ntilerow}x{self.config.ntilecol}")
         
+        if self.config.initmethod not in [MSTINIT, MCFINIT, IRLSINIT]:
+            raise ValueError(f"Invalid init method: {self.config.initmethod}")
+            
         if self.config.nthreads <= 0:
             raise ValueError(f"Invalid number of threads: {self.config.nthreads}")
     
@@ -186,20 +212,30 @@ class SNAPHU:
                 self.config.magfile, linelen, nlines
             )
         
+        # Prepare cost arrays
+        # If precomputed costs are provided, read them now so they can be passed to tiler or single processor
+        costs = None
+        if self.config.costinfile or (self.config.rowcostfile and self.config.colcostfile):
+             if self.config.verbose:
+                print("Reading precomputed cost arrays...")
+             costs = self.io.read_costs(linelen, nlines)
+             if costs is None:
+                 raise ValueError("Configured to use precomputed costs, but none were read")
+        
         # Check if we need to do tiling
         if self.config.ntilerow > 1 or self.config.ntilecol > 1:
             if self.config.verbose:
                 print("Processing with tiling...")
             
             unwrapped_phase, flows = self.tiler.process_tiles_parallel(
-                magnitude, wrapped_phase, correlation, weights, unwrapped_est
+                magnitude, wrapped_phase, correlation, weights, unwrapped_est, costs=costs
             )
         else:
             if self.config.verbose:
                 print("Processing without tiling...")
             
             unwrapped_phase, flows = self._process_single_tile(
-                magnitude, wrapped_phase, correlation, weights, unwrapped_est
+                magnitude, wrapped_phase, correlation, weights, unwrapped_est, costs=costs
             )
         
         # Write output
@@ -225,19 +261,13 @@ class SNAPHU:
     
     def _process_single_tile(self, magnitude: np.ndarray, wrapped_phase: np.ndarray,
                            correlation: Optional[np.ndarray], weights: Optional[np.ndarray],
-                           unwrapped_est: Optional[np.ndarray]) -> Tuple[np.ndarray, np.ndarray]:
+                           unwrapped_est: Optional[np.ndarray], costs: Optional[Dict] = None) -> Tuple[np.ndarray, np.ndarray]:
         """Process data as a single tile"""
         
         nlines, linelen = magnitude.shape
         
-        # Build or read cost arrays
-        if self.config.costinfile or (self.config.rowcostfile and self.config.colcostfile):
-            if self.config.verbose:
-                print("Reading precomputed cost arrays...")
-            costs = self.io.read_costs(linelen, nlines)
-            if costs is None:
-                raise ValueError("Configured to use precomputed costs, but none were read")
-        else:
+        # Build costs if not provided
+        if costs is None:
             if self.config.verbose:
                 print("Building cost arrays...")
             costs = self.cost_calculator.build_cost_arrays(
@@ -246,13 +276,33 @@ class SNAPHU:
         
         # Store costs for later use in statistics
         self.costs = costs
-        
-        # Optional: write costs to disk if requested
-        if self.config.costoutfile:
-            if self.config.verbose:
-                print("Writing cost arrays to costoutfile...")
-            self.io.write_costs(costs, self.config.costoutfile)
 
+        # Handle IRLS Refined Unwrapping
+        if self.config.initmethod == IRLSINIT:
+             if self.config.verbose:
+                 print("Solving using Refined IRLS algorithm...")
+             
+             # Initialize solver
+             irls_solver = RefinedIRLSSolver()
+             
+             # Support dynamic iterations and target from config if available
+             max_iter = getattr(self.config, 'irls_iter', 30)
+             target_rms = getattr(self.config, 'irls_target_rms', 0.05)
+             
+             unwrapped_phase, rms = irls_solver.solve(
+                 wrapped_phase, 
+                 costs=costs, 
+                 weights=costs, # Pass the costs dict directly as weights
+                 max_iter=max_iter, 
+                 target_rms=target_rms,
+                 mcf_init=True
+             )
+             
+             # IRLS doesn't naturally return MCF flows, but we can return an empty one or a placeholder
+             flows = np.zeros_like(wrapped_phase)
+             return unwrapped_phase, flows
+
+        # Standard Network Flow Solver (MST/MCF)
         # Solve network flow
         if self.config.verbose:
             print("Solving network flow...")

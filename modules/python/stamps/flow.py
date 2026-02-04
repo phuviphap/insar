@@ -4344,22 +4344,16 @@ class StaMPSStep:
         return dph_smooth_series
 
     @staticmethod
-    def process_single_edge_static(args):
-        """Static method for processing a single edge - optimized for parallel processing."""
-        edge_idx, m_minmax, anneal_opts, G, W, dph_space_row, x = args
-        # dph_space_row is already extracted, so just compute angle
-        dph = np.angle(dph_space_row)
-        result = StaMPSStep._uw_sb_smooth_unwrap_static(m_minmax, anneal_opts, G, W, dph, x)
-        return edge_idx, result
-    
-    @staticmethod
-    def process_chunk_static(chunk, m_minmax, anneal_opts, G, W, dph_space, x, chunk_idx):
-        """Static method for processing a chunk of edges sequentially."""
+    def _process_edge_chunk_worker(args):
+        """Worker function for parallel processing of edge chunks."""
+        chunk_indices, m_minmax, anneal_opts, G, W, ph_slice, x = args
         results = []
-        for i in chunk:
-            dph = np.angle(dph_space[i,:])
-            result = StaMPSStep._uw_sb_smooth_unwrap_static(m_minmax, anneal_opts, G, W, dph, x)
-            results.append((i, result))
+        for i, original_idx in enumerate(chunk_indices):
+            # Extract phase from the slice (already extracted for this chunk)
+            dph = np.angle(ph_slice[i, :])
+            # Process using the core simulated annealing routine
+            res = StaMPSStep._uw_sb_smooth_unwrap_static(m_minmax, anneal_opts, G, W, dph, x)
+            results.append((original_idx, res))
         return results
 
     def _gradient_filt(self, ph, n_win):
@@ -4858,16 +4852,27 @@ class StaMPSStep:
                     print(f'   {len(not_small_ix)} edges with high std dev in time (elapsed time={round(time.time()-start_time)}s)')
                     dph_noise[not_small_ix,:] = np.nan
                     
-                else: # 3D
-                    if options['unwrap_method'] == 'IRLS':
-                        pass
-                    else:
-                        uw = sio.loadmat(f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/step6/uw_grid.mat')
+                else: # 3D (including SNAPHU and IRLS_REFINED)
+                    uw = sio.loadmat(f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/step6/uw_grid.mat')
+                    # Use ph_lowpass if available, otherwise fallback to phase itself for noise estimation
+                    if 'ph_lowpass' in uw and uw['ph_lowpass'].size > 0:
                         ph_noise = np.angle(uw['ph'] * np.conj(uw['ph_lowpass']))
-                        del uw
-                        
-                        dph_noise_sf = ph_noise[ui['edgs'][:,2],:] - ph_noise[ui['edgs'][:,1],:]
-                        
+                    else:
+                        ph_noise = np.angle(uw['ph']) # Local phase as fallback
+                    del uw
+                    
+                    dph_noise_sf = ph_noise[ui['edgs'][:,2].astype(int),:] - ph_noise[ui['edgs'][:,1].astype(int),:]
+                    
+                    # Default to skip time-consuming annealing for all standard methods as requested
+                    # This saves significant processing time (hours/days)
+                    methods_to_skip = ['3D', '3D_FULL', 'IRLS', 'IRLS_REFINED', '3D_QUICK']
+                    skip_annealing = self.parms.get('skip_annealing') != 'n' or options['unwrap_method'] in methods_to_skip
+                    
+                    if skip_annealing:
+                        print(f'         -> Skipping Simulated Annealing as requested (speed priority)')
+                        # dph_smooth_series remains zeros or uses basic linear model already computed
+                        # No change to dph_noise, it will be handled directly by spatial solver
+                    else:
                         m_minmax = np.array([-np.pi, np.pi])[np.newaxis,:] * np.array([0.5,0.25,1,0.25,1])[:,np.newaxis]
                         
                         # Set base annealing options
@@ -4904,43 +4909,45 @@ class StaMPSStep:
                             anneal_opts[1] = reduced_runs
                             print(f'         -> Fast mode enabled: Reduced simulated annealing runs from {base_runs} to {reduced_runs} for faster processing')
                         
-                        # Sequential processing: Process edges one by one (no multiprocessing)
-                        print(f'         -> Processing {total_edges} edges sequentially (edge by edge)')
+                        # Parallel processing: Process edges in chunks for better performance
+                        n_cores = self.config.get('computing_resources', {}).get('cpu', os.cpu_count())
+                        n_cores = min(n_cores, os.cpu_count(), 32) # Cap at 32 cores for stability
+                        
+                        print(f'         -> Parallel processing enabled using {n_cores} cores')
+                        
+                        # Split edges into chunks for parallel workers
+                        chunk_size = max(100, total_edges // (n_cores * 15)) 
+                        edge_indices_chunks = [not_small_ix[i:i + chunk_size] for i in range(0, total_edges, chunk_size)]
+                        
+                        tasks_args = []
+                        for chunk in edge_indices_chunks:
+                            tasks_args.append((chunk, m_minmax, anneal_opts, G, W, dph_space[chunk, :], x))
 
-                        completed_edges = 0
-                        checkpoint_counter = 0
-
-                        # Process edges sequentially one by one
-                        with tqdm(total=total_edges, desc="            Processing edges") as pbar:
-                            for edge_idx in not_small_ix:
+                        print(f'         -> Processing {total_edges} edges in {len(edge_indices_chunks)} chunks')
+                        
+                        self.checkpoint_file = f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/step6/uw_unwrap_time.mat'
+                        processed_count = 0
+                        
+                        with ProcessPoolExecutor(max_workers=n_cores) as executor:
+                            futures = [executor.submit(StaMPSStep._process_edge_chunk_worker, arg) for arg in tasks_args]
+                            for future in tqdm(as_completed(futures), total=len(futures), desc="            Processing edges (parallel)"):
                                 try:
-                                    # Extract phase data for this edge
-                                    dph = np.angle(dph_space[edge_idx, :])
+                                    chunk_results = future.result()
+                                    for idx, result in chunk_results:
+                                        dph_smooth_series[:, idx] = result
+                                        processed_count += 1
                                     
-                                    # Process edge using simulated annealing
-                                    edge_result = StaMPSStep._uw_sb_smooth_unwrap_static(m_minmax, anneal_opts, G, W, dph, x)
-                                    
-                                    # Store result
-                                    dph_smooth_series[:, edge_idx] = edge_result
-                                    completed_edges += 1
-                                    checkpoint_counter += 1
-                                    pbar.update(1)
-                                    
-                                    # Save checkpoint every 1000 edges
-                                    if checkpoint_counter >= 1000:
-                                        checkpoint_file = f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/step6/uw_unwrap_time.mat'
-                                        sio.savemat(checkpoint_file,
+                                    if (processed_count // chunk_size) % 10 == 0:
+                                        sio.savemat(self.checkpoint_file,
                                                 {'G': G, 'dph_space': dph_space, 'dph_smooth_series': dph_smooth_series},
                                                 do_compression=True)
-                                        checkpoint_counter = 0
                                 except Exception as e:
-                                    print(f"Error processing edge {edge_idx}: {e}")
-                                    continue
+                                    print(f"\n   -> Warning: A worker chunk failed: {e}")
 
                         print(f'         -> Completed processing {total_edges} edges')
-                                
-                        dph_smooth_ifg = (G @ dph_smooth_series).T
-                        dph_noise = np.angle(dph_space * np.exp(-1j * dph_smooth_ifg))
+                            
+                    dph_smooth_ifg = (G @ dph_smooth_series).T
+                    dph_noise = np.angle(dph_space * np.exp(-1j * dph_smooth_ifg))
                 
             del dph_space
             dph_space_uw = dph_smooth_ifg + dph_noise
@@ -5501,23 +5508,51 @@ class StaMPSStep:
                     # self._writecpx(f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/step6/snaphu.in', ifgw)
                     self._writefloat(f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/step6/snaphu.in', np.angle(ifgw))
 
-                    # Execute SNAPHU with error handling
+                    output_file = f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/step6/snaphu.out'
+                    # Execute SNAPHU or IRLS Refined
                     original_dir = os.getcwd()
                     try:
-                        os.chdir(f'{self.config["project_definition"]["project_folder"]}/modules/snaphu/bin/')
-                        cmdstr = f'snaphu -f {snaphu_config_path} {ncol} > {self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/step6/snaphu.log'
-                        
-                        result = subprocess.run(
-                            cmdstr, 
-                            shell=True, 
-                            capture_output=False, 
-                            text=True,
-                            stdout=subprocess.DEVNULL,
-                            stderr=subprocess.DEVNULL
-                        )
-                        
-                        if result.returncode != 0:
-                            raise RuntimeError(f"SNAPHU failed with return code {result.returncode}: {result.stderr}")
+                        if unwrap_method.upper() == 'IRLS_REFINED':
+                            # Use the new Refined IRLS solver integrated into Python SNAPHU
+                            from modules.snaphu.py.snaphu import SNAPHU
+                            from modules.snaphu.py.config import SNAPHUConfig, IRLSINIT, DEFO, FLOAT_DATA
+                            
+                            print(f"      -> Running Refined IRLS for IFG {i1}")
+                            
+                            irls_config = SNAPHUConfig()
+                            irls_config.initmethod = IRLSINIT
+                            irls_config.costmode = DEFO
+                            irls_config.infileformat = FLOAT_DATA
+                            irls_config.outfileformat = FLOAT_DATA
+                            irls_config.verbose = False # Keep it quiet inside the loop
+                            
+                            # Custom parameters (could be pulled from self.config)
+                            irls_config.irls_iter = 30
+                            irls_config.irls_target_rms = 0.05
+                            
+                            s_engine = SNAPHU(irls_config)
+                            s_engine.unwrap(
+                                infile=f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/step6/snaphu.in',
+                                outfile=output_file,
+                                linelen=ncol,
+                                costinfile=f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/step6/snaphu.costinfile'
+                            )
+                        else:
+                            # Standard binary SNAPHU execution
+                            os.chdir(f'{self.config["project_definition"]["project_folder"]}/modules/snaphu/bin/')
+                            cmdstr = f'snaphu -f {snaphu_config_path} {ncol} > {self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/step6/snaphu.log'
+                            
+                            result = subprocess.run(
+                                cmdstr, 
+                                shell=True, 
+                                capture_output=False, 
+                                text=True,
+                                stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL
+                            )
+                            
+                            if result.returncode != 0:
+                                raise RuntimeError(f"SNAPHU failed with return code {result.returncode}")
                             
                     finally:
                         for file in os.listdir(f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/step6'):
@@ -5526,7 +5561,6 @@ class StaMPSStep:
                         os.chdir(original_dir)
                         time.sleep(1)
                     # Read and process results
-                    output_file = f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/step6/snaphu.out'
                     if not os.path.exists(output_file):
                         raise FileNotFoundError(f"SNAPHU output file not found: {output_file}")
                         
@@ -7099,6 +7133,10 @@ class StaMPSStep:
             # User explicitly chose IRLS - respect their choice regardless of grid size
             options['unwrap_method'] = 'IRLS'
             print(f"      -> Using IRLS unwrapping as specified by user (grid size: {n_rows} x {n_cols})")
+        elif user_method == 'IRLS_REFINED':
+            # User explicitly chose Refined IRLS
+            options['unwrap_method'] = 'IRLS_REFINED'
+            print(f"      -> Using Refined IRLS unwrapping as specified by user (grid size: {n_rows} x {n_cols})")
         elif user_method == 'SNAPHU':
             # User explicitly chose SNAPHU - map it to appropriate method and respect their choice
             if small_baseline_flag != 'y':

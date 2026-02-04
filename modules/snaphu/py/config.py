@@ -73,6 +73,7 @@ SMOOTH = 3
 # Initialization methods
 MSTINIT = 1
 MCFINIT = 2
+IRLSINIT = 3
 
 # File formats
 COMPLEX_DATA = 1
