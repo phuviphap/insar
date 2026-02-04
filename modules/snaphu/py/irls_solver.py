@@ -23,7 +23,6 @@ class RefinedIRLSSolver:
             self.device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
         else:
             self.device = torch.device(device)
-        print(f"RefinedIRLSSolver initialized on {self.device}")
 
     def solve(self, wrapped_phase, costs=None, weights=None, max_iter=30, target_rms=0.05, mcf_init=True):
         """
@@ -40,7 +39,6 @@ class RefinedIRLSSolver:
         
         # 1. Initialization
         if mcf_init:
-            print("Performing Cost-Aware MCF initialization...")
             # Use real costs if available, otherwise uniform
             k_init = self._mcf_initialization(wrapped_phase, costs=costs)
             # Integrate to get initial guess
@@ -49,7 +47,6 @@ class RefinedIRLSSolver:
             init_guess = None
 
         # 2. IRLS Refinement
-        print("Starting IRLS iterations...")
         unwrapped, rms = self._irls_core(
             wrapped_phase, 
             weights=weights, 
@@ -284,9 +281,6 @@ class RefinedIRLSSolver:
                 rz_new = torch.sum(r * z_new)
                 p = z_new + (rz_new / rz) * p
                 rz = rz_new
-
-            if irls_step % 2 == 0:
-                print(f"   IRLS Step {irls_step}: Residual = {rms:.4f}")
 
         # Final centering only if no init_guess was provided, otherwise respect the level
         if init_guess is None:
