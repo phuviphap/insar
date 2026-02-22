@@ -5517,7 +5517,7 @@ class StaMPSStep:
                             from modules.snaphu.py.snaphu import SNAPHU
                             from modules.snaphu.py.config import SNAPHUConfig, IRLSINIT, DEFO, FLOAT_DATA
                             
-                            print(f"      -> Running Refined IRLS for IFG {i1}")
+                            # print(f"      -> Running Refined IRLS for IFG {i1}")
                             
                             irls_config = SNAPHUConfig()
                             irls_config.initmethod = IRLSINIT
@@ -5526,9 +5526,10 @@ class StaMPSStep:
                             irls_config.outfileformat = FLOAT_DATA
                             irls_config.verbose = False # Keep it quiet inside the loop
                             
-                            # Custom parameters (could be pulled from self.config)
-                            irls_config.irls_iter = 30
-                            irls_config.irls_target_rms = 0.05
+                            # Custom parameters (pulled from config)
+                            irls_config.irls_iter = int(self.parms.get('unwrap_irls_iter', 50))
+                            irls_config.irls_target_rms = float(self.parms.get('unwrap_irls_target_rms', 0.01))
+                            irls_config.irls_epsilon = float(self.parms.get('unwrap_irls_epsilon', 0.001))
                             
                             s_engine = SNAPHU(irls_config)
                             s_engine.unwrap(

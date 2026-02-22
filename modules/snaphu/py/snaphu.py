@@ -286,8 +286,9 @@ class SNAPHU:
              irls_solver = RefinedIRLSSolver()
              
              # Support dynamic iterations and target from config if available
-             max_iter = getattr(self.config, 'irls_iter', 30)
-             target_rms = getattr(self.config, 'irls_target_rms', 0.05)
+             max_iter = getattr(self.config, 'irls_iter', 50)
+             target_rms = getattr(self.config, 'irls_target_rms', 0.01)
+             epsilon = getattr(self.config, 'irls_epsilon', 0.001)
              
              unwrapped_phase, rms = irls_solver.solve(
                  wrapped_phase, 
@@ -295,6 +296,7 @@ class SNAPHU:
                  weights=costs, # Pass the costs dict directly as weights
                  max_iter=max_iter, 
                  target_rms=target_rms,
+                 epsilon=epsilon,
                  mcf_init=True
              )
              

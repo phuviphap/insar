@@ -24,7 +24,7 @@ class RefinedIRLSSolver:
         else:
             self.device = torch.device(device)
 
-    def solve(self, wrapped_phase, costs=None, weights=None, max_iter=30, target_rms=0.05, mcf_init=True):
+    def solve(self, wrapped_phase, costs=None, weights=None, max_iter=50, target_rms=0.01, epsilon=0.001, mcf_init=True):
         """
         Solve unwrapping problem.
         Args:
@@ -33,6 +33,7 @@ class RefinedIRLSSolver:
             weights: 2D numpy array (0 to 1), optional node weights for IRLS
             max_iter: Max IRLS iterations
             target_rms: Target RMS residual (stop early if reached)
+            epsilon: Epsilon for IRLS L1 approximation
             mcf_init: Whether to use MCF for initialization (SNAPHU style)
         """
         nrow, ncol = wrapped_phase.shape
@@ -52,7 +53,8 @@ class RefinedIRLSSolver:
             weights=weights, 
             init_guess=init_guess,
             max_iter=max_iter,
-            target_rms=target_rms
+            target_rms=target_rms,
+            epsilon=epsilon
         )
         
         return unwrapped, rms
