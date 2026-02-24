@@ -210,9 +210,10 @@ class StaMPSExporter:
                 # Legacy fallback
                 data_folder = self.config["project_definition"]["data_folder"]
                 master_folder = os.path.join(data_folder, "master", direction)
+                found_master = False
                 if os.path.exists(master_folder):
                     # Find master .dim file in direction-specific folder
-                    found_master = False
+                    # found_master = False # This line is redundant
                     for folder in os.listdir(master_folder):
                         folder_path = os.path.join(master_folder, folder)
                         if os.path.isdir(folder_path):

@@ -1074,21 +1074,31 @@ class MasterSelect:
     def move_slaves(self, exclude=None):
         # raw_data_folder is no longer used - files are already in slaves_folder
         # No need to move files from raw_data_folder
-        if len(os.listdir(self.config["project_definition"]["master_folder"])) >= 2:
-            exclude = os.path.split(exclude)[1][17:25] if ".zip" in exclude else exclude.replace("\\", "/").split("/")[-1]
-            for item in os.listdir(self.config["project_definition"]["master_folder"]):
+        master_folder = self.config["project_definition"]["master_folder"]
+        if not os.path.exists(master_folder):
+            return
+            
+        master_list = os.listdir(master_folder)
+        if len(master_list) >= 2:
+            exclude = os.path.split(exclude)[1][17:25] if ".zip" in str(exclude) else str(exclude).replace("\\", "/").split("/")[-1]
+            for item in master_list:
                 if item != exclude:
-                    src_path = os.path.join(self.config["project_definition"]["master_folder"], item)
+                    src_path = os.path.join(master_folder, item)
                     try:
-                        shutil.move(src_path, self.config["project_definition"]["slaves_folder"])
+                        slaves_folder = self.config["project_definition"]["slaves_folder"]
+                        os.makedirs(slaves_folder, exist_ok=True)
+                        shutil.move(src_path, slaves_folder)
                     except:
                         pass
 
     def move_master(self, src_dir):
+        master_root = self.config["project_definition"]["master_folder"]
+        os.makedirs(master_root, exist_ok=True)
+        
         if not os.path.isdir(src_dir):
             date = os.path.split(src_dir)[1][17:25]
-            dest = os.path.join(self.config["project_definition"]["master_folder"], date)
-            if not date in os.listdir(self.config["project_definition"]["master_folder"]):
+            dest = os.path.join(master_root, date)
+            if not date in os.listdir(master_root):
                 os.makedirs(dest, exist_ok=True)
             # Check if destination already exists
             if os.path.exists(dest):
@@ -1097,11 +1107,11 @@ class MasterSelect:
             shutil.move(src_dir, dest)
         else:
             # For directory moves, check if destination already exists
-            dest = os.path.join(self.config["project_definition"]["master_folder"], os.path.basename(src_dir))
+            dest = os.path.join(master_root, os.path.basename(src_dir))
             if os.path.exists(dest):
                 print(f"-> Warning: Destination {dest} already exists. Skipping move.")
                 return
-            shutil.move(src_dir, self.config["project_definition"]["master_folder"])
+            shutil.move(src_dir, master_root)
         
     def master_to_slave(self, om, cm):
         print(f"Master to slave: {om} -> {cm}")
@@ -1157,8 +1167,17 @@ class MasterSelect:
             print("-> Converting DONE")
         
     def slave_to_master(self, om, cm, master_folder):
-        current_master = os.path.join(self.config["project_definition"]["master_folder"], os.listdir(self.config["project_definition"]["master_folder"])[0])
-        current_master = [os.path.join(current_master, f) for f in os.listdir(current_master) if '.dim' in f]
+        master_root = self.config["project_definition"]["master_folder"]
+        if not os.path.exists(master_root) or not os.listdir(master_root):
+            print("-> No data in master folder. Skipping conversion.")
+            return
+
+        current_master_dir = os.path.join(master_root, os.listdir(master_root)[0])
+        if not os.path.isdir(current_master_dir):
+             print(f"-> {current_master_dir} is not a directory. Skipping.")
+             return
+             
+        current_master = [os.path.join(current_master_dir, f) for f in os.listdir(current_master_dir) if '.dim' in f]
         if current_master:
             current_master = current_master[0]
             
@@ -1203,10 +1222,16 @@ class MasterSelect:
                 shutil.rmtree(current_master.replace(".dim", ".data"))
                 print("-> Converting DONE")
         else:
-            if any(['.zip' in f for f in os.listdir(os.path.join(self.config["project_definition"]["master_folder"], os.listdir(self.config["project_definition"]["master_folder"])[0]))]):
-                print(f"-> Raw data with ZIP detected. Skipping...\n")
+            master_root = self.config["project_definition"]["master_folder"]
+            # Safe listdir check
+            if os.path.exists(master_root) and os.listdir(master_root):
+                first_sub = os.path.join(master_root, os.listdir(master_root)[0])
+                if os.path.isdir(first_sub) and any(['.zip' in f for f in os.listdir(first_sub)]):
+                    print(f"-> Raw data with ZIP detected. Skipping...\n")
+                else:
+                    print(f"-> No data found in {first_sub}. Skipping...\n")
             else:
-                print(f"-> No data found. Skipping...\n")
+                 print(f"-> Master folder {master_root} is empty or missing. Skipping...\n")
 
     def select_master(self):
         # Check if this is a base project name (no _DESC or _ASC suffix)
@@ -1295,7 +1320,11 @@ class MasterSelect:
                     # Fallback if not in DB but we have it as a string
                     selected_master = str(self.identity_master)
             else:
-                selected_master = [f for f in self.all_files if str(self.identity_master) in f][0]
+                matches = [f for f in self.all_files if str(self.identity_master) in f]
+                if not matches:
+                    print(f"-> Error: Identity master {self.identity_master} not found in file list.")
+                    return None
+                selected_master = matches[0]
                 selected_master_path = None # Will be determined below in legacy logic
             
             print(f"Selected MASTER = {selected_master}\n")
@@ -1519,22 +1548,31 @@ class MasterSelect:
                     print("\n")
 
             else:
-                master_subfolders = [folder for folder in os.listdir(self.config["project_definition"]["master_folder"]) if os.path.isdir(os.path.join(self.config["project_definition"]["master_folder"], folder))]
-                empty_master_subfolder = next((sub for sub in master_subfolders if not os.listdir(os.path.join(self.config["project_definition"]["master_folder"], sub))), None)
+                # self.master_files is NOT empty: we already have a master
+                if self.imagery_db:
+                    print("-> Master already set in ImageryDB. Skipping legacy filesystem checks.")
+                else:
+                    master_folder = self.config["project_definition"]["master_folder"]
+                    if os.path.exists(master_folder):
+                        master_subfolders = [folder for folder in os.listdir(master_folder) if os.path.isdir(os.path.join(master_folder, folder))]
+                        empty_master_subfolder = next((sub for sub in master_subfolders if not os.listdir(os.path.join(master_folder, sub))), None)
 
-                if empty_master_subfolder:
-                    try:
-                        print(f"Detected empty master folder: {empty_master_subfolder}, searching for {selected_master}...")
-                        possible_locations = [self.config["project_definition"]["slaves_folder"]]
-                        for loc in possible_locations:
-                            if selected_master in os.listdir(loc):
-                                print(f"Moving {selected_master} from {loc} to master folder {empty_master_subfolder}")
-                                shutil.move(os.path.join(loc, selected_master), os.path.join(self.config["project_definition"]["master_folder"], empty_master_subfolder))
-                                break
-                    except:
-                        print("Selected master data is missing. Check manually")
+                        if empty_master_subfolder:
+                            try:
+                                print(f"Detected empty master folder: {empty_master_subfolder}, searching for {selected_master}...")
+                                possible_locations = [self.config["project_definition"]["slaves_folder"]]
+                                for loc in possible_locations:
+                                    if os.path.exists(loc) and selected_master in os.listdir(loc):
+                                        print(f"Moving {selected_master} from {loc} to master folder {empty_master_subfolder}")
+                                        shutil.move(os.path.join(loc, selected_master), os.path.join(master_folder, empty_master_subfolder))
+                                        break
+                            except:
+                                print("Selected master data is missing. Check manually")
 
-                self.move_slaves(selected_master)
+                    # Legacy move slopes logic if folder exists
+                    if os.path.exists(self.config["project_definition"]["slaves_folder"]):
+                        self.move_slaves(selected_master)
+                    
                 self.modify_master([None, old_master])
                 print("Keeping current MASTER.")
 

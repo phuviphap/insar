@@ -104,7 +104,10 @@ class MasterSplitter:
                     # We have products in DB, so we don't need to split anything new from the missing folder
                     return
             
-            master_folders = sorted(os.listdir(master_folder))
+            if os.path.exists(master_folder):
+                master_folders = sorted(os.listdir(master_folder))
+            else:
+                master_folders = []
             total_folders = len([f for f in master_folders if os.path.isdir(os.path.join(master_folder, f))])
             
             if total_folders > 0:

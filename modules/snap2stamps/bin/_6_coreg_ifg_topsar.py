@@ -383,21 +383,23 @@ class CoregIFG:
                 legacy_master_folder = os.path.join(data_folder, "master", "DESCENDING")  # Fallback
             
             if not master_dim or not os.path.exists(master_dim):
-                for folder in os.listdir(legacy_master_folder):
-                    folder_path = os.path.join(legacy_master_folder, folder)
+                if os.path.exists(legacy_master_folder):
+                    for folder in os.listdir(legacy_master_folder):
+                        folder_path = os.path.join(legacy_master_folder, folder)
+                        if os.path.isdir(folder_path):
+                            for file in os.listdir(folder_path):
+                                if file.endswith('_M.dim'):
+                                    master_dim = os.path.join(folder_path, file)
+                                    break
+                            if master_dim: break
+
+            if os.path.exists(slaves_folder):
+                for folder in os.listdir(slaves_folder):
+                    folder_path = os.path.join(slaves_folder, folder)
                     if os.path.isdir(folder_path):
                         for file in os.listdir(folder_path):
-                            if file.endswith('_M.dim'):
-                                master_dim = os.path.join(folder_path, file)
-                                break
-                        if master_dim: break
-
-            for folder in os.listdir(slaves_folder):
-                folder_path = os.path.join(slaves_folder, folder)
-                if os.path.isdir(folder_path):
-                    for file in os.listdir(folder_path):
-                        if file.endswith('.dim') and not file.endswith('_M.dim'):
-                            sorted_slavesplittedfolder.append(os.path.join(folder_path, file))
+                            if file.endswith('.dim') and not file.endswith('_M.dim'):
+                                sorted_slavesplittedfolder.append(os.path.join(folder_path, file))
         
         if not master_dim or not os.path.exists(master_dim):
             print(f"-> Warning: No master .dim file found. master_path={master_dim}")

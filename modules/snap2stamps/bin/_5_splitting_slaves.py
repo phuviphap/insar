@@ -161,7 +161,10 @@ class SlavesSplitter:
                     # We have products in DB, so we don't need to split anything new from the missing folder
                     return
             
-            slaves_folders = sorted(os.listdir(slaves_folder))
+            if os.path.exists(slaves_folder):
+                slaves_folders = sorted(os.listdir(slaves_folder))
+            else:
+                slaves_folders = []
             total_folders = len([f for f in slaves_folders if os.path.isdir(os.path.join(slaves_folder, f))])
             
             k = 0
