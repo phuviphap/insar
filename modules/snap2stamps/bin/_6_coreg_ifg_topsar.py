@@ -110,11 +110,21 @@ class CoregIFG:
         coreg_folder = self.config["project_definition"]["coreg_folder"]
         ifg_folder = self.config["project_definition"]["ifg_folder"]
         
-        # Check if we have both directions (dual mode)
-        slaves_desc_folder = os.path.join(data_folder, "slaves", "DESCENDING")
-        slaves_asc_folder = os.path.join(data_folder, "slaves", "ASCENDING")
-        has_desc = os.path.exists(slaves_desc_folder) and os.listdir(slaves_desc_folder)
-        has_asc = os.path.exists(slaves_asc_folder) and os.listdir(slaves_asc_folder)
+        # Check if we have both directions (dual mode) - ImageryDB aware
+        if self.imagery_db:
+            # We check if there are products in the DB for each direction
+            # If so, we assume dual mode if both are present
+            from modules.utils.imagery_db import ImageryDB
+            frame = self.config.get("search_parameters", {}).get("frame")
+            products_desc = self.imagery_db.list_ready_products(direction="DESCENDING", frame=frame)
+            products_asc = self.imagery_db.list_ready_products(direction="ASCENDING", frame=frame)
+            has_desc = len(products_desc) > 0
+            has_asc = len(products_asc) > 0
+        else:
+            slaves_desc_folder = os.path.join(data_folder, "slaves", "DESCENDING")
+            slaves_asc_folder = os.path.join(data_folder, "slaves", "ASCENDING")
+            has_desc = os.path.exists(slaves_desc_folder) and os.path.exists(slaves_desc_folder) and os.listdir(slaves_desc_folder)
+            has_asc = os.path.exists(slaves_asc_folder) and os.path.exists(slaves_asc_folder) and os.listdir(slaves_asc_folder)
         
         if has_desc and has_asc:
             # Dual direction mode: create direction-specific subfolders
@@ -317,21 +327,35 @@ class CoregIFG:
         if not burst_detector.ensure_burst_detected():
             print("-> Warning: Could not auto-detect subswath. Attempting to continue with existing config...")
         
-        # Check if we're in dual direction mode
+        # Check if we're in dual direction mode - ImageryDB aware
         data_folder = self.config["project_definition"]["data_folder"]
-        slaves_desc_folder = os.path.join(data_folder, "slaves", "DESCENDING")
-        slaves_asc_folder = os.path.join(data_folder, "slaves", "ASCENDING")
-        has_desc = os.path.exists(slaves_desc_folder) and any(os.listdir(slaves_desc_folder))
-        has_asc = os.path.exists(slaves_asc_folder) and any(os.listdir(slaves_asc_folder))
+        if self.imagery_db:
+            frame = self.config.get("search_parameters", {}).get("frame")
+            products_desc = self.imagery_db.list_ready_products(direction="DESCENDING", frame=frame)
+            products_asc = self.imagery_db.list_ready_products(direction="ASCENDING", frame=frame)
+            has_desc = len(products_desc) > 0
+            has_asc = len(products_asc) > 0
+        else:
+            slaves_desc_folder = os.path.join(data_folder, "slaves", "DESCENDING")
+            slaves_asc_folder = os.path.join(data_folder, "slaves", "ASCENDING")
+            has_desc = os.path.exists(slaves_desc_folder) and any(os.listdir(slaves_desc_folder))
+            has_asc = os.path.exists(slaves_asc_folder) and any(os.listdir(slaves_asc_folder))
         
-        if has_desc and has_asc:
+        if self.dual_direction_mode:
             # Dual direction mode: process both directions separately
             print("-> Dual direction mode detected. Processing DESCENDING and ASCENDING separately...")
-            self._process_direction("DESCENDING", slaves_desc_folder)
-            self._process_direction("ASCENDING", slaves_asc_folder)
+            
+            if has_desc:
+                slaves_desc_folder = os.path.join(data_folder, "slaves", "DESCENDING")
+                self._process_direction("DESCENDING", slaves_desc_folder)
+            if has_asc:
+                slaves_asc_folder = os.path.join(data_folder, "slaves", "ASCENDING")
+                self._process_direction("ASCENDING", slaves_asc_folder)
         else:
             # Single direction mode: process current slaves_folder
             direction = "DESCENDING" if has_desc else "ASCENDING" if has_asc else "DESCENDING"
+            slaves_desc_folder = os.path.join(data_folder, "slaves", "DESCENDING")
+            slaves_asc_folder = os.path.join(data_folder, "slaves", "ASCENDING")
             slaves_folder = slaves_desc_folder if has_desc else slaves_asc_folder if has_asc else self.config["project_definition"]["slaves_folder"]
             self._process_direction(direction, slaves_folder)
     
@@ -353,6 +377,10 @@ class CoregIFG:
         # Ensure master_dim is absolute and exists
         if master_dim and not os.path.isabs(master_dim):
              master_dim = os.path.abspath(os.path.join(project_path, master_dim))
+        
+        # Final directory sanity check before listing
+        os.makedirs(coreg_folder, exist_ok=True)
+        os.makedirs(ifg_folder, exist_ok=True)
 
         sorted_slavesplittedfolder = []
 
@@ -450,7 +478,6 @@ class CoregIFG:
                         if os.path.exists(self.baseline_cache_path):
                             with open(self.baseline_cache_path, "a") as cb_file:
                                 cb_file.write(f"{outputname+'.dim'}\n")
-                                cb_file.close()
                         self.remove_poor_coreg(os.path.join(coreg_folder, outputname+'.dim'))
                         print(f"Slave {outputname}: Poor Interferogram (Bperp = {baseline} m) for PS processing. Skipping...")
                     else:
@@ -522,12 +549,10 @@ class CoregIFG:
                     if os.path.exists(self.baseline_cache_path):
                         with open(self.baseline_cache_path, "r") as cb_file:
                             lines = cb_file.readlines()
-                            cb_file.close()
                         lines.append(f"{outputname+'.dim'}\n")
                         lines = list(set(lines))
                         with open(self.baseline_cache_path, "w") as cb:
                             cb.writelines(lines)
-                            cb.close()
                     self.remove_poor_coreg(os.path.join(coreg_folder, outputname+'.dim'))
                     print(f"Slave {outputname}: Poor Interferogram (Bperp = {baseline} m) for PS processing. Skipping...")
                 else:

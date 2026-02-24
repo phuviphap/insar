@@ -923,6 +923,19 @@ class MasterSelect:
         Check if master data exists and is complete for a given date in either master or slaves folder.
         Returns True if data exists and is complete, False otherwise.
         """
+        # If using ImageryDB, check if product is ready and file exists
+        if self.imagery_db:
+            direction = "DESCENDING"
+            if self.project_name.endswith("_DESC"): direction = "DESCENDING"
+            elif self.project_name.endswith("_ASC"): direction = "ASCENDING"
+            else: direction = self.config.get("search_parameters", {}).get("direction", "DESCENDING")
+            frame = self.config.get("search_parameters", {}).get("frame")
+            
+            prod = self.imagery_db.find_product(project_name=self.imagery_db.project_name, direction=direction, frame=frame, orbit=None, date=date_str)
+            if prod and os.path.exists(prod["dim_path"]):
+                print(f"-> Data found in ImageryDB for {date_str} at {prod['dim_path']}")
+                return True
+
         # Check master folder first
         master_folder = os.path.join(self.config["project_definition"]["master_folder"], date_str)
         if os.path.exists(master_folder):
@@ -1063,8 +1076,10 @@ class MasterSelect:
         preserved_current_result = current_config.get('processing_parameters', {}).get('current_result')
         
         # Update master information
-        current_config['project_definition']['master'] = str(master_info[0]).replace('\\', '/').replace('//', '/')
-        current_config['processing_parameters']['old_master'] = master_info[1][0:8]
+        if master_info[0] is not None:
+            current_config['project_definition']['master'] = str(master_info[0]).replace('\\', '/').replace('//', '/')
+        if master_info[1] is not None:
+            current_config['processing_parameters']['old_master'] = master_info[1][0:8]
         
         # Restore preserved values
         if preserved_max_topo_err is not None:
@@ -1446,15 +1461,15 @@ class MasterSelect:
                     
                     # If using ImageryDB, we need the full path for later
                     if self.imagery_db and selected_master_date:
-                         direction = "DESCENDING"
-                         if self.project_name.endswith("_DESC"): direction = "DESCENDING"
-                         elif self.project_name.endswith("_ASC"): direction = "ASCENDING"
-                         else: direction = self.config.get("search_parameters", {}).get("direction", "DESCENDING")
-                         frame = self.config.get("search_parameters", {}).get("frame")
+                        direction = "DESCENDING"
+                        if self.project_name.endswith("_DESC"): direction = "DESCENDING"
+                        elif self.project_name.endswith("_ASC"): direction = "ASCENDING"
+                        else: direction = self.config.get("search_parameters", {}).get("direction", "DESCENDING")
+                        frame = self.config.get("search_parameters", {}).get("frame")
                          
-                         prod = self.imagery_db.find_product(project_name=self.imagery_db.project_name, direction=direction, frame=frame, orbit=None, date=selected_master_date)
-                         if prod:
-                             selected_master_path = prod["dim_path"]
+                        prod = self.imagery_db.find_product(project_name=self.imagery_db.project_name, direction=direction, frame=frame, orbit=None, date=selected_master_date)
+                        if prod:
+                            selected_master_path = prod["dim_path"]
                 except Exception as e:
                     print(f"-> Warning: S1 optimal master selection failed ({e}), falling back to default selection.")
             
@@ -1504,8 +1519,11 @@ class MasterSelect:
                         self.slave_files = self.get_files_in_directory(self.config["project_definition"]["slaves_folder"])
                         self.all_files = sorted(set(self.raw_files + self.master_files + self.slave_files))
             
-            if not self.master_files:
-                print("No current master, forcing re-selection.")
+            if self.reset_master or not self.master_files:
+                if not self.master_files:
+                    print("No current master, forcing re-selection.")
+                else:
+                    print("Resetting master as requested.")
                 self.no_initial_master = True
                 self.reset_master = True
 
@@ -1600,7 +1618,6 @@ class MasterSelect:
                     if os.path.exists(self.config["project_definition"]["slaves_folder"]):
                         self.move_slaves(selected_master)
                     
-                self.modify_master([None, old_master])
                 print("Keeping current MASTER.")
 
         result = selected_master
