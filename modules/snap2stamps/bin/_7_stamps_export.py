@@ -13,6 +13,7 @@ import numpy as np
 project_path = os.path.abspath(os.path.join(__file__, '../../../..')).replace("/config", "")
 sys.path.append(project_path)
 from config.parser import ConfigParser
+from modules.utils.imagery_db import ImageryDB
 
 class StaMPSExporter:
     def __init__(self, stamps_flag, project_result, renew_flag, to_remove=None, project_name="default"):
@@ -32,6 +33,12 @@ class StaMPSExporter:
         # No longer depend on IW1 from in.json - it's auto-detected from BBOX
         self.IW = self.config["processing_parameters"].get("iw1", "IW1")  # Fallback to IW1 if not set  
             
+        imagery_root = self.config.get("imagery", {}).get("root_folder")
+        base_project = self.project_name
+        if base_project.endswith("_DESC") or base_project.endswith("_ASC"):
+            base_project = base_project.rsplit("_", 1)[0]
+        self.imagery_db = ImageryDB(imagery_root, project_name=base_project) if imagery_root else None
+
         # Remove old runs with provided to_remove
         if to_remove:
             for idx in to_remove:
@@ -172,24 +179,46 @@ class StaMPSExporter:
                 print(f"->   Will try to find existing folder...")
         
         # Get master based on current direction (if set)
-        master_path = self.config["project_definition"]["master"]
+        master_path = self.config["project_definition"].get("master")
+        
+        # Ensure master_path is absolute
+        if master_path and not os.path.isabs(master_path):
+            master_path = os.path.abspath(os.path.join(project_path, master_path))
+
         if direction:
-            # Use direction-specific master
-            data_folder = self.config["project_definition"]["data_folder"]
-            master_folder = os.path.join(data_folder, "master", direction)
-            if os.path.exists(master_folder):
-                # Find master .dim file in direction-specific folder
-                found_master = False
-                for folder in os.listdir(master_folder):
-                    folder_path = os.path.join(master_folder, folder)
-                    if os.path.isdir(folder_path):
-                        for file in os.listdir(folder_path):
-                            if file.endswith('_M.dim'):
-                                master_path = os.path.join(folder_path, file)
-                                found_master = True
+            # Check if we can find a better master_path for this direction via ImageryDB
+            if self.imagery_db:
+                frame = self.config.get("search_parameters", {}).get("frame")
+                # We try to find the master that matches the date in config for this direction
+                current_master_date = os.path.basename(master_path)[:8] if master_path else None
+                
+                if current_master_date:
+                    prod = self.imagery_db.find_product(
+                        project_name=self.imagery_db.project_name,
+                        direction=direction,
+                        frame=frame,
+                        orbit=None,
+                        date=current_master_date
+                    )
+                    if prod:
+                        master_path = prod["dim_path"]
+            else:
+                # Legacy fallback
+                data_folder = self.config["project_definition"]["data_folder"]
+                master_folder = os.path.join(data_folder, "master", direction)
+                if os.path.exists(master_folder):
+                    # Find master .dim file in direction-specific folder
+                    found_master = False
+                    for folder in os.listdir(master_folder):
+                        folder_path = os.path.join(master_folder, folder)
+                        if os.path.isdir(folder_path):
+                            for file in os.listdir(folder_path):
+                                if file.endswith('_M.dim'):
+                                    master_path = os.path.join(folder_path, file)
+                                    found_master = True
+                                    break
+                            if found_master:
                                 break
-                        if found_master:
-                            break
                 if not found_master:
                     print(f"-> Warning: Could not find master .dim file in {master_folder}, using default master")
         

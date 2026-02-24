@@ -139,7 +139,6 @@ class MasterSplitter:
                     continue
                 
                 _, tail = os.path.split(files[0])
-                outputname = tail[17:25] + '_M.dim'
                 
                 # Check if master is already processed
                 if tail[17:25] in os.listdir(master_folder) and len(os.listdir(folder_path)) > 1:
@@ -201,6 +200,8 @@ class MasterSplitter:
                     current_config["processing_parameters"]["last_burst"] = last_burst
                     self.config_parser.update_project_config(current_project_name, current_config)
                     print(f"-> Auto-detected subswath {subswath} from BBOX overlap (bursts {first_burst}-{last_burst})")
+                    # Use auto-detected subswath in master product name: YYYYMMDD_IW*.dim
+                    outputname = f"{tail[17:25]}_{subswath}.dim"
                     graphxml = os.path.join(current_config["project_definition"]["graphs_folder"], 'slave_split_applyorbit.xml')
                     with open(graphxml, 'r') as file:
                         filedata = file.read()
@@ -273,7 +274,7 @@ class MasterSplitter:
                                 date=acq_date,
                                 produced_dim_path=dim_path,
                                 produced_data_path=data_path,
-                                move_files=False,
+                                move_files=True,
                             )
                         except Exception as e:
                             print(f"-> Warning: failed to register master product in imagery DB: {e}")

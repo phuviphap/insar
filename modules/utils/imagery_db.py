@@ -193,6 +193,74 @@ class ImageryDB:
             "status": status,
         }
 
+    def list_ready_products(
+        self,
+        project_name: Optional[str] = None,
+        direction: Optional[str] = None,
+        frame: Optional[int] = None,
+    ) -> list[Dict[str, Any]]:
+        """
+        List all READY products for a given project, direction, and frame.
+        """
+        project_name = project_name or self.project_name or "default"
+        
+        query = """
+            SELECT project_name, direction, frame, orbit,
+                   date, root_path, dim_file, data_file, status
+            FROM imagery_products
+            WHERE project_name = ? AND status = 'READY'
+        """
+        params = [project_name]
+        
+        if direction:
+            query += " AND direction = ?"
+            params.append(direction.upper())
+        if frame is not None:
+            query += " AND frame = ?"
+            params.append(frame)
+            
+        query += " ORDER BY date ASC"
+        
+        conn = self._connect()
+        results = []
+        try:
+            cur = conn.cursor()
+            cur.execute(query, tuple(params))
+            rows = cur.fetchall()
+            for row in rows:
+                (
+                    proj,
+                    dir_val,
+                    frame_val,
+                    orbit_val,
+                    date_val,
+                    root_path,
+                    dim_file,
+                    data_file,
+                    status,
+                ) = row
+                
+                root_path = os.path.abspath(root_path).replace("\\", "/")
+                dim_path = os.path.join(root_path, dim_file).replace("\\", "/")
+                data_path = os.path.join(root_path, data_file).replace("\\", "/")
+                
+                if os.path.exists(dim_path) and os.path.exists(data_path):
+                    results.append({
+                        "project_name": proj,
+                        "direction": dir_val,
+                        "frame": frame_val,
+                        "orbit": orbit_val,
+                        "date": date_val,
+                        "root_path": root_path,
+                        "dim_path": dim_path,
+                        "data_path": data_path,
+                        "status": status,
+                    })
+        finally:
+            conn.close()
+            
+        return results
+
     def _mark_incomplete(
         self,
         project_name: str,

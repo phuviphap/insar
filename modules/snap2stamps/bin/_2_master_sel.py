@@ -16,6 +16,7 @@ project_path = os.path.abspath(os.path.join(__file__, '../../../..')).replace("/
 sys.path.append(project_path)
 from config.parser import ConfigParser
 from modules.utils.single_search_download import Search_Download, Downloader
+from modules.utils.imagery_db import ImageryDB
 
 class MasterSelect:
     def __init__(self, reest_flag, identity_master, subprocess=False, project_name="default"):
@@ -29,16 +30,49 @@ class MasterSelect:
         self.config_parser = ConfigParser(os.path.join(project_path, "config", "config.json"))
         self.config = self.config_parser.get_project_config(self.project_name)
                     
+        imagery_root = self.config.get("imagery", {}).get("root_folder")
+        # Base project name for imagery DB
+        base_project = self.project_name
+        if base_project.endswith("_DESC") or base_project.endswith("_ASC"):
+            base_project = base_project.rsplit("_", 1)[0]
+        self.imagery_db = ImageryDB(imagery_root, project_name=base_project) if imagery_root else None
+
         self.graph2runms = os.path.join(self.config["project_definition"]["graphs_folder"], "toslaves2run.xml")
         self.graph2runsm = os.path.join(self.config["project_definition"]["graphs_folder"], "tomaster2run.xml")
         self.plf = platform.system()
         
         self.completed = open(self.config["cache_files"]["download_cache"], "r").readlines()
 
-        # raw_data_folder is no longer used - files are directly in slaves_folder
+        # Discovery of available scenes via ImageryDB or filesystem fallback
         self.raw_files = []
-        self.master_files = self.get_files_in_directory(self.config["project_definition"]["master_folder"])
-        self.slave_files = self.get_files_in_directory(self.config["project_definition"]["slaves_folder"])
+        self.master_files = []
+        self.slave_files = []
+        
+        # Get frame and direction from config to filter imagery
+        direction = "DESCENDING"
+        if self.project_name.endswith("_DESC"): direction = "DESCENDING"
+        elif self.project_name.endswith("_ASC"): direction = "ASCENDING"
+        else: direction = self.config.get("search_parameters", {}).get("direction", "DESCENDING")
+
+        frame = self.config.get("search_parameters", {}).get("frame")
+
+        if self.imagery_db:
+            products = self.imagery_db.list_ready_products(direction=direction, frame=frame)
+            # Find current master from config
+            current_master_path = self.config["project_definition"].get("master")
+            current_master_date = None
+            if current_master_path:
+                current_master_date = os.path.basename(current_master_path)[:8]
+
+            for p in products:
+                if p["date"] == current_master_date:
+                    self.master_files.append(p["date"])
+                else:
+                    self.slave_files.append(p["date"])
+        else:
+            # Fallback to old structure if imagery DB is not configured
+            self.master_files = self.get_files_in_directory(self.config["project_definition"]["master_folder"])
+            self.slave_files = self.get_files_in_directory(self.config["project_definition"]["slaves_folder"])
         
         self.all_files = sorted(set(self.raw_files + self.master_files + self.slave_files))
         
@@ -787,13 +821,29 @@ class MasterSelect:
         master_root = self.config["project_definition"]["master_folder"]
 
         date_info = []
-        for root in (slaves_root, master_root):
-            if not os.path.exists(root): continue
-            for d in os.listdir(root):
-                if re.match(r"^\d{8}$", d):
-                    dim = self._find_s1_dim_in_folder(os.path.join(root, d))
-                    if dim:
-                        date_info.append((d, datetime.strptime(d, "%Y%m%d").date(), dim))
+
+        if self.imagery_db:
+            # Use ImageryDB for discovery
+            direction = "DESCENDING"
+            if self.project_name.endswith("_DESC"): direction = "DESCENDING"
+            elif self.project_name.endswith("_ASC"): direction = "ASCENDING"
+            else: direction = self.config.get("search_parameters", {}).get("direction", "DESCENDING")
+            frame = self.config.get("search_parameters", {}).get("frame")
+
+            products = self.imagery_db.list_ready_products(direction=direction, frame=frame)
+            for p in products:
+                d_str = p["date"]
+                dim_path = p["dim_path"]
+                date_info.append((d_str, datetime.strptime(d_str, "%Y%m%d").date(), dim_path))
+        else:
+            # Legacy fallback
+            for root in (slaves_root, master_root):
+                if not os.path.exists(root): continue
+                for d in os.listdir(root):
+                    if re.match(r"^\d{8}$", d):
+                        dim = self._find_s1_dim_in_folder(os.path.join(root, d))
+                        if dim:
+                            date_info.append((d, datetime.strptime(d, "%Y%m%d").date(), dim))
 
         date_info = sorted(set(date_info), key=lambda x: x[1])
         if len(date_info) < 2:
@@ -1204,14 +1254,35 @@ class MasterSelect:
             self.graph2runsm = os.path.join(direction_config["project_definition"]["graphs_folder"], "tomaster2run.xml")
         
         if self.identity_master:
-            selected_master = [f for f in self.all_files if str(self.identity_master) in f][0]
+            # Find the full path for the identity_master
+            selected_master_path = None
+            if self.imagery_db:
+                direction = "DESCENDING"
+                if self.project_name.endswith("_DESC"): direction = "DESCENDING"
+                elif self.project_name.endswith("_ASC"): direction = "ASCENDING"
+                else: direction = self.config.get("search_parameters", {}).get("direction", "DESCENDING")
+                frame = self.config.get("search_parameters", {}).get("frame")
+                
+                # identify_master could be a date string or a filename
+                date_str = str(self.identity_master)[:8]
+                prod = self.imagery_db.find_product(project_name=self.imagery_db.project_name, direction=direction, frame=frame, orbit=None, date=date_str)
+                if prod:
+                    selected_master_path = prod["dim_path"]
+                    selected_master = prod["date"] # Use date as label
+                else:
+                    # Fallback if not in DB but we have it as a string
+                    selected_master = str(self.identity_master)
+            else:
+                selected_master = [f for f in self.all_files if str(self.identity_master) in f][0]
+                selected_master_path = None # Will be determined below in legacy logic
+            
             print(f"Selected MASTER = {selected_master}\n")
             
             # Extract date from selected master
             master_date = selected_master[17:25] if len(selected_master) > 25 else selected_master
             
-            # Check if master data exists and is complete
-            if not self.check_master_data_completeness(master_date):
+            # Check if master data exists and is complete (only for legacy or if we need to download)
+            if not self.imagery_db and not self.check_master_data_completeness(master_date):
                 print(f"-> Master data for {master_date} is missing or incomplete")
                 print(f"-> Attempting to download missing data...")
                 
@@ -1228,28 +1299,32 @@ class MasterSelect:
                     self.slave_files = self.get_files_in_directory(self.config["project_definition"]["slaves_folder"])
                     self.all_files = sorted(set(self.raw_files + self.master_files + self.slave_files))
             
-            if self.reset_master:
-                # Handle both filename and date string
-                if len(selected_master) == 8 and selected_master.isdigit():
-                    master_in = "s"  # Date string means it's from slaves folder
+            if self.imagery_db and selected_master_path:
+                print(f"-> Using ImageryDB location: {selected_master_path}")
+                output_name = selected_master_path
+                master_in = "db"
+            else:
+                if self.reset_master:
+                    # Handle both filename and date string
+                    if len(selected_master) == 8 and selected_master.isdigit():
+                        master_in = "s"  # Date string means it's from slaves folder
+                    else:
+                        master_in = "r" if selected_master in self.raw_files else "s" if selected_master in self.slave_files else "m"
                 else:
-                    master_in = "r" if selected_master in self.raw_files else "s" if selected_master in self.slave_files else "m"
-            else:
-                master_in = "m"
-            old_master = self.master_files[0] if self.master_files else self.config["project_definition"]["master"].split("/")[-1] if "/" in self.config["project_definition"]["master"] else self.config["project_definition"]["master"].split("\\")[-1]
+                    master_in = "m"
                 
-            # Determine master folder - use date if it's a date string, otherwise extract from filename
-            if len(selected_master) == 8 and selected_master.isdigit():
-                master_folder = os.path.join(self.config["project_definition"]["master_folder"], selected_master)
-            else:
-                master_folder = os.path.join(self.config["project_definition"]["master_folder"], selected_master[17:25] if master_in=="r" else selected_master)
-            # Determine output name based on whether selected_master is a date string or filename
-            if len(selected_master) == 8 and selected_master.isdigit():
-                # It's a date string, look for existing .dim file or construct path
-                output_name = os.path.join(master_folder, f"{selected_master}_M.dim")
-            else:
-                output_name = f"{master_folder}/{selected_master}_M.dim" if not '.zip' in selected_master else \
-                            master_folder + f"/{selected_master[17:25] if master_in=='r' else selected_master}_M.dim"
+                # Determine master folder - use date if it's a date string, otherwise extract from filename
+                if len(selected_master) == 8 and selected_master.isdigit():
+                    master_folder = os.path.join(self.config["project_definition"]["master_folder"], selected_master)
+                else:
+                    master_folder = os.path.join(self.config["project_definition"]["master_folder"], selected_master[17:25] if master_in=="r" else selected_master)
+                # Determine output name based on whether selected_master is a date string or filename
+                if len(selected_master) == 8 and selected_master.isdigit():
+                    # It's a date string, look for existing .dim file or construct path
+                    output_name = os.path.join(master_folder, f"{selected_master}_M.dim")
+                else:
+                    output_name = f"{master_folder}/{selected_master}_M.dim" if not '.zip' in selected_master else \
+                                master_folder + f"/{selected_master[17:25] if master_in=='r' else selected_master}_M.dim"
 
             # Move master file
             if master_folder == os.path.split(self.config["project_definition"]["master"])[0].split("/")[-1]:
@@ -1353,67 +1428,69 @@ class MasterSelect:
                 self.no_initial_master = True
                 self.reset_master = True
 
-            if self.reset_master:
-                print("Reselecting MASTER...") 
-                
-                # Determine master folder - use date if it's a date string, otherwise extract from filename
-                if len(selected_master) == 8 and selected_master.isdigit():
-                    master_folder = os.path.join(self.config["project_definition"]["master_folder"], selected_master)
+                if self.imagery_db and selected_master_path:
+                    # In DB mode, we don't move or convert. We just update the path.
+                    print(f"-> Updating config master to ImageryDB path: {output_name}")
+                    self.modify_master([output_name, old_master])
                 else:
-                    master_folder = os.path.join(self.config["project_definition"]["master_folder"], selected_master[17:25] if master_in=="r" else selected_master)
-                
-                # Determine output name based on whether selected_master is a date string or filename
-                if len(selected_master) == 8 and selected_master.isdigit():
-                    output_name = os.path.join(master_folder, f"{selected_master}_M.dim")
-                else:
-                    output_name = f"{master_folder}/{selected_master}_M.dim" if not ".zip" in selected_master else \
-                                master_folder + f"/{selected_master[17:25]}_M.dim"
-
-                # Move master file
-                if master_folder == os.path.split(self.config["project_definition"]["master"])[0].split("/")[-1]:
-                    print("-> No MASTER date changes. Skipping reselecting...\n")
-                    sys.exit(0)
-                
-                # Check if master is already in master folder
-                if master_in == "m":
-                    print("-> Selected MASTER is already in /master/ folder. No move needed.")
-                elif master_in == "s":
-                    print("-> New MASTER found in /slaves/")
+                    # Determine master folder - use date if it's a date string, otherwise extract from filename
                     if len(selected_master) == 8 and selected_master.isdigit():
-                        # Check if already exists in master folder before moving
-                        master_dest = os.path.join(self.config["project_definition"]["master_folder"], selected_master)
-                        if not os.path.exists(master_dest):
-                            self.move_master(os.path.join(self.config["project_definition"]["slaves_folder"], selected_master))
-                        else:
-                            print(f"-> Master folder {selected_master} already exists. Skipping move.")
+                        master_folder = os.path.join(self.config["project_definition"]["master_folder"], selected_master)
                     else:
-                        self.move_master(os.path.join(self.config["project_definition"]["slaves_folder"], selected_master))
-                elif master_in == "r":
-                    # raw_data_folder is no longer used - masters should be in slaves_folder
-                    print("-> New MASTER found in slaves folder")
-                    self.move_master(os.path.join(self.config["project_definition"]["slaves_folder"], selected_master))
-                time.sleep(1)
-                
-                # Move slaves
-                self.move_slaves(selected_master)
+                        master_folder = os.path.join(self.config["project_definition"]["master_folder"], selected_master[17:25] if master_in=="r" else selected_master)
+                    
+                    # Determine output name based on whether selected_master is a date string or filename
+                    if len(selected_master) == 8 and selected_master.isdigit():
+                        output_name = os.path.join(master_folder, f"{selected_master}_M.dim")
+                    else:
+                        output_name = f"{master_folder}/{selected_master}_M.dim" if not ".zip" in selected_master else \
+                                    master_folder + f"/{selected_master[17:25]}_M.dim"
 
-                print(f"Moved {selected_master} to {master_folder}")
-                self.modify_master([output_name, old_master])
-                print("New MASTER updated to configuration\n")
-                
-                # Convert master-slave
-                cm = self.config["project_definition"]["master"]
-                om = self.config["processing_parameters"]["old_master"]
-                            
-                print("Converting old-new MASTER...")
-                if '.zip' in selected_master:
-                    print("Raw data detected. Skipping reformatting MASTER file...") 
-                else:
-                    self.slave_to_master(om, cm, master_folder)
+                    # Move master file
+                    if master_folder == os.path.split(self.config["project_definition"]["master"])[0].split("/")[-1]:
+                        print("-> No MASTER date changes. Skipping reselecting...\n")
+                        sys.exit(0)
+                    
+                    # Check if master is already in master folder
+                    if master_in == "m":
+                        print("-> Selected MASTER is already in /master/ folder. No move needed.")
+                    elif master_in == "s":
+                        print("-> New MASTER found in /slaves/")
+                        if len(selected_master) == 8 and selected_master.isdigit():
+                            # Check if already exists in master folder before moving
+                            master_dest = os.path.join(self.config["project_definition"]["master_folder"], selected_master)
+                            if not os.path.exists(master_dest):
+                                self.move_master(os.path.join(self.config["project_definition"]["slaves_folder"], selected_master))
+                            else:
+                                print(f"-> Master folder {selected_master} already exists. Skipping move.")
+                        else:
+                            self.move_master(os.path.join(self.config["project_definition"]["slaves_folder"], selected_master))
+                    elif master_in == "r":
+                        # raw_data_folder is no longer used - masters should be in slaves_folder
+                        print("-> New MASTER found in slaves folder")
+                        self.move_master(os.path.join(self.config["project_definition"]["slaves_folder"], selected_master))
                     time.sleep(1)
-                    self.master_to_slave(om, cm)
-                    time.sleep(1)
-                print("\n")
+                    
+                    # Move slaves
+                    self.move_slaves(selected_master)
+
+                    print(f"Moved {selected_master} to {master_folder}")
+                    self.modify_master([output_name, old_master])
+                    print("New MASTER updated to configuration\n")
+                    
+                    # Convert master-slave
+                    cm = self.config["project_definition"]["master"]
+                    om = self.config["processing_parameters"]["old_master"]
+                                
+                    print("Converting old-new MASTER...")
+                    if '.zip' in selected_master:
+                        print("Raw data detected. Skipping reformatting MASTER file...") 
+                    else:
+                        self.slave_to_master(om, cm, master_folder)
+                        time.sleep(1)
+                        self.master_to_slave(om, cm)
+                        time.sleep(1)
+                    print("\n")
 
             else:
                 master_subfolders = [folder for folder in os.listdir(self.config["project_definition"]["master_folder"]) if os.path.isdir(os.path.join(self.config["project_definition"]["master_folder"], folder))]

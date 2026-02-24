@@ -17,6 +17,7 @@ project_path = os.path.abspath(os.path.join(__file__, '../../../..')).replace("/
 sys.path.append(project_path)
 from config.parser import ConfigParser
 from modules.snap2stamps.bin._3_find_bursts import Burst
+from modules.utils.imagery_db import ImageryDB
 
 warnings.simplefilter("ignore", rasterio.errors.NotGeoreferencedWarning)
 
@@ -69,6 +70,12 @@ class CoregIFG:
                 # Sub-project: use its own BBOX
                 bbox = self.config.get('aoi_bbox', {})
         
+        imagery_root = self.config.get("imagery", {}).get("root_folder")
+        base_project = self.project_name
+        if base_project.endswith("_DESC") or base_project.endswith("_ASC"):
+            base_project = base_project.rsplit("_", 1)[0]
+        self.imagery_db = ImageryDB(imagery_root, project_name=base_project) if imagery_root else None
+
         # Ensure BBOX values exist
         if not bbox or 'lon_min' not in bbox:
             raise ValueError(f"BBOX not found in in.json or config for project {self.project_name}")
@@ -340,36 +347,60 @@ class CoregIFG:
             coreg_folder = self.config["project_definition"]["coreg_folder"]
             ifg_folder = self.config["project_definition"]["ifg_folder"]
         
-        # Get master folder for this direction
-        data_folder = self.config["project_definition"]["data_folder"]
-        master_folder = os.path.join(data_folder, "master", direction)
-        if not os.path.exists(master_folder):
-            master_folder = os.path.join(data_folder, "master", "DESCENDING")  # Fallback
-        
         # Find master .dim file
-        master_dim = None
-        for folder in os.listdir(master_folder):
-            folder_path = os.path.join(master_folder, folder)
-            if os.path.isdir(folder_path):
-                for file in os.listdir(folder_path):
-                    if file.endswith('_M.dim'):
-                        master_dim = os.path.join(folder_path, file)
-                        break
-                if master_dim:
-                    break
+        master_dim = self.config["project_definition"].get("master")
         
-        if not master_dim:
-            print(f"-> Warning: No master .dim file found in {master_folder}")
+        # Ensure master_dim is absolute and exists
+        if master_dim and not os.path.isabs(master_dim):
+             master_dim = os.path.abspath(os.path.join(project_path, master_dim))
+
+        sorted_slavesplittedfolder = []
+
+        if self.imagery_db:
+            # Use ImageryDB to find both master and slaves
+            frame = self.config.get("search_parameters", {}).get("frame")
+            products = self.imagery_db.list_ready_products(direction=direction, frame=frame)
+            
+            # If master_dim is not set or doesn't exist, try to find it in products
+            if not master_dim or not os.path.exists(master_dim):
+                # Fallback: maybe first product? Or search for _M.dim if available
+                # In imagery layout, they might not have _M suffix if they are imagery-only.
+                # But MasterSelect should have set 'master' in config.
+                pass
+
+            for p in products:
+                dim_path = p["dim_path"]
+                if dim_path != master_dim:
+                    sorted_slavesplittedfolder.append(dim_path)
+            print(f"-> Found {len(sorted_slavesplittedfolder)} slaves via ImageryDB")
+        else:
+            # Legacy fallback: Get master folder for this direction
+            data_folder = self.config["project_definition"]["data_folder"]
+            legacy_master_folder = os.path.join(data_folder, "master", direction)
+            if not os.path.exists(legacy_master_folder):
+                legacy_master_folder = os.path.join(data_folder, "master", "DESCENDING")  # Fallback
+            
+            if not master_dim or not os.path.exists(master_dim):
+                for folder in os.listdir(legacy_master_folder):
+                    folder_path = os.path.join(legacy_master_folder, folder)
+                    if os.path.isdir(folder_path):
+                        for file in os.listdir(folder_path):
+                            if file.endswith('_M.dim'):
+                                master_dim = os.path.join(folder_path, file)
+                                break
+                        if master_dim: break
+
+            for folder in os.listdir(slaves_folder):
+                folder_path = os.path.join(slaves_folder, folder)
+                if os.path.isdir(folder_path):
+                    for file in os.listdir(folder_path):
+                        if file.endswith('.dim') and not file.endswith('_M.dim'):
+                            sorted_slavesplittedfolder.append(os.path.join(folder_path, file))
+        
+        if not master_dim or not os.path.exists(master_dim):
+            print(f"-> Warning: No master .dim file found. master_path={master_dim}")
             return
         
-        k = 0
-        sorted_slavesplittedfolder = []
-        for folder in os.listdir(slaves_folder):
-            folder_path = os.path.join(slaves_folder, folder)
-            if os.path.isdir(folder_path):
-                for file in os.listdir(folder_path):
-                    if file.endswith('.dim') and not file.endswith('_M.dim'):
-                        sorted_slavesplittedfolder.append(os.path.join(folder_path, file))
         sorted_slavesplittedfolder = sorted(sorted_slavesplittedfolder)
         
         # Extract master date from master_dim path

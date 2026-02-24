@@ -337,7 +337,7 @@ class SlavesSplitter:
                                     date=acq_date,
                                     produced_dim_path=dim_path,
                                     produced_data_path=data_path,
-                                    move_files=False,
+                                    move_files=True,
                                 )
                             except Exception as e:
                                 print(f"-> Warning: failed to register slave product in imagery DB: {e}")
