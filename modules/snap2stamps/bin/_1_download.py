@@ -51,13 +51,17 @@ class Download:
         self.progress_bar = None
         # Read input file
         self.project_name = project_name
+        # Base project name (strip any _DESC/_ASC suffix; runtime always uses base like 'london')
+        self.base_project_name = project_name
+        if isinstance(self.base_project_name, str) and (self.base_project_name.endswith("_DESC") or self.base_project_name.endswith("_ASC")):
+            self.base_project_name = self.base_project_name.rsplit("_", 1)[0]
         self.config_parser = ConfigParser(os.path.join(project_path, "config", "config.json"))
         self.config = self.config_parser.get_project_config(self.project_name)
 
         # Initialize imagery DB for this project (used to reuse already split BEAM-DIMAP data)
         imagery_root = self.config.get("imagery", {}).get("root_folder")
         if imagery_root:
-            self.imagery_db = ImageryDB(imagery_root, project_name=self.project_name)
+            self.imagery_db = ImageryDB(imagery_root, project_name=self.base_project_name)
         else:
             self.imagery_db = None
 
@@ -764,7 +768,7 @@ class Download:
                     break
 
             existing = self.imagery_db.find_product(
-                project_name=self.project_name,
+                project_name=self.base_project_name,
                 direction=product_direction,
                 frame=frame_val,
                 orbit=orbit_val,

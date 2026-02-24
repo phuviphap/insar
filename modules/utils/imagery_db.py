@@ -16,7 +16,11 @@ class ImageryDB:
         # Normalize and remember root; do not create folders here
         imagery_root = os.path.abspath(imagery_root).replace("\\", "/")
         self.imagery_root = imagery_root
-        self.project_name = project_name
+        # Always store base project name (strip any _DESC/_ASC suffix)
+        base_name = project_name or ""
+        if base_name.endswith("_DESC") or base_name.endswith("_ASC"):
+            base_name = base_name.rsplit("_", 1)[0]
+        self.project_name = base_name or None
 
         # DB file lives directly under imagery_root
         os.makedirs(self.imagery_root, exist_ok=True)

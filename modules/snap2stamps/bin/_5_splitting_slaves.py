@@ -18,10 +18,14 @@ from modules.utils.imagery_db import ImageryDB
 class SlavesSplitter:
     def __init__(self, project_name="default"):
         self.project_name = project_name
+        # Base project label (strip any _DESC/_ASC suffix; imagery layout is per base project)
+        self.base_project_name = project_name
+        if isinstance(self.base_project_name, str) and (self.base_project_name.endswith("_DESC") or self.base_project_name.endswith("_ASC")):
+            self.base_project_name = self.base_project_name.rsplit("_", 1)[0]
         self.config_parser = ConfigParser(os.path.join(project_path, "config", "config.json"))
         self.config = self.config_parser.get_project_config(self.project_name)
         imagery_root = self.config.get("imagery", {}).get("root_folder")
-        self.imagery_db = ImageryDB(imagery_root, project_name=self.project_name) if imagery_root else None
+        self.imagery_db = ImageryDB(imagery_root, project_name=self.base_project_name) if imagery_root else None
         self.bar_message = '\n#####################################################################\n'
         self._create_folders()
         self.graph2run = os.path.join(self.config["project_definition"]["graphs_folder"], 'splitgraph2run.xml')
@@ -326,7 +330,7 @@ class SlavesSplitter:
                                 dim_path = outputname
                                 data_path = os.path.splitext(dim_path)[0] + ".data"
                                 self.imagery_db.register_product(
-                                    project_name=self.project_name,
+                                    project_name=self.base_project_name,
                                     direction=direction_val,
                                     frame=frame_val,
                                     orbit=orbit_val,

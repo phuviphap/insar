@@ -27,7 +27,9 @@
     "OOBJ": "normal",
     "NROVERS": 2,
     "ENGINE": "PYTHON",
-    "imagery_root": "",
+    "imagery": {
+        "root_folder": ""
+    },
     "gamma_change_convergence": 0.005,
     "filter_grid_size": 10,
     "clap_win": 32,
