@@ -141,9 +141,9 @@ class ImageryDB:
         self,
         project_name: str,
         direction: str,
-        frame: Optional[int],
-        orbit: Optional[int],
         date: str,
+        frame: Optional[int] = None,
+        orbit: Optional[int] = None,
     ) -> Optional[Dict[str, Any]]:
         """
         Look up an existing READY product and verify that the underlying

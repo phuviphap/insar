@@ -371,9 +371,26 @@ class CoregIFG:
             coreg_folder = self.config["project_definition"]["coreg_folder"]
             ifg_folder = self.config["project_definition"]["ifg_folder"]
         
-        # Find master .dim file
-        master_dim = self.config["project_definition"].get("master")
-        master_date = self.config.get("processing_parameters", {}).get("old_master")
+        # Find master .dim file and date - handle dual direction mode sub-projects
+        master_dim = None
+        master_date = None
+        
+        if self.dual_direction_mode:
+            sub_project_name = f"{self.project_name}_{'DESC' if direction == 'DESCENDING' else 'ASC'}"
+            try:
+                sub_config = self.config_parser.get_project_config(sub_project_name)
+                master_dim = sub_config["project_definition"].get("master")
+                master_date = sub_config.get("processing_parameters", {}).get("old_master")
+                if master_dim:
+                    print(f"-> Using master from sub-project config ({sub_project_name}): {master_dim}")
+            except:
+                pass
+        
+        # Fallback to base config if not set or in single direction mode
+        if not master_dim:
+            master_dim = self.config["project_definition"].get("master")
+        if not master_date:
+            master_date = self.config.get("processing_parameters", {}).get("old_master")
         
         # Ensure master_dim is absolute and exists
         if master_dim and not os.path.isabs(master_dim):
@@ -401,16 +418,22 @@ class CoregIFG:
             
             # If master_dim is not set or doesn't exist, try to find it via date in ImageryDB
             if not master_dim or not os.path.exists(master_dim):
-                if master_date:
+                if master_date and str(master_date).lower() != "none" and str(master_date).strip() != "":
                     print(f"-> Master .dim missing on disk. Searching for date {master_date} in ImageryDB...")
-                    prod = self.imagery_db.find_product(project_name=self.imagery_db.project_name, direction=direction, frame=frame, date=master_date)
+                    prod = self.imagery_db.find_product(
+                        project_name=self.imagery_db.project_name, 
+                        direction=direction, 
+                        date=master_date,
+                        frame=frame, 
+                        orbit=None
+                    )
                     if prod:
                         master_dim = prod["dim_path"]
                         print(f"-> Master found via ImageryDB: {master_dim}")
             
             # If still not found, check if it's in the current product list (flexibly)
             if not master_dim or not os.path.exists(master_dim):
-                if master_date:
+                if master_date and str(master_date).lower() != "none" and str(master_date).strip() != "":
                     print(f"-> Master date {master_date} not in READY status, checking list for date match...")
                     for p in products:
                         if master_date in os.path.basename(p["dim_path"]):

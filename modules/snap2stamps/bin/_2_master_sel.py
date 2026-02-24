@@ -931,7 +931,13 @@ class MasterSelect:
             else: direction = self.config.get("search_parameters", {}).get("direction", "DESCENDING")
             frame = self.config.get("search_parameters", {}).get("frame")
             
-            prod = self.imagery_db.find_product(project_name=self.imagery_db.project_name, direction=direction, frame=frame, orbit=None, date=date_str)
+            prod = self.imagery_db.find_product(
+                project_name=self.imagery_db.project_name, 
+                direction=direction, 
+                date=date_str,
+                frame=frame, 
+                orbit=None
+            )
             if prod and os.path.exists(prod["dim_path"]):
                 print(f"-> Data found in ImageryDB for {date_str} at {prod['dim_path']}")
                 return True
@@ -1340,7 +1346,13 @@ class MasterSelect:
                 
                 # identify_master could be a date string or a filename
                 date_str = str(self.identity_master)[:8]
-                prod = self.imagery_db.find_product(project_name=self.imagery_db.project_name, direction=direction, frame=frame, orbit=None, date=date_str)
+                prod = self.imagery_db.find_product(
+                    project_name=self.imagery_db.project_name, 
+                    direction=direction, 
+                    date=date_str,
+                    frame=frame, 
+                    orbit=None
+                )
                 if prod:
                     selected_master_path = prod["dim_path"]
                     selected_master = prod["date"] # Use date as label
@@ -1467,7 +1479,13 @@ class MasterSelect:
                         else: direction = self.config.get("search_parameters", {}).get("direction", "DESCENDING")
                         frame = self.config.get("search_parameters", {}).get("frame")
                          
-                        prod = self.imagery_db.find_product(project_name=self.imagery_db.project_name, direction=direction, frame=frame, orbit=None, date=selected_master_date)
+                        prod = self.imagery_db.find_product(
+                            project_name=self.imagery_db.project_name, 
+                            direction=direction, 
+                            date=selected_master_date,
+                            frame=frame, 
+                            orbit=None
+                        )
                         if prod:
                             selected_master_path = prod["dim_path"]
                 except Exception as e:
