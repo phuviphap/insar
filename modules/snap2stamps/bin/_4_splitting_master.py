@@ -84,10 +84,26 @@ class MasterSplitter:
             out_file.write('## TOPSAR Splitting and Apply Orbit\n')
             out_file.write(self.bar_message)
             
+            # Check ImageryDB first
+            db_products = []
+            if self.imagery_db:
+                frame = current_config.get("search_parameters", {}).get("frame")
+                start_date = current_config.get("search_parameters", {}).get("start_date")
+                end_date = current_config.get("search_parameters", {}).get("end_date")
+                db_products = self.imagery_db.list_ready_products(direction=direction, frame=frame, start_date=start_date, end_date=end_date)
+                if db_products:
+                    print(f"-> Found {len(db_products)} products for {direction} in ImageryDB.")
+
             # Get total number of master folders to process
             if not os.path.exists(master_folder):
-                print(f"-> Warning: Master folder {master_folder} does not exist. Skipping...")
-                return
+                if not db_products:
+                    print(f"-> Warning: Master folder {master_folder} does not exist and no products in ImageryDB. Skipping...")
+                    return
+                else:
+                    print(f"-> Master folder {master_folder} missing, but products found in ImageryDB. Proceeding...")
+                    # We have products in DB, so we don't need to split anything new from the missing folder
+                    return
+            
             master_folders = sorted(os.listdir(master_folder))
             total_folders = len([f for f in master_folders if os.path.isdir(os.path.join(master_folder, f))])
             

@@ -102,16 +102,33 @@ class ImageryDB:
             except Exception:
                 frame_part = str(frame)
 
-        base_dir = os.path.join(
-            self.imagery_root,
-            project_name,
-            year,
-            direction,
-            frame_part,
-            date_str,
-        )
+        if frame is not None:
+            try:
+                frame_part = str(int(frame))
+            except Exception:
+                frame_part = str(frame)
+            
+            base_dir = os.path.join(
+                self.imagery_root,
+                project_name,
+                year,
+                direction,
+                frame_part,
+                date_str,
+            )
+        else:
+            base_dir = os.path.join(
+                self.imagery_root,
+                project_name,
+                year,
+                direction,
+                date_str,
+            )
         base_dir = os.path.abspath(base_dir).replace("\\", "/")
+        # Data subfolder is optional in some structures
         data_dir = os.path.join(base_dir, "Data").replace("\\", "/")
+        if not os.path.exists(data_dir):
+            data_dir = base_dir
 
         return {
             "base_dir": base_dir,
@@ -157,11 +174,13 @@ class ImageryDB:
         finally:
             conn.close()
 
-        if not row:
             # Fallback: Check filesystem directly via build_paths
             paths = self.build_paths(project_name, direction, frame, orbit, date_str)
-            data_dir = paths["data_dir"]
-            if os.path.exists(data_dir):
+            search_dirs = [paths["data_dir"], paths["base_dir"]]
+            
+            for data_dir in search_dirs:
+                if not os.path.exists(data_dir):
+                    continue
                 for file in os.listdir(data_dir):
                     if file.endswith(".dim"):
                         dim_path = os.path.join(data_dir, file).replace("\\", "/")
@@ -218,9 +237,12 @@ class ImageryDB:
         project_name: Optional[str] = None,
         direction: Optional[str] = None,
         frame: Optional[int] = None,
+        start_date: Optional[str] = None,
+        end_date: Optional[str] = None,
     ) -> list[Dict[str, Any]]:
         """
-        List all READY products for a given project, direction, and frame.
+        List all READY products for a given project, direction, and frame,
+        optionally filtered by date range (YYYYMMDD).
         """
         project_name = project_name or self.project_name or "default"
         
@@ -238,6 +260,12 @@ class ImageryDB:
         if frame is not None:
             query += " AND frame = ?"
             params.append(frame)
+        if start_date:
+            query += " AND date >= ?"
+            params.append(start_date)
+        if end_date:
+            query += " AND date <= ?"
+            params.append(end_date)
             
         query += " ORDER BY date ASC"
         
@@ -281,7 +309,7 @@ class ImageryDB:
             
         if not results:
             # Fallback: direct traversal of the imagery directory tree
-            results = self._scan_imagery_tree(project_name, direction, frame)
+            results = self._scan_imagery_tree(project_name, direction, frame, start_date, end_date)
             
         return results
 
@@ -290,66 +318,103 @@ class ImageryDB:
         project_name: str,
         direction: Optional[str] = None,
         frame: Optional[int] = None,
+        start_date: Optional[str] = None,
+        end_date: Optional[str] = None,
     ) -> list[Dict[str, Any]]:
         """
-        Manually scan the filesystem for products matching project, direction, and frame.
-        Tree: imagery_root / project / year / direction / frame / date / Data / *.dim
+        Robustly scan the project folder for products.
+        Uses recursive walk to find *.dim files and filters by direction/date.
         """
         results = []
         proj_dir = os.path.join(self.imagery_root, project_name)
         if not os.path.exists(proj_dir):
+            print(f"-> ImageryDB scan: project directory {proj_dir} does not exist.")
             return []
 
-        # direction filter (DESCENDING/ASCENDING)
-        target_directions = [direction.upper()] if direction else ["DESCENDING", "ASCENDING"]
-        # frame filter
-        target_frame_str = str(frame) if frame is not None else None
-
-        for year in os.listdir(proj_dir):
-            year_path = os.path.join(proj_dir, year)
-            if not os.path.isdir(year_path) or not year.isdigit():
-                continue
-            
-            for d_name in os.listdir(year_path):
-                if d_name.upper() not in target_directions:
-                    continue
-                d_path = os.path.join(year_path, d_name)
-                
-                for f_name in os.listdir(d_path):
-                    if target_frame_str and f_name != target_frame_str:
-                        continue
-                    f_path = os.path.join(d_path, f_name)
-                    
-                    for date_str in os.listdir(f_path):
-                        if not (len(date_str) == 8 and date_str.isdigit()):
-                            continue
-                        date_path = os.path.join(f_path, date_str)
-                        data_dir = os.path.join(date_path, "Data")
-                        
-                        if os.path.exists(data_dir):
-                            # Look for .dim files
-                            for file in os.listdir(data_dir):
-                                if file.endswith(".dim"):
-                                    dim_path = os.path.join(data_dir, file).replace("\\", "/")
-                                    data_folder = os.path.splitext(dim_path)[0] + ".data"
-                                    
-                                    if os.path.exists(data_folder):
-                                        results.append({
-                                            "project_name": project_name,
-                                            "direction": d_name.upper(),
-                                            "frame": int(f_name) if f_name.isdigit() else f_name,
-                                            "orbit": None,
-                                            "date": date_str,
-                                            "root_path": data_dir.replace("\\", "/"),
-                                            "dim_path": dim_path,
-                                            "data_path": data_folder.replace("\\", "/"),
-                                            "status": "READY",
-                                        })
-                                        # Usually only one .dim per date/Data folder
-                                        break
+        target_direction = direction.upper() if direction else None
+        print(f"-> ImageryDB scan: searching in {proj_dir} for {target_direction or 'any direction'} (Range: {start_date or 'any'} - {end_date or 'any'})")
         
-        # Sort by date
-        return sorted(results, key=lambda x: x["date"])
+        # Traverse all directories under project_name
+        for root, dirs, files in os.walk(proj_dir):
+            norm_root = root.replace("\\", "/")
+            
+            for file in files:
+                if file.endswith(".dim"):
+                    # Found a potential product. Now validate if it matches our filters.
+                    dim_path = os.path.join(root, file).replace("\\", "/")
+                    data_folder = os.path.splitext(dim_path)[0] + ".data"
+                    
+                    if not os.path.exists(data_folder):
+                        continue
+
+                    # Extract date from path or filename. 
+                    # Date is usually an 8-digit string like 20201226.
+                    parts = norm_root.split("/")
+                    found_date = None
+                    for p in reversed(parts):
+                        if len(p) == 8 and p.isdigit():
+                            found_date = p
+                            break
+                    
+                    if not found_date:
+                        # Try filename if path doesn't have it (e.g. 20201226.dim)
+                        import re
+                        match = re.search(r"(\d{8})", file)
+                        if match:
+                            found_date = match.group(1)
+                    
+                    if not found_date:
+                        continue
+
+                    # Filter by date range
+                    if start_date and found_date < str(start_date): continue
+                    if end_date and found_date > str(end_date): continue
+                    
+                    # Filter by direction
+                    # We look for direction in the path
+                    found_direction = None
+                    for p in parts:
+                        if p.upper() in ["DESCENDING", "ASCENDING", "DESC", "ASC"]:
+                            found_direction = p.upper()
+                            if found_direction == "DESC": found_direction = "DESCENDING"
+                            if found_direction == "ASC": found_direction = "ASCENDING"
+                            break
+                    
+                    if target_direction and found_direction and found_direction != target_direction:
+                        continue
+                    
+                    # Store found product
+                    results.append({
+                        "project_name": project_name,
+                        "direction": found_direction or target_direction or "UNKNOWN",
+                        "frame": frame, # We don't try to guess frame from path yet
+                        "orbit": None,
+                        "date": found_date,
+                        "root_path": root.replace("\\", "/"),
+                        "dim_path": dim_path,
+                        "data_path": data_folder.replace("\\", "/"),
+                        "status": "READY",
+                    })
+
+        # Return unique by date (take first found if duplicates)
+        # Sort by date for deterministic behavior
+        results.sort(key=lambda x: x["date"])
+        
+        seen_keys = set()
+        unique_results = []
+        for r in results:
+            # Key by date and direction
+            key = (r["date"], r["direction"])
+            if key not in seen_keys:
+                unique_results.append(r)
+                seen_keys.add(key)
+        
+        if unique_results:
+            print(f"-> ImageryDB scan: found {len(unique_results)} products.")
+        else:
+            print(f"-> ImageryDB scan: no matching products found.")
+            
+        return unique_results
 
     def _mark_incomplete(
         self,

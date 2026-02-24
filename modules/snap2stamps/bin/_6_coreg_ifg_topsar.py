@@ -359,7 +359,9 @@ class CoregIFG:
         if self.imagery_db:
             # Use ImageryDB to find both master and slaves
             frame = self.config.get("search_parameters", {}).get("frame")
-            products = self.imagery_db.list_ready_products(direction=direction, frame=frame)
+            start_date = self.config.get("search_parameters", {}).get("start_date")
+            end_date = self.config.get("search_parameters", {}).get("end_date")
+            products = self.imagery_db.list_ready_products(direction=direction, frame=frame, start_date=start_date, end_date=end_date)
             
             # If master_dim is not set or doesn't exist, try to find it in products
             if not master_dim or not os.path.exists(master_dim):

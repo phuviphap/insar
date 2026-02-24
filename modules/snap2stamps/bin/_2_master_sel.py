@@ -55,9 +55,11 @@ class MasterSelect:
         else: direction = self.config.get("search_parameters", {}).get("direction", "DESCENDING")
 
         frame = self.config.get("search_parameters", {}).get("frame")
+        start_date = self.config.get("search_parameters", {}).get("start_date")
+        end_date = self.config.get("search_parameters", {}).get("end_date")
 
         if self.imagery_db:
-            products = self.imagery_db.list_ready_products(direction=direction, frame=frame)
+            products = self.imagery_db.list_ready_products(direction=direction, frame=frame, start_date=start_date, end_date=end_date)
             # Find current master from config
             current_master_path = self.config["project_definition"].get("master")
             current_master_date = None
@@ -1254,7 +1256,9 @@ class MasterSelect:
             self.slave_files = []
             if self.imagery_db:
                 frame = direction_config.get("search_parameters", {}).get("frame")
-                products = self.imagery_db.list_ready_products(direction=direction, frame=frame)
+                start_date = direction_config.get("search_parameters", {}).get("start_date")
+                end_date = direction_config.get("search_parameters", {}).get("end_date")
+                products = self.imagery_db.list_ready_products(direction=direction, frame=frame, start_date=start_date, end_date=end_date)
                 current_master_path = direction_config["project_definition"].get("master")
                 current_master_date = None
                 if current_master_path:

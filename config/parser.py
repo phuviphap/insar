@@ -7,6 +7,15 @@ from typing import Optional, Dict, Any, List, Union
 import distro
 import subprocess
 
+# Local imports
+try:
+    from modules.utils.imagery_db import ImageryDB
+except ImportError:
+    # Fallback for when we're imported in a way where modules is not in path
+    import sys
+    sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
+    from modules.utils.imagery_db import ImageryDB
+
 class ConfigParser:
     def __init__(self, config_path: str):
         # Normalize config_path to absolute path using actual file system
@@ -86,10 +95,19 @@ class ConfigParser:
         forced_points_from_json = None
         imagery_root_from_json = None
         
+        download_range_from_json = None
+        
         if os.path.exists(in_json_path):
             try:
                 with open(in_json_path, 'r') as f:
                     in_config = json.load(f)
+                    
+                    # Get DOWNLOAD_RANGE
+                    if 'DOWNLOAD_RANGE' in in_config and in_config['DOWNLOAD_RANGE']:
+                        dr = in_config['DOWNLOAD_RANGE']
+                        if isinstance(dr, list) and len(dr) >= 2:
+                            download_range_from_json = dr
+                    
                     # Get BBOX from in.json if available and valid
                     if 'BBOX' in in_config and in_config['BBOX']:
                         bbox_val = in_config['BBOX']
@@ -155,6 +173,17 @@ class ConfigParser:
         # Update frame from in.json if available, otherwise keep existing
         if frame_from_json is not None:
             search_params['frame'] = frame_from_json
+            
+        # Update download range (start_date, end_date)
+        if download_range_from_json:
+            search_params['start_date'] = download_range_from_json[0]
+            search_params['end_date'] = download_range_from_json[1]
+        
+        # Ensure imagery configuration exists for this project.
+        imagery_cfg = config.get('imagery', {})
+        if imagery_root_from_json:
+            imagery_cfg['root_folder'] = os.path.abspath(str(imagery_root_from_json)).replace('\\', '/')
+        config['imagery'] = imagery_cfg
         
         project_def['master_folder'] = os.path.join(data_folder, 'master', direction).replace('\\', '/') + '/'
         project_def['slaves_folder'] = os.path.join(data_folder, 'slaves', direction).replace('\\', '/') + '/'
@@ -641,31 +670,61 @@ class Initialize:
         # Check if this is a base project name (no _DESC or _ASC suffix)
         is_base_project = not self.project_name.endswith("_DESC") and not self.project_name.endswith("_ASC")
         
+        # Determine available directions from ImageryDB if possible
+        db_directions = set()
+        in_json_path = os.path.abspath(os.path.join(os.path.dirname(config_path), '..', 'in.json')).replace('\\', '/')
+        if os.path.exists(in_json_path):
+            try:
+                with open(in_json_path, 'r') as f:
+                    in_config = json.load(f)
+                    imagery_root = in_config.get('imagery', {}).get('root_folder') or in_config.get('imagery_root')
+                    if imagery_root:
+                        idb = ImageryDB(imagery_root, project_name=self.project_name if is_base_project else self.project_name.rsplit('_', 1)[0])
+                        # Get download range for filtering
+                        dr = in_config.get('DOWNLOAD_RANGE', [None, None])
+                        # List all ready products to see what directions we have
+                        products = idb.list_ready_products(start_date=dr[0], end_date=dr[1])
+                        for p in products:
+                            db_directions.add(p['direction'].upper())
+                        if products:
+                            print(f"-> ImageryDB: Found {len(products)} products ({', '.join(db_directions)})")
+            except:
+                pass
+
         # If base project, create both DESC and ASC sub-projects
         if is_base_project:
             desc_name = f"{self.project_name}_DESC"
             asc_name = f"{self.project_name}_ASC"
             
-            # Create both sub-projects
-            # print(f"-> Creating dual-direction project: {desc_name} and {asc_name}")
+            # Check if we should create sub-projects
+            # Create if folders exist OR if they exist in DB
+            has_desc = "DESCENDING" in db_directions or os.path.exists(os.path.join(project_folder, 'data', 'slaves', 'DESCENDING'))
+            has_asc = "ASCENDING" in db_directions or os.path.exists(os.path.join(project_folder, 'data', 'slaves', 'ASCENDING'))
             
+            # Default to creating both if we are in initialize mode and no data yet
+            if not has_desc and not has_asc:
+                has_desc = True
+                has_asc = True
+
             # Handle frame: can be a single number or list [desc_frame, asc_frame]
             desc_frame = self.frame[0] if isinstance(self.frame, list) and len(self.frame) > 0 else self.frame
             asc_frame = self.frame[1] if isinstance(self.frame, list) and len(self.frame) > 1 else self.frame
             
-            # Create DESC sub-project (recursive call - safe because desc_name ends with _DESC)
-            Initialize(
-                self.bbox, "DESCENDING", desc_frame, self.sub_swath,
-                self.max_perp, self.ptype, self.stack_size, self.unified_flag,
-                desc_name, config_path
-            )
+            if has_desc:
+                # Create DESC sub-project (recursive call - safe because desc_name ends with _DESC)
+                Initialize(
+                    self.bbox, "DESCENDING", desc_frame, self.sub_swath,
+                    self.max_perp, self.ptype, self.stack_size, self.unified_flag,
+                    desc_name, config_path
+                )
             
-            # Create ASC sub-project (recursive call - safe because asc_name ends with _ASC)
-            Initialize(
-                self.bbox, "ASCENDING", asc_frame, self.sub_swath,
-                self.max_perp, self.ptype, self.stack_size, self.unified_flag,
-                asc_name, config_path
-            )
+            if has_asc:
+                # Create ASC sub-project (recursive call - safe because asc_name ends with _ASC)
+                Initialize(
+                    self.bbox, "ASCENDING", asc_frame, self.sub_swath,
+                    self.max_perp, self.ptype, self.stack_size, self.unified_flag,
+                    asc_name, config_path
+                )
             
             # Return early - sub-projects are created, no need to create base project
             return
