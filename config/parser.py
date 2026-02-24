@@ -213,14 +213,12 @@ class ConfigParser:
         # that can be indexed via SQLite and reused across runs/projects.
         imagery_cfg = config.get('imagery', {})
         imagery_root = imagery_cfg.get('root_folder')
-        project_label = config.get('project_name', project_name)
-        # If imagery_root is provided in in.json, treat it as archive base and
-        # create a per-project subfolder under it; otherwise default under project_path.
+        # If imagery_root is provided in in.json, treat it as the archive base.
+        # Per-project subfolders are handled by ImageryDB using project_name.
         if imagery_root_from_json:
-            base_root = os.path.abspath(str(imagery_root_from_json)).replace('\\', '/')
-            imagery_root = os.path.join(base_root, project_label).replace('\\', '/')
+            imagery_root = os.path.abspath(str(imagery_root_from_json)).replace('\\', '/')
         elif not imagery_root:
-            imagery_root = os.path.join(project_path, 'imagery', project_label).replace('\\', '/')
+            imagery_root = os.path.join(project_path, 'imagery').replace('\\', '/')
         if not imagery_root.endswith('/'):
             imagery_root = imagery_root + '/'
         imagery_cfg['root_folder'] = imagery_root

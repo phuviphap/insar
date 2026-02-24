@@ -73,18 +73,16 @@ class ImageryDB:
     ) -> Dict[str, str]:
         """
         Build canonical filesystem paths for a given acquisition.
-
+        
         Layout (conceptual):
           imagery_root/
             project_name/
               year/
                 direction/
                   frame/
-                    orbit/
-                      date/
-                        Data/
-                          YYYYMMDD.dim
-                          YYYYMMDD.data
+                    date/
+                      Data/
+                        <BEAM-DIMAP *.dim/.data files>
         """
         project_name = project_name or self.project_name or "default"
         direction = (direction or "DESCENDING").upper()
@@ -100,32 +98,20 @@ class ImageryDB:
             except Exception:
                 frame_part = str(frame)
 
-        orbit_part = "unknown"
-        if orbit is not None:
-            try:
-                orbit_part = str(int(orbit))
-            except Exception:
-                orbit_part = str(orbit)
-
         base_dir = os.path.join(
             self.imagery_root,
             project_name,
             year,
             direction,
             frame_part,
-            orbit_part,
             date_str,
         )
         base_dir = os.path.abspath(base_dir).replace("\\", "/")
         data_dir = os.path.join(base_dir, "Data").replace("\\", "/")
-        dim_path = os.path.join(data_dir, f"{date_str}.dim").replace("\\", "/")
-        data_path = os.path.join(data_dir, f"{date_str}.data").replace("\\", "/")
 
         return {
             "base_dir": base_dir,
             "data_dir": data_dir,
-            "dim_path": dim_path,
-            "data_path": data_path,
         }
 
     # --- lookup & registration ---------------------------------------------
@@ -260,9 +246,15 @@ class ImageryDB:
         produced_dim_path = os.path.abspath(produced_dim_path).replace("\\", "/")
         produced_data_path = os.path.abspath(produced_data_path).replace("\\", "/")
 
-        # Target paths inside imagery tree
-        target_dim = paths["dim_path"]
-        target_data = paths["data_path"]
+        # Target paths inside imagery tree.
+        # Keep the original BEAM-DIMAP naming (e.g. YYYYMMDD_IW1.dim, YYYYMMDD_IW1.data)
+        dim_basename = os.path.basename(produced_dim_path)
+        target_dim = os.path.join(paths["data_dir"], dim_basename).replace("\\", "/")
+
+        # For the .data sidecar we typically have a directory named like the .dim
+        # (e.g. YYYYMMDD_IW1.data). Preserve that basename as well.
+        data_basename = os.path.basename(produced_data_path.rstrip("/\\"))
+        target_data = os.path.join(paths["data_dir"], data_basename).replace("\\", "/")
 
         # Copy or move files into canonical location
         if move_files:
