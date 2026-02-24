@@ -435,10 +435,26 @@ class MasterSelect:
         return None
 
     def _has_s1_data(self):
-        """Check if slaves folder contains Sentinel-1 .dim products."""
+        """Check if Sentinel-1 .dim products are available (via ImageryDB or local filesystem)."""
+        # If using ImageryDB, check if it has any products first
+        if self.imagery_db:
+            direction = "DESCENDING"
+            if self.project_name.endswith("_DESC"): direction = "DESCENDING"
+            elif self.project_name.endswith("_ASC"): direction = "ASCENDING"
+            else: direction = self.config.get("search_parameters", {}).get("direction", "DESCENDING")
+            frame = self.config.get("search_parameters", {}).get("frame")
+            
+            # Use list_ready_products to see if any DIM products exist in DB/Archive
+            products = self.imagery_db.list_ready_products(direction=direction, frame=frame)
+            if products:
+                # Assume if products were found by ImageryDB, they are relevant Sentinel-1 products
+                return True
+
+        # Fallback to legacy filesystem walk
         slaves_root = self.config["project_definition"]["slaves_folder"]
         if not os.path.exists(slaves_root):
             return False
+            
         for dirpath, _, filenames in os.walk(slaves_root):
             for fname in filenames:
                 if fname.lower().endswith('.dim'):
@@ -446,17 +462,12 @@ class MasterSelect:
                     try:
                         tree = ET.parse(dim_path)
                         root = tree.getroot()
-                        # Check for S1 sensor type
+                        # Check for S1 sensor type or orbit vectors
                         sensor_elem = root.find(".//MDATTR[@name='sensor']")
-                        has_s1_sensor = sensor_elem is not None and ('S1' in sensor_elem.text or 'Sentinel-1' in sensor_elem.text)
+                        has_s1_sensor = sensor_elem is not None and sensor_elem.text and ('S1' in sensor_elem.text or 'Sentinel-1' in sensor_elem.text)
                         
-                        # Check for Orbit_State_Vectors section (main indicator)
-                        orbit_vectors = root.find(".//MDElem[@name='Orbit_State_Vectors']")
-                        has_orbit_vectors = orbit_vectors is not None
-                        
-                        # Check for orbitList section (alternative format)
-                        orbit_list = root.find(".//MDElem[@name='orbitList']")
-                        has_orbit_list = orbit_list is not None
+                        has_orbit_vectors = root.find(".//MDElem[@name='Orbit_State_Vectors']") is not None
+                        has_orbit_list = root.find(".//MDElem[@name='orbitList']") is not None
                         
                         if has_s1_sensor or has_orbit_vectors or has_orbit_list:
                             return True
@@ -831,8 +842,10 @@ class MasterSelect:
             elif self.project_name.endswith("_ASC"): direction = "ASCENDING"
             else: direction = self.config.get("search_parameters", {}).get("direction", "DESCENDING")
             frame = self.config.get("search_parameters", {}).get("frame")
+            start_date = self.config.get("search_parameters", {}).get("start_date")
+            end_date = self.config.get("search_parameters", {}).get("end_date")
 
-            products = self.imagery_db.list_ready_products(direction=direction, frame=frame)
+            products = self.imagery_db.list_ready_products(direction=direction, frame=frame, start_date=start_date, end_date=end_date)
             for p in products:
                 d_str = p["date"]
                 dim_path = p["dim_path"]
@@ -1424,11 +1437,24 @@ class MasterSelect:
         else:
             # If S1 data are present, use optimal-reference selection
             selected_master_date = None
+            selected_master_path = None
             if self._has_s1_data():
                 try:
                     selected_master_date = self._select_optimal_master_s1()
                     self._print_s1_reference_relative_table(selected_master_date)
                     print("-> Using Sentinel-1 optimal-reference master selection (temporal + perpendicular baseline).")
+                    
+                    # If using ImageryDB, we need the full path for later
+                    if self.imagery_db and selected_master_date:
+                         direction = "DESCENDING"
+                         if self.project_name.endswith("_DESC"): direction = "DESCENDING"
+                         elif self.project_name.endswith("_ASC"): direction = "ASCENDING"
+                         else: direction = self.config.get("search_parameters", {}).get("direction", "DESCENDING")
+                         frame = self.config.get("search_parameters", {}).get("frame")
+                         
+                         prod = self.imagery_db.find_product(project_name=self.imagery_db.project_name, direction=direction, frame=frame, orbit=None, date=selected_master_date)
+                         if prod:
+                             selected_master_path = prod["dim_path"]
                 except Exception as e:
                     print(f"-> Warning: S1 optimal master selection failed ({e}), falling back to default selection.")
             
@@ -1485,6 +1511,7 @@ class MasterSelect:
 
                 if self.imagery_db and selected_master_path:
                     # In DB mode, we don't move or convert. We just update the path.
+                    output_name = selected_master_path
                     print(f"-> Updating config master to ImageryDB path: {output_name}")
                     self.modify_master([output_name, old_master])
                 else:
