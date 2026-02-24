@@ -371,35 +371,45 @@ class CoregIFG:
             coreg_folder = self.config["project_definition"]["coreg_folder"]
             ifg_folder = self.config["project_definition"]["ifg_folder"]
         
-        # Find master .dim file and date - handle dual direction mode sub-projects
-        master_dim = None
+        # Find master date first - from sub-project config or extraction
         master_date = None
+        master_dim_from_config = None
+        import re
         
         if self.dual_direction_mode:
             sub_project_name = f"{self.project_name}_{'DESC' if direction == 'DESCENDING' else 'ASC'}"
             try:
                 sub_config = self.config_parser.get_project_config(sub_project_name)
-                master_dim = sub_config["project_definition"].get("master")
-                master_date = sub_config.get("processing_parameters", {}).get("old_master")
-                if master_dim:
-                    print(f"-> Using master from sub-project config ({sub_project_name}): {master_dim}")
+                master_dim_from_config = sub_config["project_definition"].get("master")
+                master_date_str = sub_config.get("processing_parameters", {}).get("old_master")
+                if master_date_str:
+                    match = re.search(r'(\d{8})', str(master_date_str))
+                    if match:
+                        master_date = match.group(1)
+                
+                if not master_date and master_dim_from_config:
+                    match = re.search(r'(\d{8})', os.path.basename(master_dim_from_config))
+                    if match:
+                        master_date = match.group(1)
+                
+                if master_dim_from_config:
+                    print(f"-> Master info from sub-project config ({sub_project_name}): date={master_date}, path={master_dim_from_config}")
             except:
                 pass
         
-        # Fallback to base config if not set or in single direction mode
-        if not master_dim:
-            master_dim = self.config["project_definition"].get("master")
+        # Fallback to base config if not set
+        if not master_dim_from_config:
+            master_dim_from_config = self.config["project_definition"].get("master")
         if not master_date:
-            master_date = self.config.get("processing_parameters", {}).get("old_master")
-        
-        # Ensure master_dim is absolute and exists
-        if master_dim and not os.path.isabs(master_dim):
-             master_dim = os.path.abspath(os.path.join(project_path, master_dim))
-        
-        # Attempt to extract master date if missing
-        if not master_date and master_dim:
-            import re
-            match = re.search(r'(\d{8})', os.path.basename(master_dim))
+            master_date_str = self.config.get("processing_parameters", {}).get("old_master")
+            if master_date_str:
+                match = re.search(r'(\d{8})', str(master_date_str))
+                if match:
+                    master_date = match.group(1)
+            
+        # Final attempt to extract master date
+        if not master_date and master_dim_from_config:
+            match = re.search(r'(\d{8})', os.path.basename(master_dim_from_config))
             if match:
                 master_date = match.group(1)
 
@@ -408,6 +418,7 @@ class CoregIFG:
         os.makedirs(ifg_folder, exist_ok=True)
 
         sorted_slavesplittedfolder = []
+        master_dim = None
 
         if self.imagery_db:
             # Use ImageryDB to find both master and slaves
@@ -416,36 +427,48 @@ class CoregIFG:
             end_date = self.config.get("search_parameters", {}).get("end_date")
             products = self.imagery_db.list_ready_products(direction=direction, frame=frame, start_date=start_date, end_date=end_date)
             
-            # If master_dim is not set or doesn't exist, try to find it via date in ImageryDB
-            if not master_dim or not os.path.exists(master_dim):
-                if master_date and str(master_date).lower() != "none" and str(master_date).strip() != "":
-                    print(f"-> Master .dim missing on disk. Searching for date {master_date} in ImageryDB...")
-                    prod = self.imagery_db.find_product(
-                        project_name=self.imagery_db.project_name, 
-                        direction=direction, 
-                        date=master_date,
-                        frame=frame, 
-                        orbit=None
-                    )
-                    if prod:
-                        master_dim = prod["dim_path"]
-                        print(f"-> Master found via ImageryDB: {master_dim}")
+            # 1. First priority: search by date in current products list (very flexible)
+            if master_date:
+                for p in products:
+                    if master_date in os.path.basename(p["dim_path"]):
+                        master_dim = p["dim_path"]
+                        print(f"-> Master found in READY products (date match): {master_dim}")
+                        break
             
-            # If still not found, check if it's in the current product list (flexibly)
-            if not master_dim or not os.path.exists(master_dim):
-                if master_date and str(master_date).lower() != "none" and str(master_date).strip() != "":
-                    print(f"-> Master date {master_date} not in READY status, checking list for date match...")
-                    for p in products:
-                        if master_date in os.path.basename(p["dim_path"]):
-                            master_dim = p["dim_path"]
-                            print(f"-> Discovered master in product list: {master_dim}")
-                            break
+            # 2. Second priority: direct ImageryDB query for specific date
+            if not master_dim and master_date:
+                print(f"-> Master not in current project list. Searching ImageryDB for date {master_date}...")
+                prod = self.imagery_db.find_product(
+                    project_name=self.imagery_db.project_name, 
+                    direction=direction, 
+                    date=master_date,
+                    frame=frame, 
+                    orbit=None
+                )
+                if prod:
+                    master_dim = prod["dim_path"]
+                    print(f"-> Master found via ImageryDB find_product: {master_dim}")
+
+            # 3. Third priority: check the config path if it actually exists
+            if not master_dim and master_dim_from_config:
+                 abs_path = master_dim_from_config if os.path.isabs(master_dim_from_config) else os.path.abspath(os.path.join(project_path, master_dim_from_config))
+                 if os.path.exists(abs_path):
+                     master_dim = abs_path
+                     print(f"-> Using existing master from config: {master_dim}")
 
             # Filter slaves: exclude the master (by path or by date)
             for p in products:
                 dim_path = p["dim_path"]
-                slave_date = os.path.basename(dim_path)[0:8]
-                if dim_path != master_dim and slave_date != master_date:
+                slave_date_match = re.search(r'(\d{8})', os.path.basename(dim_path))
+                slave_date = slave_date_match.group(1) if slave_date_match else None
+                
+                is_master = False
+                if dim_path == master_dim:
+                    is_master = True
+                elif slave_date and slave_date == master_date:
+                    is_master = True
+                
+                if not is_master:
                     sorted_slavesplittedfolder.append(dim_path)
             print(f"-> Found {len(sorted_slavesplittedfolder)} slaves via ImageryDB")
         else:
@@ -455,27 +478,40 @@ class CoregIFG:
             if not os.path.exists(legacy_master_folder):
                 legacy_master_folder = os.path.join(data_folder, "master", "DESCENDING")  # Fallback
             
-            # Legacy master discovery: look for _M.dim or any .dim in master folder
-            if not master_dim or not os.path.exists(master_dim):
+            # Legacy master discovery:
+            # 1. Try any .dim in the date folder if master_date is known
+            if not master_dim and master_date and os.path.exists(legacy_master_folder):
+                 date_folder = os.path.join(legacy_master_folder, master_date)
+                 if os.path.exists(date_folder):
+                     dim_files = [f for f in os.listdir(date_folder) if f.endswith('.dim')]
+                     if dim_files:
+                         # Prioritize _M naming if present, but any .dim works
+                         m_files = [f for f in dim_files if f.endswith('_M.dim')]
+                         master_dim = os.path.join(date_folder, m_files[0] if m_files else dim_files[0])
+                         print(f"-> Discovered master in legacy date folder: {master_dim}")
+
+            # 2. Try the config path directly
+            if not master_dim and master_dim_from_config:
+                abs_path = master_dim_from_config if os.path.isabs(master_dim_from_config) else os.path.abspath(os.path.join(project_path, master_dim_from_config))
+                if os.path.exists(abs_path):
+                    master_dim = abs_path
+                    print(f"-> Using master from config: {master_dim}")
+
+            # 3. Fallback to scanning all folders in master/
+            if not master_dim:
                 if os.path.exists(legacy_master_folder):
                     for folder in os.listdir(legacy_master_folder):
                         folder_path = os.path.join(legacy_master_folder, folder)
                         if os.path.isdir(folder_path):
                             files = os.listdir(folder_path)
-                            # 1. Try _M pattern
-                            m_files = [f for f in files if f.endswith('_M.dim')]
-                            if m_files:
-                                master_dim = os.path.join(folder_path, m_files[0])
-                                break
-                            # 2. Try any .dim if _M is missing
                             dim_files = [f for f in files if f.endswith('.dim')]
                             if dim_files:
-                                master_dim = os.path.join(folder_path, dim_files[0])
+                                m_files = [f for f in dim_files if f.endswith('_M.dim')]
+                                master_dim = os.path.join(folder_path, m_files[0] if m_files else dim_files[0])
                                 break
             
-            # Extract date from discovered master if needed
+            # Ensure we have a master_date for slave filtering
             if master_dim and not master_date:
-                import re
                 match = re.search(r'(\d{8})', os.path.basename(master_dim))
                 if match:
                     master_date = match.group(1)
