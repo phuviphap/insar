@@ -184,6 +184,10 @@ class StaMPSExporter:
         # Ensure master_path is absolute
         if master_path and not os.path.isabs(master_path):
             master_path = os.path.abspath(os.path.join(project_path, master_path))
+        
+        if not master_path:
+             print("-> Error: Master path not found in configuration.")
+             return
 
         if direction:
             # Check if we can find a better master_path for this direction via ImageryDB

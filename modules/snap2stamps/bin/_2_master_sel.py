@@ -1246,12 +1246,30 @@ class MasterSelect:
             original_project_name = self.project_name
             self.config = direction_config
             self.project_name = direction_project_name
-            # Update file lists for this direction
-            self.master_files = self.get_files_in_directory(direction_config["project_definition"]["master_folder"])
-            self.slave_files = self.get_files_in_directory(direction_config["project_definition"]["slaves_folder"])
-            self.all_files = sorted(set(self.raw_files + self.master_files + self.slave_files))
             self.graph2runms = os.path.join(direction_config["project_definition"]["graphs_folder"], "toslaves2run.xml")
             self.graph2runsm = os.path.join(direction_config["project_definition"]["graphs_folder"], "tomaster2run.xml")
+            
+            # Update file lists for this direction using ImageryDB if available
+            self.master_files = []
+            self.slave_files = []
+            if self.imagery_db:
+                frame = direction_config.get("search_parameters", {}).get("frame")
+                products = self.imagery_db.list_ready_products(direction=direction, frame=frame)
+                current_master_path = direction_config["project_definition"].get("master")
+                current_master_date = None
+                if current_master_path:
+                    current_master_date = os.path.basename(current_master_path)[:8]
+
+                for p in products:
+                    if p["date"] == current_master_date:
+                        self.master_files.append(p["date"])
+                    else:
+                        self.slave_files.append(p["date"])
+            else:
+                self.master_files = self.get_files_in_directory(direction_config["project_definition"]["master_folder"])
+                self.slave_files = self.get_files_in_directory(direction_config["project_definition"]["slaves_folder"])
+            
+            self.all_files = sorted(set(self.raw_files + self.master_files + self.slave_files))
         
         if self.identity_master:
             # Find the full path for the identity_master
@@ -1390,6 +1408,10 @@ class MasterSelect:
                     # If no matching file found, use the date string directly
                     selected_master = selected_master_date
             else:
+                if not self.all_files:
+                    print(f"-> Warning: No scenes found for {direction} direction. Skipping master selection.")
+                    return None
+
                 selected_master = self.all_files[int(len(self.all_files) // 2)] if len(self.all_files) > 2 else self.all_files[0]
             if self.reset_master:
                 print(f"Selected MASTER = {selected_master}\n")

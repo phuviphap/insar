@@ -158,6 +158,26 @@ class ImageryDB:
             conn.close()
 
         if not row:
+            # Fallback: Check filesystem directly via build_paths
+            paths = self.build_paths(project_name, direction, frame, orbit, date_str)
+            data_dir = paths["data_dir"]
+            if os.path.exists(data_dir):
+                for file in os.listdir(data_dir):
+                    if file.endswith(".dim"):
+                        dim_path = os.path.join(data_dir, file).replace("\\", "/")
+                        data_folder = os.path.splitext(dim_path)[0] + ".data"
+                        if os.path.exists(data_folder):
+                            return {
+                                "project_name": project_name,
+                                "direction": direction,
+                                "frame": frame,
+                                "orbit": orbit,
+                                "date": date_str,
+                                "root_path": data_dir.replace("\\", "/"),
+                                "dim_path": dim_path,
+                                "data_path": data_folder.replace("\\", "/"),
+                                "status": "READY",
+                            }
             return None
 
         (
@@ -259,7 +279,77 @@ class ImageryDB:
         finally:
             conn.close()
             
+        if not results:
+            # Fallback: direct traversal of the imagery directory tree
+            results = self._scan_imagery_tree(project_name, direction, frame)
+            
         return results
+
+    def _scan_imagery_tree(
+        self,
+        project_name: str,
+        direction: Optional[str] = None,
+        frame: Optional[int] = None,
+    ) -> list[Dict[str, Any]]:
+        """
+        Manually scan the filesystem for products matching project, direction, and frame.
+        Tree: imagery_root / project / year / direction / frame / date / Data / *.dim
+        """
+        results = []
+        proj_dir = os.path.join(self.imagery_root, project_name)
+        if not os.path.exists(proj_dir):
+            return []
+
+        # direction filter (DESCENDING/ASCENDING)
+        target_directions = [direction.upper()] if direction else ["DESCENDING", "ASCENDING"]
+        # frame filter
+        target_frame_str = str(frame) if frame is not None else None
+
+        for year in os.listdir(proj_dir):
+            year_path = os.path.join(proj_dir, year)
+            if not os.path.isdir(year_path) or not year.isdigit():
+                continue
+            
+            for d_name in os.listdir(year_path):
+                if d_name.upper() not in target_directions:
+                    continue
+                d_path = os.path.join(year_path, d_name)
+                
+                for f_name in os.listdir(d_path):
+                    if target_frame_str and f_name != target_frame_str:
+                        continue
+                    f_path = os.path.join(d_path, f_name)
+                    
+                    for date_str in os.listdir(f_path):
+                        if not (len(date_str) == 8 and date_str.isdigit()):
+                            continue
+                        date_path = os.path.join(f_path, date_str)
+                        data_dir = os.path.join(date_path, "Data")
+                        
+                        if os.path.exists(data_dir):
+                            # Look for .dim files
+                            for file in os.listdir(data_dir):
+                                if file.endswith(".dim"):
+                                    dim_path = os.path.join(data_dir, file).replace("\\", "/")
+                                    data_folder = os.path.splitext(dim_path)[0] + ".data"
+                                    
+                                    if os.path.exists(data_folder):
+                                        results.append({
+                                            "project_name": project_name,
+                                            "direction": d_name.upper(),
+                                            "frame": int(f_name) if f_name.isdigit() else f_name,
+                                            "orbit": None,
+                                            "date": date_str,
+                                            "root_path": data_dir.replace("\\", "/"),
+                                            "dim_path": dim_path,
+                                            "data_path": data_folder.replace("\\", "/"),
+                                            "status": "READY",
+                                        })
+                                        # Usually only one .dim per date/Data folder
+                                        break
+        
+        # Sort by date
+        return sorted(results, key=lambda x: x["date"])
 
     def _mark_incomplete(
         self,
