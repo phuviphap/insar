@@ -174,63 +174,63 @@ class ImageryDB:
         finally:
             conn.close()
 
-            # Fallback: Check filesystem directly via build_paths
-            paths = self.build_paths(project_name, direction, frame, orbit, date_str)
-            search_dirs = [paths["data_dir"], paths["base_dir"]]
-            
-            for data_dir in search_dirs:
-                if not os.path.exists(data_dir):
-                    continue
-                for file in os.listdir(data_dir):
-                    if file.endswith(".dim"):
-                        dim_path = os.path.join(data_dir, file).replace("\\", "/")
-                        data_folder = os.path.splitext(dim_path)[0] + ".data"
-                        if os.path.exists(data_folder):
-                            return {
-                                "project_name": project_name,
-                                "direction": direction,
-                                "frame": frame,
-                                "orbit": orbit,
-                                "date": date_str,
-                                "root_path": data_dir.replace("\\", "/"),
-                                "dim_path": dim_path,
-                                "data_path": data_folder.replace("\\", "/"),
-                                "status": "READY",
-                            }
-            return None
+        if row:
+            (
+                proj,
+                dir_val,
+                frame_val,
+                orbit_val,
+                date_val,
+                root_path,
+                dim_file,
+                data_file,
+                status,
+            ) = row
 
-        (
-            proj,
-            dir_val,
-            frame_val,
-            orbit_val,
-            date_val,
-            root_path,
-            dim_file,
-            data_file,
-            status,
-        ) = row
+            root_path = os.path.abspath(root_path).replace("\\", "/")
+            dim_path = os.path.join(root_path, dim_file).replace("\\", "/")
+            data_path = os.path.join(root_path, data_file).replace("\\", "/")
 
-        root_path = os.path.abspath(root_path).replace("\\", "/")
-        dim_path = os.path.join(root_path, dim_file).replace("\\", "/")
-        data_path = os.path.join(root_path, data_file).replace("\\", "/")
+            if os.path.exists(dim_path) and os.path.exists(data_path):
+                return {
+                    "project_name": proj,
+                    "direction": dir_val,
+                    "frame": frame_val,
+                    "orbit": orbit_val,
+                    "date": date_val,
+                    "root_path": root_path,
+                    "dim_path": dim_path,
+                    "data_path": data_path,
+                    "status": status,
+                }
+            else:
+                # Underlying files are gone or moved; treat as missing from DB
+                self._mark_incomplete(proj, dir_val, frame_val, orbit_val, date_val)
 
-        if not (os.path.exists(dim_path) and os.path.exists(data_path)):
-            # Underlying files are gone or moved; treat as missing
-            self._mark_incomplete(proj, dir_val, frame_val, orbit_val, date_val)
-            return None
-
-        return {
-            "project_name": proj,
-            "direction": dir_val,
-            "frame": frame_val,
-            "orbit": orbit_val,
-            "date": date_val,
-            "root_path": root_path,
-            "dim_path": dim_path,
-            "data_path": data_path,
-            "status": status,
-        }
+        # Fallback: Check filesystem directly via build_paths
+        paths = self.build_paths(project_name, direction, frame, orbit, date_str)
+        search_dirs = [paths["data_dir"], paths["base_dir"]]
+        
+        for data_dir in search_dirs:
+            if not os.path.exists(data_dir):
+                continue
+            for file in os.listdir(data_dir):
+                if file.endswith(".dim"):
+                    dim_path = os.path.join(data_dir, file).replace("\\", "/")
+                    data_folder = os.path.splitext(dim_path)[0] + ".data"
+                    if os.path.exists(data_folder):
+                        return {
+                            "project_name": project_name,
+                            "direction": direction,
+                            "frame": frame,
+                            "orbit": orbit,
+                            "date": date_str,
+                            "root_path": data_dir.replace("\\", "/"),
+                            "dim_path": dim_path,
+                            "data_path": data_folder.replace("\\", "/"),
+                            "status": "READY",
+                        }
+        return None
 
     def list_ready_products(
         self,
