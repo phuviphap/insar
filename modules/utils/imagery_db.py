@@ -328,11 +328,11 @@ class ImageryDB:
         results = []
         proj_dir = os.path.join(self.imagery_root, project_name)
         if not os.path.exists(proj_dir):
-            print(f"-> ImageryDB scan: project directory {proj_dir} does not exist.")
+            # print(f"-> ImageryDB scan: project directory {proj_dir} does not exist.")
             return []
 
         target_direction = direction.upper() if direction else None
-        print(f"-> ImageryDB scan: searching in {proj_dir} for {target_direction or 'any direction'} (Range: {start_date or 'any'} - {end_date or 'any'})")
+        # print(f"-> ImageryDB scan: searching in {proj_dir} for {target_direction or 'any direction'} (Range: {start_date or 'any'} - {end_date or 'any'})")
         
         # Traverse all directories under project_name
         for root, dirs, files in os.walk(proj_dir):
@@ -410,9 +410,11 @@ class ImageryDB:
                 seen_keys.add(key)
         
         if unique_results:
-            print(f"-> ImageryDB scan: found {len(unique_results)} products.")
+            # print(f"-> ImageryDB scan: found {len(unique_results)} products.")
+            pass
         else:
-            print(f"-> ImageryDB scan: no matching products found.")
+            # print(f"-> ImageryDB scan: no matching products found.")
+            pass
             
         return unique_results
 

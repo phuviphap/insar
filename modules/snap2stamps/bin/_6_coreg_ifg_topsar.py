@@ -137,6 +137,9 @@ class CoregIFG:
             # Single direction mode: use base folders
             self.dual_direction_mode = False
         
+        self.has_desc = has_desc
+        self.has_asc = has_asc
+        
     def load_cache_files(self):
         """Loads cache files for broken and baseline checks."""
         self.cache_broken_path = self.config["cache_files"]["broken_cache"]
@@ -327,19 +330,9 @@ class CoregIFG:
         if not burst_detector.ensure_burst_detected():
             print("-> Warning: Could not auto-detect subswath. Attempting to continue with existing config...")
         
-        # Check if we're in dual direction mode - ImageryDB aware
-        data_folder = self.config["project_definition"]["data_folder"]
-        if self.imagery_db:
-            frame = self.config.get("search_parameters", {}).get("frame")
-            products_desc = self.imagery_db.list_ready_products(direction="DESCENDING", frame=frame)
-            products_asc = self.imagery_db.list_ready_products(direction="ASCENDING", frame=frame)
-            has_desc = len(products_desc) > 0
-            has_asc = len(products_asc) > 0
-        else:
-            slaves_desc_folder = os.path.join(data_folder, "slaves", "DESCENDING")
-            slaves_asc_folder = os.path.join(data_folder, "slaves", "ASCENDING")
-            has_desc = os.path.exists(slaves_desc_folder) and any(os.listdir(slaves_desc_folder))
-            has_asc = os.path.exists(slaves_asc_folder) and any(os.listdir(slaves_asc_folder))
+        # Use previously detected direction availability
+        has_desc = self.has_desc
+        has_asc = self.has_asc
         
         if self.dual_direction_mode:
             # Dual direction mode: process both directions separately
@@ -392,8 +385,8 @@ class CoregIFG:
                     if match:
                         master_date = match.group(1)
                 
-                if master_dim_from_config:
-                    print(f"-> Master info from sub-project config ({sub_project_name}): date={master_date}, path={master_dim_from_config}")
+                # if master_dim_from_config:
+                #    print(f"-> Master info from sub-project config ({sub_project_name}): date={master_date}, path={master_dim_from_config}")
             except:
                 pass
         
@@ -432,12 +425,12 @@ class CoregIFG:
                 for p in products:
                     if master_date in os.path.basename(p["dim_path"]):
                         master_dim = p["dim_path"]
-                        print(f"-> Master found in READY products (date match): {master_dim}")
+                        # print(f"-> Master found in READY products (date match): {master_dim}")
                         break
             
             # 2. Second priority: direct ImageryDB query for specific date
             if not master_dim and master_date:
-                print(f"-> Master not in current project list. Searching ImageryDB for date {master_date}...")
+                # print(f"-> Master not in current project list. Searching ImageryDB for date {master_date}...")
                 prod = self.imagery_db.find_product(
                     project_name=self.imagery_db.project_name, 
                     direction=direction, 
@@ -447,7 +440,7 @@ class CoregIFG:
                 )
                 if prod:
                     master_dim = prod["dim_path"]
-                    print(f"-> Master found via ImageryDB find_product: {master_dim}")
+                    # print(f"-> Master found via ImageryDB find_product: {master_dim}")
 
             # 3. Third priority: check the config path if it actually exists
             if not master_dim and master_dim_from_config:
@@ -531,6 +524,7 @@ class CoregIFG:
             print(f"-> Warning: No master .dim file found. master_path={master_dim}")
             return
         
+        print(f"-> Using master: {os.path.basename(master_dim)} ({master_date})")
         sorted_slavesplittedfolder = sorted(sorted_slavesplittedfolder)
         
         # Extract master date from master_dim path
@@ -552,6 +546,7 @@ class CoregIFG:
         total_pairs = len(sorted_slavesplittedfolder)
         
         successful_pairs = 0
+        k = 0
         for dimfile in sorted_slavesplittedfolder:
             k += 1
             _, tail = os.path.split(dimfile)
