@@ -333,6 +333,7 @@ class CoregIFG:
         # Use previously detected direction availability
         has_desc = self.has_desc
         has_asc = self.has_asc
+        data_folder = self.config["project_definition"]["data_folder"]
         
         if self.dual_direction_mode:
             # Dual direction mode: process both directions separately
