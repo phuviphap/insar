@@ -13,12 +13,15 @@ from modules.snap2stamps.bin._3_find_bursts import Burst
 project_path = os.path.abspath(os.path.join(__file__, '../../../..')).replace("/config", "")
 sys.path.append(project_path)
 from config.parser import ConfigParser
+from modules.utils.imagery_db import ImageryDB
 
 class SlavesSplitter:
     def __init__(self, project_name="default"):
         self.project_name = project_name
         self.config_parser = ConfigParser(os.path.join(project_path, "config", "config.json"))
         self.config = self.config_parser.get_project_config(self.project_name)
+        imagery_root = self.config.get("imagery", {}).get("root_folder")
+        self.imagery_db = ImageryDB(imagery_root, project_name=self.project_name) if imagery_root else None
         self.bar_message = '\n#####################################################################\n'
         self._create_folders()
         self.graph2run = os.path.join(self.config["project_definition"]["graphs_folder"], 'splitgraph2run.xml')
@@ -306,6 +309,34 @@ class SlavesSplitter:
                         percent = (successful_splits / total_folders * 100) if total_folders > 0 else 100
                         print(f"PROGRESS:slaves_split:{successful_splits}/{total_folders}:{percent:.1f}")
                         sys.stdout.flush()  # Ensure immediate output
+
+                        # After successful split, register slave product in imagery DB (if enabled)
+                        if self.imagery_db:
+                            try:
+                                acq_date = acdatefolder
+                                if current_project_name.endswith("_DESC"):
+                                    direction_val = "DESCENDING"
+                                elif current_project_name.endswith("_ASC"):
+                                    direction_val = "ASCENDING"
+                                else:
+                                    direction_val = current_config.get("search_parameters", {}).get("direction", "DESCENDING")
+                                frame_val = current_config.get("search_parameters", {}).get("frame")
+                                orbit_val = None
+
+                                dim_path = outputname
+                                data_path = os.path.splitext(dim_path)[0] + ".data"
+                                self.imagery_db.register_product(
+                                    project_name=self.project_name,
+                                    direction=direction_val,
+                                    frame=frame_val,
+                                    orbit=orbit_val,
+                                    date=acq_date,
+                                    produced_dim_path=dim_path,
+                                    produced_data_path=data_path,
+                                    move_files=False,
+                                )
+                            except Exception as e:
+                                print(f"-> Warning: failed to register slave product in imagery DB: {e}")
                     except Exception as e:
                         message = f'Error splitting slaves {files[0]}\n{str(e)}'
                         print(message)

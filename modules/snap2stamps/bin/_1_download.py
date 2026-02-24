@@ -21,6 +21,7 @@ import geopandas as gpd
 
 # Removed imports for batch processing - now handled by main workflow
 from modules.utils.single_search_download import Search_Download, Downloader
+from modules.utils.imagery_db import ImageryDB
 
 project_path = os.path.abspath(os.path.join(__file__, '../../../..')).replace("/config", "")
 sys.path.append(project_path)
@@ -52,6 +53,13 @@ class Download:
         self.project_name = project_name
         self.config_parser = ConfigParser(os.path.join(project_path, "config", "config.json"))
         self.config = self.config_parser.get_project_config(self.project_name)
+
+        # Initialize imagery DB for this project (used to reuse already split BEAM-DIMAP data)
+        imagery_root = self.config.get("imagery", {}).get("root_folder")
+        if imagery_root:
+            self.imagery_db = ImageryDB(imagery_root, project_name=self.project_name)
+        else:
+            self.imagery_db = None
 
         # Read max_date from in.json
         if in_config["MAX_DATE"] is None:
@@ -711,6 +719,67 @@ class Download:
             return percentage
 
 
+    def _filter_products_missing_in_imagery(self, products):
+        """
+        Filter ASF search results to only those acquisitions that are not
+        already present as READY products in the imagery DB (if configured).
+        This allows skipping download+splitting for dates that already have
+        preprocessed BEAM-DIMAP data.
+        """
+        if not self.imagery_db:
+            return products
+
+        filtered = []
+        skipped = 0
+        for result in products:
+            try:
+                file_id = str(result.properties["fileID"])
+                date_str = file_id[17:25]  # YYYYMMDD
+            except Exception:
+                filtered.append(result)
+                continue
+
+            # Direction: prefer per-product flightDirection, fall back to config
+            product_direction = result.properties.get("flightDirection", "").upper()
+            if not product_direction:
+                product_direction = self.config.get("search_parameters", {}).get("direction", "DESCENDING").upper()
+
+            # Normalize to ASCENDING / DESCENDING
+            if "ASC" in product_direction:
+                product_direction = "ASCENDING"
+            elif "DESC" in product_direction:
+                product_direction = "DESCENDING"
+
+            frame_val = self.config.get("search_parameters", {}).get("frame")
+
+            # Try to get orbit from ASF metadata if available
+            props = getattr(result, "properties", {}) or {}
+            orbit_val = None
+            for key in ["relativeOrbit", "relativeOrbitNumber", "orbit", "orbitNumber"]:
+                if key in props and props[key] is not None:
+                    try:
+                        orbit_val = int(props[key])
+                    except Exception:
+                        orbit_val = props[key]
+                    break
+
+            existing = self.imagery_db.find_product(
+                project_name=self.project_name,
+                direction=product_direction,
+                frame=frame_val,
+                orbit=orbit_val,
+                date=date_str,
+            )
+            if existing:
+                skipped += 1
+                continue
+
+            filtered.append(result)
+
+        if skipped:
+            self._log_status(f"Imagery DB: skipping download for {skipped} already-preprocessed acquisitions")
+        return filtered
+
     def download(self, savepath=None):
         """Download files using monthly scheduling strategy with parallel downloads per month. All products downloaded to direction-specific slaves folders; master selection handled by _2_master_sel.py."""
         # savepath parameter is kept for compatibility but not used anymore
@@ -722,6 +791,12 @@ class Download:
         
         # Note: Incomplete downloads are now handled in the search phase
         # The search results already include products that need to be resumed
+        # Additionally, skip any acquisitions that already have READY BEAM-DIMAP
+        # data registered in the imagery DB to avoid redundant download/splitting.
+        self.search_result = self._filter_products_missing_in_imagery(self.search_result)
+        if not self.search_result:
+            self._log_status("All requested products are already available in imagery DB")
+            return True
         
         # Now organize only the NEW products by months and apply monthly limits
         monthly_products = self._organize_by_months(self.search_result)

@@ -9,6 +9,7 @@ project_path = os.path.abspath(os.path.join(__file__, '../../../..')).replace("/
 sys.path.append(project_path)
 from config.parser import ConfigParser
 from modules.snap2stamps.bin._3_find_bursts import Burst
+from modules.utils.imagery_db import ImageryDB
 
 class MasterSplitter:
     def __init__(self, project_name="default"):
@@ -16,6 +17,8 @@ class MasterSplitter:
         self.project_name = project_name
         self.config_parser = ConfigParser(os.path.join(project_path, "config", "config.json"))
         self.config = self.config_parser.get_project_config(self.project_name)
+        imagery_root = self.config.get("imagery", {}).get("root_folder")
+        self.imagery_db = ImageryDB(imagery_root, project_name=self.project_name) if imagery_root else None
         self.bar_message = '\n#####################################################################\n'
         self._create_folders()
         # graph2run and outlog will be set per direction in _process_direction
@@ -242,9 +245,38 @@ class MasterSplitter:
                     print(f"PROGRESS:master_split:{k}/{total_folders}:{percent:.1f}")
                     sys.stdout.flush()  # Ensure immediate output
                     
-                # Delete raw data
-                if files[0]:
-                    os.remove(files[0])
+                    # After successful split, register master product in imagery DB (if enabled)
+                    if self.imagery_db:
+                        try:
+                            acq_date = tail[17:25]
+                            # Direction is implied by current_project_name suffix
+                            if current_project_name.endswith("_DESC"):
+                                direction_val = "DESCENDING"
+                            elif current_project_name.endswith("_ASC"):
+                                direction_val = "ASCENDING"
+                            else:
+                                direction_val = self.config.get("search_parameters", {}).get("direction", "DESCENDING")
+                            frame_val = current_config.get("search_parameters", {}).get("frame")
+                            orbit_val = None  # Orbit is not tracked here; imagery_db will accept None
+
+                            dim_path = os.path.join(folder_path, outputname)
+                            data_path = os.path.splitext(dim_path)[0] + ".data"
+                            self.imagery_db.register_product(
+                                project_name=self.project_name,
+                                direction=direction_val,
+                                frame=frame_val,
+                                orbit=orbit_val,
+                                date=acq_date,
+                                produced_dim_path=dim_path,
+                                produced_data_path=data_path,
+                                move_files=False,
+                            )
+                        except Exception as e:
+                            print(f"-> Warning: failed to register master product in imagery DB: {e}")
+
+                    # Delete raw data
+                    if files[0]:
+                        os.remove(files[0])
                 
                 out_file.write(self.bar_message)
 

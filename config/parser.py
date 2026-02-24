@@ -84,6 +84,7 @@ class ConfigParser:
         frame_from_json = None
         mask_from_json = None
         forced_points_from_json = None
+        imagery_root_from_json = None
         
         if os.path.exists(in_json_path):
             try:
@@ -116,6 +117,8 @@ class ConfigParser:
                     # Get MASK and FORCED_POINTS
                     mask_from_json = in_config.get('MASK')
                     forced_points_from_json = in_config.get('FORCED_POINTS')
+                    # Get optional imagery_root (base archive path) from in.json
+                    imagery_root_from_json = in_config.get('imagery_root')
             except (FileNotFoundError, json.JSONDecodeError, KeyError):
                 pass
         
@@ -198,12 +201,30 @@ class ConfigParser:
             aoi_bbox['lat_min'] = bbox_from_json[1]
             aoi_bbox['lon_max'] = bbox_from_json[2]
             aoi_bbox['lat_max'] = bbox_from_json[3]
-            
+        
         # Update MASK and FORCED_POINTS
         if mask_from_json is not None:
             config['MASK'] = mask_from_json
         if forced_points_from_json is not None:
             config['FORCED_POINTS'] = forced_points_from_json
+        
+        # Ensure imagery configuration exists for this project.
+        # This defines a root folder for long-term storage of preprocessed imagery
+        # that can be indexed via SQLite and reused across runs/projects.
+        imagery_cfg = config.get('imagery', {})
+        imagery_root = imagery_cfg.get('root_folder')
+        project_label = config.get('project_name', project_name)
+        # If imagery_root is provided in in.json, treat it as archive base and
+        # create a per-project subfolder under it; otherwise default under project_path.
+        if imagery_root_from_json:
+            base_root = os.path.abspath(str(imagery_root_from_json)).replace('\\', '/')
+            imagery_root = os.path.join(base_root, project_label).replace('\\', '/')
+        elif not imagery_root:
+            imagery_root = os.path.join(project_path, 'imagery', project_label).replace('\\', '/')
+        if not imagery_root.endswith('/'):
+            imagery_root = imagery_root + '/'
+        imagery_cfg['root_folder'] = imagery_root
+        config['imagery'] = imagery_cfg
         
         # Update snap_gpt path based on platform
         plf = platform.system()
