@@ -3,24 +3,31 @@ import json
 import time
 import warnings
 
+from crlink import CRLink
+from modules.snap2stamps import run as run_snap2stamps
+
+# Load main configuration from in.json
 with open("in.json", "r") as config_file:
     config = json.load(config_file)
-    ENGINE = config["ENGINE"]
-    if ENGINE == "PYTHON":
-        from stamps_py import StaMPSEXE
-    elif ENGINE == "MATLAB":
-        from stamps_mat import StaMPSEXE
 
-from crlink import CRLink
-from snap2stamps import Manager
+# Engine for StaMPS backend
+ENGINE = config.get("ENGINE", "PYTHON")
+if ENGINE == "PYTHON":
+    from stamps_py import StaMPSEXE
+elif ENGINE == "MATLAB":
+    from stamps_mat import StaMPSEXE
+else:
+    raise ValueError(f"Unsupported ENGINE value in in.json: {ENGINE}")
 
 # Suppress pkg_resources deprecation warnings
-warnings.filterwarnings("ignore", message="pkg_resources is deprecated as an API", category=UserWarning)
+warnings.filterwarnings(
+    "ignore",
+    message="pkg_resources is deprecated as an API",
+    category=UserWarning,
+)
+
 
 if __name__ == "__main__":
-    with open("in.json", "r") as config_file:
-        config = json.load(config_file)
-
     # Now assign variables from the validated config
     project_name = str(config["PROJECT_NAME"])
     bbox = list(config["BBOX"])
@@ -35,7 +42,9 @@ if __name__ == "__main__":
     max_date = int(config["MAX_DATE"])
     download_range = list(config["DOWNLOAD_RANGE"])
     reest_flag = int(config["REEST"])
-    identity_master = str(config["MASTER"]) if isinstance(config["MASTER"], str) else None
+    identity_master = (
+        str(config["MASTER"]) if isinstance(config["MASTER"], str) else None
+    )
     max_perp = float(config["MAX_PERP"])
     da_threshold = float(config["DA"])
     renew_flag = int(config["RENEW"])
@@ -46,19 +55,19 @@ if __name__ == "__main__":
     ministack_size = int(config["MSIZE"])
     oobj = str(config["OOBJ"])
     n_rovers = int(config["NROVERS"])
+    result_folder = str(config.get("RESULT_FOLDER", ""))
 
     #########################################################
     # Running phases
     #########################################################
     with open("control.json", "r") as control_file:
         control = json.load(control_file)
+
     if control["mamanger_run"]:
-        session = Manager(bbox, direction, frame_no, download_range, max_date, reest_flag, identity_master,
-                        max_perp, da_threshold, renew_flag=renew_flag, process_range=process_range,
-                        stamps_flag=stamps_flag, ptype=ptype,
-                        stack_size=ministack_size, uni=unified_flag, project_name=project_name).run_stages()
+        # Delegate SNAP2STAMPS phase to unified snap2stamps.py
+        run_snap2stamps()
         time.sleep(1)
-    
+
     ps_results = None
     if control["stamps_run"]:
         # StaMPSEXE.run() intelligently handles single orbit (if direction is set)
@@ -80,5 +89,4 @@ if __name__ == "__main__":
                         CRLink(res_path, n_rovers, project_name).run()
         else:
             CRLink(ps_results, n_rovers, project_name).run()
-
 

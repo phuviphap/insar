@@ -25,23 +25,37 @@ from shapely.geometry import Point
 
 project_folder = os.path.split(os.path.abspath(__file__))[0].replace("\\", "/")
 sys.path.append(project_folder)
+project_path = project_folder
 
 from config.parser import ConfigParser
-from modules.python.stamps.flow import run_normal
-from modules.python.tomo.ps_parms import Parms
 
-# Try optional modules
-try:
-    from statsmodels.tsa.seasonal import STL, seasonal_decompose
-    HAVE_STL = True
-except Exception:
-    HAVE_STL = False
+# Select StaMPS Python backend (S1 / TSX / Capella) based on ITYPE in in.json
+_in_json_path = os.path.join(project_path, "in.json")
+if os.path.exists(_in_json_path):
+    try:
+        with open(_in_json_path, "r") as _f:
+            _cfg = json.load(_f)
+        ITYPE = _cfg.get("ITYPE", _cfg.get("itype", 1))
+    except Exception:
+        ITYPE = 1
+else:
+    ITYPE = 1
 
-try:
-    from pykalman import KalmanFilter
-    HAVE_PYKALMAN = True
-except Exception:
-    HAVE_PYKALMAN = False
+# Robust ITYPE check
+ITYPE_VAL = str(ITYPE).upper()
+
+if ITYPE_VAL in ["2", "TSX"]:
+    # TerraSAR-X / TanDEM-X backend
+    from modules.python.tsx.stamps.flow import run_normal
+    from modules.python.tsx.tomo.ps_parms import Parms
+elif ITYPE_VAL in ["3", "CAPELLA"]:
+    # Capella backend
+    from modules.python.capella.stamps.flow import run_normal
+    from modules.python.capella.tomo.ps_parms import Parms
+else:
+    # Default: Sentinel-1 backend (handles ITYPE=1 or "S1")
+    from modules.python.s1.stamps.flow import run_normal
+    from modules.python.s1.tomo.ps_parms import Parms
 
 class StaMPSEXE:
     def __init__(self, oobj="normal", project_name="default"):
