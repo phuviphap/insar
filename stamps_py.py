@@ -948,7 +948,11 @@ class StaMPSEXE:
         # Snap points to grid - set aggregate_overlaps=False to preserve original count
         # interpolated_data = self.snap_points_to_grid(gdf, pixel_size=10, aggregate_overlaps=False)
         interpolated_data = gdf
-        
+
+        # Filter isolated points: keep only those with >= 5 neighbours within 100 m
+        print("   -> Filtering isolated points (< 5 neighbours within 100 m)...")
+        interpolated_data = self._filter_isolated_points(interpolated_data, min_neighbours=5, radius_m=100)
+
         # Ensure proper coordinate conversion back to WGS84
         interpolated_data = interpolated_data.to_crs(epsg=4326)
         interpolated_data = interpolated_data.dropna(subset=['VLOS'])
@@ -988,7 +992,17 @@ class StaMPSEXE:
             first_vals = interpolated_data[first_col].values
             for c in d_cols:
                 interpolated_data[c] = interpolated_data[c] - first_vals
-        
+
+        # Recompute VLOS velocity from the cleaned/re-referenced time-series using auto-detected model
+        print("   -> Recomputing VLOS velocity from displacement time-series...")
+        try:
+            recomputed_vlos = self._recompute_velocity(interpolated_data)
+            interpolated_data = interpolated_data.copy()
+            interpolated_data['VLOS'] = recomputed_vlos.values
+            print(f"   -> VLOS updated (mean: {recomputed_vlos.mean():.4f} mm/yr, std: {recomputed_vlos.std():.4f} mm/yr)")
+        except Exception as e:
+            print(f"   -> Warning: Could not recompute VLOS: {e}")
+
         # Compute residual sigma for original time-series
         print("   -> Computing residual sigma for original time-series...")
         try:
@@ -2189,6 +2203,105 @@ class StaMPSEXE:
             print(f"-> Traceback: {traceback.format_exc()}")
             # Don't raise - allow processing to continue
     
+    def _filter_isolated_points(self, gdf, min_neighbours=5, radius_m=100):
+        """Filter out PS points that have fewer than min_neighbours within radius_m meters.
+
+        Must be called with a GeoDataFrame in a projected CRS (meters).
+
+        Args:
+            gdf: GeoDataFrame in projected CRS
+            min_neighbours: Minimum number of neighbours required within the radius (default: 5)
+            radius_m: Search radius in meters (default: 100)
+
+        Returns:
+            Filtered GeoDataFrame (copy)
+        """
+        if gdf.crs.is_geographic:
+            raise ValueError("GeoDataFrame must be in a projected CRS (meters) for neighbour filtering.")
+
+        coords = np.array([[geom.x, geom.y] for geom in gdf.geometry])
+        tree = cKDTree(coords)
+
+        # query_ball_point counts include the point itself → subtract 1
+        try:
+            counts = tree.query_ball_point(coords, r=radius_m, return_length=True)
+        except TypeError:
+            counts = np.array([len(x) for x in tree.query_ball_point(coords, r=radius_m)])
+
+        mask = (np.asarray(counts) - 1) >= min_neighbours
+        n_before = len(gdf)
+        n_after = int(mask.sum())
+        if n_before > n_after:
+            print(f"   -> Filtered {n_before - n_after} isolated points (< {min_neighbours} neighbours within {radius_m} m); {n_after} points remaining")
+        else:
+            print(f"   -> All {n_before} points pass neighbour filter (≥ {min_neighbours} within {radius_m} m)")
+        return gdf[mask].copy()
+
+    def _recompute_velocity(self, df, min_images=12, min_span_years=1):
+        """Recompute VLOS velocity (mm/yr) from displacement time-series using auto-selected model.
+
+        Mirrors the model selection used in flow.py _ps_plot_v_dao:
+          - n_images >= min_images AND time span >= min_span_years → linear + annual seasonal
+          - otherwise                                               → linear only
+
+        Args:
+            df: DataFrame with DYYYYMMDD displacement columns (mm) and existing 'VLOS' column
+            min_images: Image count threshold for seasonal model (default: 15)
+            min_span_years: Time span threshold (years) for seasonal model (default: 0.8)
+
+        Returns:
+            pandas Series with recomputed velocity (mm/yr), same index as df
+        """
+        d_cols = sorted(
+            [c for c in df.columns if isinstance(c, str) and c.startswith('D') and len(c) == 9],
+            key=lambda x: x[1:]
+        )
+        if len(d_cols) < 2:
+            print("   -> Warning: Not enough D columns for velocity recomputation; keeping original VLOS")
+            return df['VLOS'].copy()
+
+        dates = pd.to_datetime([c[1:] for c in d_cols], format='%Y%m%d')
+        t_years = np.array((dates - dates[0]).days / 365.25, dtype=float)
+        t_span = float(t_years[-1] - t_years[0])
+        n_images = len(d_cols)
+
+        if n_images >= min_images and t_span >= min_span_years:
+            f = 1.0  # annual frequency
+            G = np.column_stack([
+                t_years,
+                np.cos(2 * np.pi * f * t_years),
+                np.sin(2 * np.pi * f * t_years),
+                np.ones(n_images),
+            ])
+            print(f"   -> Recomputing VLOS with seasonal+linear model (n={n_images}, span={t_span:.2f} yr)")
+        else:
+            G = np.column_stack([t_years, np.ones(n_images)])
+            print(f"   -> Recomputing VLOS with linear model (n={n_images}, span={t_span:.2f} yr)")
+
+        D = df[d_cols].to_numpy(dtype=float)  # (n_ps, n_images)
+        velocity = np.full(len(D), np.nan)
+
+        # Fast path: rows without NaN
+        has_nan = np.any(np.isnan(D), axis=1)
+        if np.any(~has_nan):
+            D_clean = D[~has_nan]
+            try:
+                GtG_inv = np.linalg.inv(G.T @ G)
+                m_clean = (GtG_inv @ G.T @ D_clean.T).T  # (n_clean, n_params)
+                velocity[~has_nan] = m_clean[:, 0]
+            except np.linalg.LinAlgError:
+                m_clean = (np.linalg.pinv(G) @ D_clean.T).T
+                velocity[~has_nan] = m_clean[:, 0]
+
+        # Slow path: rows with NaN — fit each point individually with valid obs
+        for i in np.where(has_nan)[0]:
+            valid = ~np.isnan(D[i])
+            if valid.sum() >= G.shape[1]:
+                m_i, _, _, _ = np.linalg.lstsq(G[valid], D[i, valid], rcond=None)
+                velocity[i] = m_i[0]
+
+        return pd.Series(velocity, index=df.index, name='VLOS')
+
     def _process_single_orbit(self, result_folder, orbit_name="ORBIT"):
         """Process a single orbit folder (StaMPS processing and export)."""
         main_folder_name = os.path.basename(os.path.dirname(result_folder))
