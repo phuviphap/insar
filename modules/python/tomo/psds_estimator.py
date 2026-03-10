@@ -33,62 +33,114 @@ class PSDS:
       
     def interf_linking(self):
         """
-        Python version of the MATLAB Intf_PL function.
-        Perform phase linking across coherence matrices.
+        Batched phase linking across all pixels simultaneously.
+        Replaces pixel-by-pixel loop (and the defunct _interf_linking_blocked)
+        with NumPy batched eig/inv + adaptive EMI/MLE selection.
 
-        Parameters:
-        - Coh: np.ndarray, shape (n_slc, n_slc, nlines, nwidths)
-        - N_iter: int, number of iterations for phase linking
-        - reference: int, index of reference SLC (0-based indexing)
-
-        Returns:
-        - phi_PL: np.ndarray, estimated phase, shape (nlines, nwidths, n_slc)
-        - Coh_cal: np.ndarray, coherence metric, shape (nlines, nwidths)
-        - v_PL: np.ndarray, amplitude estimates, shape (nlines, nwidths, n_slc)
+        Reads:  self.coh_matrix  (n_slc, n_slc, nlines, nwidths)
+        Writes: self.phi_PL, self.Coh_cal, self.v_PL
         """
-        # print("-> Performing phase linking...")
         n_slc, _, nlines, nwidths = self.coh_matrix.shape
+        N_pix = nlines * nwidths
 
-        self.phi_PL = np.zeros((nlines, nwidths, n_slc), dtype=np.float32)
-        self.v_PL = np.zeros((nlines, nwidths, n_slc), dtype=np.float32)
-        self.Coh_cal = np.zeros((nlines, nwidths), dtype=np.float32)
+        # (n_slc, n_slc, nlines, nwidths) → (N_pix, n_slc, n_slc)
+        W_batch = (np.transpose(self.coh_matrix, (2, 3, 0, 1))
+                   .reshape(N_pix, n_slc, n_slc).astype(np.complex64))
 
-        # Use block processing if enabled (block_size > 1)
-        if self.block_processing_size > 1:
-            self._interf_linking_blocked(n_slc, nlines, nwidths)
-        else:
-            # Original pixel-by-pixel processing
-            for jj in range(nwidths):
-                for kk in range(nlines):
-                    self.W = self.coh_matrix[:, :, kk, jj]
-                    if not np.all(np.isfinite(self.W)):
-                        continue
+        phi_flat = np.zeros((N_pix, n_slc), dtype=np.float32)
+        v_flat   = np.zeros((N_pix, n_slc), dtype=np.float32)
+        coh_flat = np.zeros(N_pix,          dtype=np.float32)
 
-                    phi, temp_coh, v = self._linking()
-                    self.phi_PL[kk, jj, :] = phi
-                    self.v_PL[kk, jj, :] = v
-                    self.Coh_cal[kk, jj] = (np.sum(np.abs(temp_coh)) - n_slc) / (n_slc**2 - n_slc)
-    
-    def _interf_linking_blocked(self, n_slc, nlines, nwidths):
-        """Vectorized block processing for multiple pixels simultaneously"""
-        block_size = self.block_processing_size
-        
-        for block_row in range(0, nlines, block_size):
-            for block_col in range(0, nwidths, block_size):
-                end_row = min(block_row + block_size, nlines)
-                end_col = min(block_col + block_size, nwidths)
-                
-                # Process each pixel in the block
-                for kk in range(block_row, end_row):
-                    for jj in range(block_col, end_col):
-                        self.W = self.coh_matrix[:, :, kk, jj]
-                        if not np.all(np.isfinite(self.W)):
-                            continue
-                        
-                        phi, temp_coh, v = self._linking()
-                        self.phi_PL[kk, jj, :] = phi
-                        self.v_PL[kk, jj, :] = v
-                        self.Coh_cal[kk, jj] = (np.sum(np.abs(temp_coh)) - n_slc) / (n_slc**2 - n_slc)
+        finite_mask = np.all(np.isfinite(W_batch.reshape(N_pix, -1)), axis=1)
+        if not np.any(finite_mask):
+            self.phi_PL  = phi_flat.reshape(nlines, nwidths, n_slc)
+            self.v_PL    = v_flat.reshape(nlines, nwidths, n_slc)
+            self.Coh_cal = coh_flat.reshape(nlines, nwidths)
+            return
+
+        W_valid = W_batch[finite_mask]           # (M, n_slc, n_slc)
+        M = W_valid.shape[0]
+
+        # Spectral regularization
+        beta = 0.5
+        I    = np.eye(n_slc, dtype=np.float32)
+        W_valid = (1.0 - beta) * W_valid + beta * I
+
+        # Batched inverse + R
+        try:
+            W_inv = np.linalg.inv(W_valid + 1e-14 * I)
+        except np.linalg.LinAlgError:
+            W_inv = np.linalg.pinv(W_valid + 1e-14 * I)
+        R_batch = W_valid * np.abs(W_inv)
+        R_batch = np.where(np.isfinite(R_batch), R_batch, 1e-14)
+
+        # Per-pixel adaptive method selection
+        off_diag_mask = ~np.eye(n_slc, dtype=bool)
+        mean_coh = np.mean(np.abs(W_valid[:, off_diag_mask[np.newaxis].repeat(M, 0)
+                                          .reshape(M, n_slc, n_slc)]),
+                           axis=1)   # simplified broadcast below:
+        mean_coh = np.mean(np.abs(W_valid).reshape(M, n_slc * n_slc)
+                           [:, off_diag_mask.flatten()], axis=1)   # (M,)
+
+        use_emi = mean_coh > self.adaptive_coherence_threshold      # (M,) bool
+
+        phi_all = np.zeros((M, n_slc), dtype=np.float32)
+
+        # --- EMI batch (high-coherence pixels) ---
+        if np.any(use_emi):
+            R_emi = R_batch[use_emi]
+            eigvals, eigvecs = np.linalg.eig(R_emi)
+            min_idx_arr = np.argmin(np.real(eigvals), axis=1)
+            best_vecs   = eigvecs[np.arange(len(min_idx_arr)), :, min_idx_arr]
+            phi_emi     = np.angle(best_vecs) - np.angle(best_vecs[:, [self.reference_idx]])
+            phi_all[use_emi] = np.angle(np.exp(1j * phi_emi)).astype(np.float32)
+
+        # --- MLE batch (low-coherence pixels): vectorised inner p-loop ---
+        if np.any(~use_emi):
+            R_mle = R_batch[~use_emi]                               # (K, n_slc, n_slc)
+            K     = R_mle.shape[0]
+            W_mle = W_valid[~use_emi]
+            # SVD initialisation (batched)
+            U, _, _ = np.linalg.svd(W_mle + 1e-14 * I)
+            ref_col = U[:, self.reference_idx, 0:1]                 # (K, 1)
+            phi_mle = np.angle(U[:, :, 0] / ref_col)               # (K, n_slc)
+
+            # Use R = W*|W| for MLE (as per original)
+            R_mle2   = W_mle * np.abs(W_mle)
+            diag_R   = np.diagonal(R_mle2, axis1=1, axis2=2)       # (K, n_slc)
+
+            for _ in range(self.max_mle_iterations):
+                phi_prev = phi_mle.copy()
+                exp_phi  = np.exp(-1j * phi_mle)                    # (K, n_slc)
+                # (K, n_slc) = einsum('kij,kj->ki', R^T, exp_phi) − diag*exp_phi
+                S_all    = (np.einsum('kji,kj->ki', R_mle2, exp_phi)
+                            - diag_R * exp_phi)
+                phi_mle  = -np.angle(S_all).astype(np.float32)
+                if np.max(np.abs(phi_mle - phi_prev)) < self.early_stopping_tolerance:
+                    break
+
+            phi_mle -= phi_mle[:, [self.reference_idx]]
+            phi_all[~use_emi] = np.angle(np.exp(1j * phi_mle)).astype(np.float32)
+
+        # Normalised amplitude vector
+        v_ml  = np.exp(1j * phi_all)
+        norms = np.linalg.norm(v_ml, axis=1, keepdims=True)
+        v_ml  = (v_ml / np.where(norms > 0, norms, 1.0)).real.astype(np.float32)
+
+        # Coh_cal
+        O       = np.exp(1j * phi_all)
+        O_outer = np.conj(O[:, :, np.newaxis]) * O[:, np.newaxis, :]
+        W_cal   = O_outer * W_valid
+        coh_vals = ((np.sum(np.abs(W_cal), axis=(1, 2)) - n_slc)
+                    / (n_slc ** 2 - n_slc)).astype(np.float32)
+
+        phi_flat[finite_mask] = phi_all
+        v_flat[finite_mask]   = v_ml
+        coh_flat[finite_mask] = coh_vals
+
+        self.phi_PL  = phi_flat.reshape(nlines, nwidths, n_slc)
+        self.v_PL    = v_flat.reshape(nlines, nwidths, n_slc)
+        self.Coh_cal = coh_flat.reshape(nlines, nwidths)
 
     def _linking(self, method=2):
         """
@@ -140,25 +192,19 @@ class PSDS:
         elif method == 2:
             # MLE method with early stopping
             U, _, _ = np.linalg.svd(self.W + 1e-14 * np.eye(N))
-            phi_initial = np.angle(U[:, 0] / U[self.reference_idx, 0])
-            phi_mle = phi_initial.copy()
+            phi_mle = np.angle(U[:, 0] / U[self.reference_idx, 0])
             R = self.W * np.abs(self.W)
             
-            # Iterative refinement with early stopping
+            # Iterative refinement with early stopping — vectorised inner p-loop
+            diag_R = np.diag(R)
             for iteration in range(self.max_mle_iterations):
                 phi_previous = phi_mle.copy()
-                
-                for p in range(N):
-                    not_p = np.delete(np.arange(N), p)
-                    S = R[not_p, p] * np.exp(-1j * phi_initial[not_p])
-                    phi_mle[p] = -np.angle(np.sum(S))
-                
-                # Early stopping check
-                phase_diff = np.max(np.abs(phi_mle - phi_previous))
-                if phase_diff < self.early_stopping_tolerance:
-                    break  # Converged
-                    
-                phi_initial = phi_mle.copy()
+                exp_phi = np.exp(-1j * phi_mle)
+                # sum_{k≠p} R[k,p]*exp(-j*phi[k])  =  R^T @ exp_phi − diag(R)*exp_phi
+                S_all   = R.T @ exp_phi - diag_R * exp_phi
+                phi_mle = -np.angle(S_all)
+                if np.max(np.abs(phi_mle - phi_previous)) < self.early_stopping_tolerance:
+                    break
             
             phi = phi_mle - phi_mle[self.reference_idx]
         else:
@@ -209,43 +255,52 @@ class PSDS:
         self.interfstack["datastack"][mask] = np.abs(self.interfstack["datastack"][mask]) * np.exp(1j * self.phi_PL[mask])
         
     def slc_despeckle(self):
-        # print("-> Reducing speckle noise on SLC stack...")
-        # start_time = time.time()
         nlines, nwidths, npages = self.slcstack["datastack"].shape
         self.slcImg_despeckle = np.abs(self.slcstack["datastack"])
-        
-        CalWin = self.shp["CalWin"]
+
+        CalWin    = self.shp["CalWin"]
         RadiusRow = (CalWin[0] - 1) // 2
         RadiusCol = (CalWin[1] - 1) // 2
-        slcstack = np.pad(self.slcImg_despeckle.astype(np.float32),
-                          ((RadiusRow, RadiusRow), (RadiusCol, RadiusCol), (0, 0)),
-                          mode='symmetric')
-        
-        # Get the actual dimensions of the SHP data
-        _, total_pixels = self.shp["PixelInd"].shape
-        shp_width = total_pixels // nlines
-        
-        for ii in range(npages):
-            temp = slcstack[:, :, ii]
-            for jj in range(nwidths):
-                for kk in range(nlines):
-                    x_global = jj + RadiusCol
-                    y_global = kk + RadiusRow
-                    MliWindow = temp[y_global - RadiusRow: y_global + RadiusRow + 1,
-                                    x_global - RadiusCol: x_global + RadiusCol + 1]
-                    
-                    # Calculate the pixel index in the SHP data
-                    pixel_idx = kk * shp_width + jj
-                    if pixel_idx >= total_pixels:
-                        continue
-                        
-                    # Get the mask for this pixel
-                    mask = self.shp["PixelInd"][:, pixel_idx]
-                    MliValues = MliWindow.flatten()[mask]
-                    self.slcImg_despeckle[kk, jj, ii] = np.mean(MliValues)
+        wh = 2 * RadiusRow + 1
+        ww = 2 * RadiusCol + 1
 
-        # elapsed = time.time() - start_time
-        # print(f"-> DeSpeckling operation completed in {elapsed / 60:.2f} minute(s).")
+        shp_pix = self.shp["PixelInd"]                              # (wh*ww, total_pixels)
+        _, total_pixels = shp_pix.shape
+        N_pix   = nlines * nwidths
+
+        # Build column indices matching original indexing: pixel_idx = kk * shp_width + jj
+        # shp_width = total_pixels // nlines  (may differ from nwidths if SHP computed on a larger tile)
+        shp_width = total_pixels // nlines
+        col_idx   = np.arange(nwidths)                              # (nwidths,)
+        row_idx   = np.arange(nlines)                               # (nlines,)
+        pixel_idx = (row_idx[:, np.newaxis] * shp_width
+                     + col_idx[np.newaxis, :]).flatten()            # (nlines*nwidths,) row-major
+        valid_pix = pixel_idx < total_pixels
+
+        shp_sub   = shp_pix[:, pixel_idx[valid_pix]]               # (wh*ww, N_valid)
+        counts    = np.maximum(shp_sub.sum(axis=0), 1).astype(np.float32)
+
+        for ii in range(npages):
+            band   = self.slcImg_despeckle[:, :, ii].astype(np.float32)
+            padded = np.pad(band, ((RadiusRow, RadiusRow), (RadiusCol, RadiusCol)), mode='symmetric')
+
+            # All sliding windows → (nlines, nwidths, wh, ww)
+            s = padded.strides
+            windows = np.lib.stride_tricks.as_strided(
+                padded,
+                shape=(nlines, nwidths, wh, ww),
+                strides=(s[0], s[1], s[0], s[1])
+            )
+            # Row-major flatten: (N_pix, wh*ww)
+            wins_flat = windows.reshape(N_pix, wh * ww)
+
+            # Vectorised SHP mean for valid pixels
+            wins_valid = wins_flat[valid_pix]                       # (N_valid, wh*ww)
+            means = (wins_valid * shp_sub.T).sum(axis=1) / counts  # (N_valid,)
+
+            out = self.slcImg_despeckle[:, :, ii].flatten()
+            out[valid_pix] = means
+            self.slcImg_despeckle[:, :, ii] = out.reshape(nlines, nwidths)
         
     def slc_filtering(self):
         # print("-> Applying filter strategies on SLC stack...")

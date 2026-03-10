@@ -25,37 +25,77 @@ class ComSAR:
       
     def interf_linking(self, coh, idx=None):
         """
-        Python version of the MATLAB Intf_PL function.
-        Perform phase linking across coherence matrices.
+        Batched phase linking across all pixels simultaneously.
+        Replaces pixel-by-pixel loop with NumPy batched eig/inv.
 
         Parameters:
-        - Coh: np.ndarray, shape (n_slc, n_slc, nlines, nwidths)
-        - N_iter: int, number of iterations for phase linking
-        - reference: int, index of reference SLC (0-based indexing)
+        - coh: np.ndarray, shape (n_slc, n_slc, nlines, nwidths)
+        - idx: reference SLC index (default: self.reference_idx)
 
         Returns:
-        - phi_PL: np.ndarray, estimated phase, shape (nlines, nwidths, n_slc)
-        - Coh_cal: np.ndarray, coherence metric, shape (nlines, nwidths)
-        - v_PL: np.ndarray, amplitude estimates, shape (nlines, nwidths, n_slc)
+        - phi_PL:  (nlines, nwidths, n_slc)  float32
+        - Coh_cal: (nlines, nwidths)          float32
+        - v_PL:    (nlines, nwidths, n_slc)   float32
         """
+        if idx is None:
+            idx = self.reference_idx
+
         n_slc, _, nlines, nwidths = coh.shape
+        N_pix = nlines * nwidths
 
-        phi_PL = np.zeros((nlines, nwidths, n_slc), dtype=np.float32)
-        v_PL = np.zeros((nlines, nwidths, n_slc), dtype=np.float32)
-        Coh_cal = np.zeros((nlines, nwidths), dtype=np.float32)
+        # (n_slc, n_slc, nlines, nwidths) → (N_pix, n_slc, n_slc)
+        W_batch = np.transpose(coh, (2, 3, 0, 1)).reshape(N_pix, n_slc, n_slc).astype(np.complex64)
 
-        for jj in range(nwidths):
-            for kk in range(nlines):
-                self.W = coh[:, :, kk, jj]
-                if not np.all(np.isfinite(self.W)):
-                    continue
+        phi_flat = np.zeros((N_pix, n_slc), dtype=np.float32)
+        v_flat   = np.zeros((N_pix, n_slc), dtype=np.float32)
+        coh_flat = np.zeros(N_pix, dtype=np.float32)
 
-                phi, temp_coh, v = self._linking(idx=idx)
-                phi_PL[kk, jj, :] = phi
-                v_PL[kk, jj, :] = v
-                Coh_cal[kk, jj] = (np.sum(np.abs(temp_coh)) - n_slc) / (n_slc**2 - n_slc)
-        
-        return phi_PL, Coh_cal, v_PL
+        finite_mask = np.all(np.isfinite(W_batch.reshape(N_pix, -1)), axis=1)
+        if not np.any(finite_mask):
+            return (phi_flat.reshape(nlines, nwidths, n_slc),
+                    coh_flat.reshape(nlines, nwidths),
+                    v_flat.reshape(nlines, nwidths, n_slc))
+
+        W_valid = W_batch[finite_mask]           # (M, n_slc, n_slc)
+
+        # Spectral regularization
+        beta = 0.5
+        I    = np.eye(n_slc, dtype=np.float32)
+        W_valid = (1.0 - beta) * W_valid + beta * I
+
+        # Batched inverse + R = W * |W_inv|
+        W_inv   = np.linalg.inv(W_valid + 1e-14 * I)   # (M, n_slc, n_slc)
+        R_batch = W_valid * np.abs(W_inv)
+        R_batch = np.where(np.isfinite(R_batch), R_batch, 1e-14)
+
+        # Batched EMI: eigendecomposition on all valid pixels at once
+        eigvals, eigvecs = np.linalg.eig(R_batch)       # (M, n_slc), (M, n_slc, n_slc)
+        min_idx_arr      = np.argmin(np.real(eigvals), axis=1)   # (M,)
+        best_vecs        = eigvecs[np.arange(len(min_idx_arr)), :, min_idx_arr]  # (M, n_slc)
+
+        phi_all = np.angle(best_vecs) - np.angle(best_vecs[:, [idx]])  # (M, n_slc)
+        phi_all = np.angle(np.exp(1j * phi_all)).astype(np.float32)
+
+        # Normalised amplitude vector
+        v_ml   = np.exp(1j * phi_all)
+        norms  = np.linalg.norm(v_ml, axis=1, keepdims=True)
+        v_ml   = (v_ml / np.where(norms > 0, norms, 1.0)).real.astype(np.float32)
+
+        # Coh_cal: mean off-diagonal |W_cal|
+        # W_cal[i,j,k] = conj(O[i,j]) * O[i,k] * W_valid[i,j,k]
+        O       = np.exp(1j * phi_all)                                 # (M, n_slc)
+        O_outer = np.conj(O[:, :, np.newaxis]) * O[:, np.newaxis, :]  # (M, n_slc, n_slc)
+        W_cal   = O_outer * W_valid
+        coh_vals = ((np.sum(np.abs(W_cal), axis=(1, 2)) - n_slc)
+                    / (n_slc ** 2 - n_slc)).astype(np.float32)
+
+        phi_flat[finite_mask] = phi_all
+        v_flat[finite_mask]   = v_ml
+        coh_flat[finite_mask] = coh_vals
+
+        return (phi_flat.reshape(nlines, nwidths, n_slc),
+                coh_flat.reshape(nlines, nwidths),
+                v_flat.reshape(nlines, nwidths, n_slc))
 
     def _linking(self, idx=None, method=1):
         """
@@ -97,16 +137,15 @@ class ComSAR:
             phi = phi_emi - phi_emi[idx]
 
         elif method == 2:
-            # MLE method - match MATLAB's implementation
+            # MLE method - vectorized inner loop (no per-p iteration)
             U, _, _ = np.linalg.svd(self.W + 1e-14 * np.eye(N, dtype=np.float32))
-            phi_initial = np.angle(U[:, 0] / U[idx, 0])
-            phi_mle = phi_initial.copy()
+            phi_mle = np.angle(U[:, 0] / U[idx, 0])
+            diag_R  = np.diag(R)
             for _ in range(10):  # N_iter=10 in MATLAB
-                for p in range(N):
-                    not_p = np.delete(np.arange(N), p)
-                    S = R[not_p, p] * np.exp(-1j * phi_initial[not_p])  # Element-wise multiplication
-                    phi_mle[p] = -np.angle(np.sum(S))
-                phi_initial = phi_mle.copy()
+                # sum_{k≠p} R[k,p]*exp(-j*phi[k])  =  R^T @ exp_phi − diag(R)*exp_phi
+                exp_phi = np.exp(-1j * phi_mle)
+                S_all   = R.T @ exp_phi - diag_R * exp_phi
+                phi_mle = -np.angle(S_all)
             phi = phi_mle - phi_mle[idx]
 
         else:
@@ -157,39 +196,46 @@ class ComSAR:
         Dphi = np.exp(1j * np.angle(data_ii * np.conj(data_ss)))  # Element-wise multiplication
         Intf = np.sqrt(m1_chunk * m2_chunk) * Dphi  # Element-wise multiplication
         
-        # Pad data for window operations - match MATLAB's padarray
-        m1 = np.pad(m1_chunk, ((RadiusRow, RadiusRow), (RadiusCol, RadiusCol)), mode='symmetric')
-        m2 = np.pad(m2_chunk, ((RadiusRow, RadiusRow), (RadiusCol, RadiusCol)), mode='symmetric')
-        Intf = np.pad(Intf, ((RadiusRow, RadiusRow), (RadiusCol, RadiusCol)), mode='symmetric')
-        
-        # Initialize result array
-        result = np.zeros((nlines, chunk_width), dtype=np.float32)
-        
-        # Process each pixel in the chunk
-        for jj in range(chunk_width):
-            for kk in range(nlines):
-                x_local = jj + RadiusCol
-                y_local = kk + RadiusRow
-                
-                # Extract windows
-                m_win = m1[y_local - RadiusRow:y_local + RadiusRow + 1,
-                          x_local - RadiusCol:x_local + RadiusCol + 1].flatten()
-                s_win = m2[y_local - RadiusRow:y_local + RadiusRow + 1,
-                          x_local - RadiusCol:x_local + RadiusCol + 1].flatten()
-                i_win = Intf[y_local - RadiusRow:y_local + RadiusRow + 1,
-                            x_local - RadiusCol:x_local + RadiusCol + 1].flatten()
-                
-                # Get pixel indices
-                global_pixel_idx = (chunk_start + jj) * nlines + kk
-                pix_inds = shp_pixelind[:, global_pixel_idx]
-                
-                # Calculate coherence - match MATLAB
-                nu = np.sum(i_win[pix_inds])
-                de1 = np.sum(m_win[pix_inds])
-                de2 = np.sum(s_win[pix_inds])
-                
-                result[kk, jj] = nu / np.sqrt(de1 * de2)  # Element-wise multiplication
-        
+        # Pad once for window operations
+        wh = 2 * RadiusRow + 1
+        ww = 2 * RadiusCol + 1
+        m1p = np.pad(m1_chunk, ((RadiusRow, RadiusRow), (RadiusCol, RadiusCol)), mode='symmetric')
+        m2p = np.pad(m2_chunk, ((RadiusRow, RadiusRow), (RadiusCol, RadiusCol)), mode='symmetric')
+        Ip  = np.pad(Intf,     ((RadiusRow, RadiusRow), (RadiusCol, RadiusCol)), mode='symmetric')
+
+        # Extract all sliding windows at once via stride_tricks → (nlines, chunk_width, wh, ww)
+        def _sliding(arr):
+            s = arr.strides
+            return np.lib.stride_tricks.as_strided(
+                arr,
+                shape=(nlines, chunk_width, wh, ww),
+                strides=(s[0], s[1], s[0], s[1])
+            )
+
+        # Transpose to column-major flat order (jj*nlines+kk) to match shp_pixelind columns
+        m1_wins = _sliding(m1p).transpose(1, 0, 2, 3).reshape(nlines * chunk_width, wh * ww)
+        m2_wins = _sliding(m2p).transpose(1, 0, 2, 3).reshape(nlines * chunk_width, wh * ww)
+        I_wins  = _sliding(Ip).transpose(1, 0, 2, 3).reshape(nlines * chunk_width, wh * ww)
+
+        # Gather SHP masks for all pixels in this chunk (column-major: jj*nlines+kk)
+        col_range  = np.arange(chunk_start, chunk_end)              # (chunk_width,)
+        row_range  = np.arange(nlines)                              # (nlines,)
+        global_idx = (col_range[:, np.newaxis] * nlines
+                      + row_range[np.newaxis, :]).reshape(-1)       # (N_pix,)
+        chunk_shp  = shp_pixelind[:, global_idx]                    # (wh*ww, N_pix)
+
+        # Vectorised coherence: no Python loops over pixels
+        shp_T  = chunk_shp.T.astype(np.float32)                    # (N_pix, wh*ww)
+        nu_all  = (I_wins  * shp_T).sum(axis=1)                    # complex (N_pix,)
+        de1_all = (m1_wins * shp_T).sum(axis=1)                    # real
+        de2_all = (m2_wins * shp_T).sum(axis=1)                    # real
+        denom   = np.sqrt(de1_all * de2_all)
+        safe    = np.where(denom > 0, denom, 1.0)
+        result_flat = (nu_all / safe).real.astype(np.float32)       # preserve original real-part behaviour
+
+        # Reshape back to (nlines, chunk_width): flat index = jj*nlines + kk
+        result = result_flat.reshape(chunk_width, nlines).T
+
         return ii, ss, chunk_start, chunk_end, result
 
     def slc_cov(self, data, shp):
@@ -279,28 +325,37 @@ class ComSAR:
         print("-> Reducing speckle noise on SLC stack...")
         nlines, nwidths, npages = data.shape
         self.slcImg_despeckle = np.abs(data)
-        
-        CalWin = self.shp["CalWin"]
+
+        CalWin    = self.shp["CalWin"]
         RadiusRow = (CalWin[0] - 1) // 2
         RadiusCol = (CalWin[1] - 1) // 2
-        
-        # Pad data - match MATLAB's padarray
-        slcstack = np.pad(self.slcImg_despeckle.astype(np.float32),
-                          ((RadiusRow, RadiusRow), (RadiusCol, RadiusCol), (0, 0)),
-                          mode='symmetric')
-        
+        wh = 2 * RadiusRow + 1
+        ww = 2 * RadiusCol + 1
+        N_pix = nlines * nwidths
+
+        # SHP masks: (wh*ww, nlines*nwidths), column-major (jj*nlines+kk)
+        shp_pix = self.shp["PixelInd"]                              # (wh*ww, N_pix)
+        counts  = np.maximum(shp_pix.sum(axis=0), 1).astype(np.float32)  # (N_pix,)
+
         for ii in tqdm(range(npages), total=npages, desc="   -> ADP. DESPECKLING: ", unit="pair"):
-            temp = slcstack[:, :, ii]
-            num = 0
-            for jj in range(nwidths):
-                for kk in range(nlines):
-                    x_global = jj + RadiusCol
-                    y_global = kk + RadiusRow
-                    MliWindow = temp[y_global - RadiusRow: y_global + RadiusRow + 1,
-                                    x_global - RadiusCol: x_global + RadiusCol + 1]
-                    MliValues = MliWindow.flatten()[self.shp["PixelInd"][:, num]]
-                    self.slcImg_despeckle[kk, jj, ii] = np.mean(MliValues)
-                    num += 1
+            band   = self.slcImg_despeckle[:, :, ii].astype(np.float32)
+            padded = np.pad(band, ((RadiusRow, RadiusRow), (RadiusCol, RadiusCol)), mode='symmetric')
+
+            # All sliding windows at once → (nlines, nwidths, wh, ww)
+            s = padded.strides
+            windows = np.lib.stride_tricks.as_strided(
+                padded,
+                shape=(nlines, nwidths, wh, ww),
+                strides=(s[0], s[1], s[0], s[1])
+            )
+            # Column-major flatten: (N_pix=nwidths*nlines, wh*ww) via transpose(1,0,2,3)
+            wins_flat = windows.transpose(1, 0, 2, 3).reshape(N_pix, wh * ww)
+
+            # Vectorised SHP mean: sum of selected values / count
+            means = (wins_flat * shp_pix.T).sum(axis=1) / counts   # (N_pix,)
+
+            # Reshape column-major back to (nlines, nwidths)
+            self.slcImg_despeckle[:, :, ii] = means.reshape(nwidths, nlines).T
         
     def interf_export(self, path, extension):
         """
