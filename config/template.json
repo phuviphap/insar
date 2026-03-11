@@ -27,6 +27,8 @@
     "OOBJ": "normal",
     "NROVERS": 2,
     "ENGINE": "PYTHON",
+    "tomo_phase_linking_method": "pta",
+    "tomo_shp_test": "ad",
     "gamma_change_convergence": 0.005,
     "filter_grid_size": 10,
     "clap_win": 32,

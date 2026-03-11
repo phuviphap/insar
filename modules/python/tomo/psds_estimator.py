@@ -3,8 +3,9 @@ import numpy as np
 class PSDS:
     def __init__(self, coh_matrix, slcstack, interfstack, slc_filename, interf_filename, shp, reference_idx,
                  InSAR_path, bronumthre, cohthre, cohthre_slc_filt, InSAR_processor,
-                 max_mle_iterations=10, early_stopping_tolerance=1e-4, 
-                 block_processing_size=1, adaptive_coherence_threshold=0.6):
+                 max_mle_iterations=10, early_stopping_tolerance=1e-4,
+                 block_processing_size=1, adaptive_coherence_threshold=0.6,
+                 phase_linking_method='adaptive'):
         
         self.coh_matrix = coh_matrix
         self.slcstack = slcstack
@@ -30,12 +31,20 @@ class PSDS:
         self.early_stopping_tolerance = early_stopping_tolerance
         self.block_processing_size = block_processing_size
         self.adaptive_coherence_threshold = adaptive_coherence_threshold
+        self.phase_linking_method = phase_linking_method  # 'adaptive', 'emi', 'mle', 'pta'
       
-    def interf_linking(self):
+    def interf_linking(self, method='adaptive'):
         """
         Batched phase linking across all pixels simultaneously.
-        Replaces pixel-by-pixel loop (and the defunct _interf_linking_blocked)
-        with NumPy batched eig/inv + adaptive EMI/MLE selection.
+        Replaces pixel-by-pixel loop with NumPy batched eig/inv.
+
+        Parameters
+        ----------
+        method : str
+            'adaptive' (default) — EMI for high-coherence pixels, MLE for low-coherence.
+            'emi'      — Eigenvalue Minimisation Integration for all pixels.
+            'mle'      — Maximum Likelihood Estimation (R = W*|W_inv|) for all pixels.
+            'pta'      — Phase Triangulation Algorithm (R = W*|W|, no inversion) for all.
 
         Reads:  self.coh_matrix  (n_slc, n_slc, nlines, nwidths)
         Writes: self.phi_PL, self.Coh_cal, self.v_PL
@@ -74,53 +83,66 @@ class PSDS:
         R_batch = W_valid * np.abs(W_inv)
         R_batch = np.where(np.isfinite(R_batch), R_batch, 1e-14)
 
-        # Per-pixel adaptive method selection
-        off_diag_mask = ~np.eye(n_slc, dtype=bool)
-        mean_coh = np.mean(np.abs(W_valid[:, off_diag_mask[np.newaxis].repeat(M, 0)
-                                          .reshape(M, n_slc, n_slc)]),
-                           axis=1)   # simplified broadcast below:
-        mean_coh = np.mean(np.abs(W_valid).reshape(M, n_slc * n_slc)
-                           [:, off_diag_mask.flatten()], axis=1)   # (M,)
-
-        use_emi = mean_coh > self.adaptive_coherence_threshold      # (M,) bool
-
         phi_all = np.zeros((M, n_slc), dtype=np.float32)
 
-        # --- EMI batch (high-coherence pixels) ---
-        if np.any(use_emi):
-            R_emi = R_batch[use_emi]
-            eigvals, eigvecs = np.linalg.eig(R_emi)
-            min_idx_arr = np.argmin(np.real(eigvals), axis=1)
-            best_vecs   = eigvecs[np.arange(len(min_idx_arr)), :, min_idx_arr]
-            phi_emi     = np.angle(best_vecs) - np.angle(best_vecs[:, [self.reference_idx]])
-            phi_all[use_emi] = np.angle(np.exp(1j * phi_emi)).astype(np.float32)
+        # ------------------------------------------------------------------ #
+        # Helper: run batched EMI on a sub-batch of R matrices                #
+        # ------------------------------------------------------------------ #
+        def _emi_batch(R_sub):
+            eigvals, eigvecs = np.linalg.eig(R_sub)
+            min_idx = np.argmin(np.real(eigvals), axis=1)
+            best    = eigvecs[np.arange(len(min_idx)), :, min_idx]
+            phi     = np.angle(best) - np.angle(best[:, [self.reference_idx]])
+            return np.angle(np.exp(1j * phi)).astype(np.float32)
 
-        # --- MLE batch (low-coherence pixels): vectorised inner p-loop ---
-        if np.any(~use_emi):
-            R_mle = R_batch[~use_emi]                               # (K, n_slc, n_slc)
-            K     = R_mle.shape[0]
-            W_mle = W_valid[~use_emi]
-            # SVD initialisation (batched)
-            U, _, _ = np.linalg.svd(W_mle + 1e-14 * I)
-            ref_col = U[:, self.reference_idx, 0:1]                 # (K, 1)
-            phi_mle = np.angle(U[:, :, 0] / ref_col)               # (K, n_slc)
-
-            # Use R = W*|W| for MLE (as per original)
-            R_mle2   = W_mle * np.abs(W_mle)
-            diag_R   = np.diagonal(R_mle2, axis1=1, axis2=2)       # (K, n_slc)
-
+        # ------------------------------------------------------------------ #
+        # Helper: run batched iterative update (MLE or PTA) on a sub-batch    #
+        # ------------------------------------------------------------------ #
+        def _iter_batch(R_sub, W_sub):
+            K = R_sub.shape[0]
+            U, _, _ = np.linalg.svd(W_sub + 1e-14 * I)
+            ref_col = U[:, self.reference_idx, 0:1]                  # (K, 1)
+            phi     = np.angle(U[:, :, 0] / ref_col)                 # (K, n_slc)
+            diag_R  = np.diagonal(R_sub, axis1=1, axis2=2)           # (K, n_slc)
             for _ in range(self.max_mle_iterations):
-                phi_prev = phi_mle.copy()
-                exp_phi  = np.exp(-1j * phi_mle)                    # (K, n_slc)
-                # (K, n_slc) = einsum('kij,kj->ki', R^T, exp_phi) − diag*exp_phi
-                S_all    = (np.einsum('kji,kj->ki', R_mle2, exp_phi)
+                phi_prev = phi.copy()
+                exp_phi  = np.exp(-1j * phi)
+                S_all    = (np.einsum('kji,kj->ki', R_sub, exp_phi)
                             - diag_R * exp_phi)
-                phi_mle  = -np.angle(S_all).astype(np.float32)
-                if np.max(np.abs(phi_mle - phi_prev)) < self.early_stopping_tolerance:
+                phi      = -np.angle(S_all).astype(np.float32)
+                if np.max(np.abs(phi - phi_prev)) < self.early_stopping_tolerance:
                     break
+            phi -= phi[:, [self.reference_idx]]
+            return np.angle(np.exp(1j * phi)).astype(np.float32)
 
-            phi_mle -= phi_mle[:, [self.reference_idx]]
-            phi_all[~use_emi] = np.angle(np.exp(1j * phi_mle)).astype(np.float32)
+        # ------------------------------------------------------------------ #
+        # Dispatch by method                                                   #
+        # ------------------------------------------------------------------ #
+        if method == 'emi':
+            phi_all = _emi_batch(R_batch)
+
+        elif method == 'mle':
+            # MLE: unified R = W * |W_inv| (same as EMI coherence matrix)
+            phi_all = _iter_batch(R_batch, W_valid)
+
+        elif method == 'pta':
+            # PTA: Phase Triangulation Algorithm — R = W * |W|, no inversion needed.
+            R_pta = W_valid * np.abs(W_valid)
+            R_pta = np.where(np.isfinite(R_pta), R_pta, 1e-14)
+            phi_all = _iter_batch(R_pta, W_valid)
+
+        else:  # 'adaptive' (default): EMI for high-coh, MLE for low-coh
+            off_diag_mask = ~np.eye(n_slc, dtype=bool)
+            mean_coh = np.mean(np.abs(W_valid).reshape(M, n_slc * n_slc)
+                               [:, off_diag_mask.flatten()], axis=1)   # (M,)
+            use_emi  = mean_coh > self.adaptive_coherence_threshold     # (M,) bool
+
+            if np.any(use_emi):
+                phi_all[use_emi] = _emi_batch(R_batch[use_emi])
+
+            if np.any(~use_emi):
+                phi_all[~use_emi] = _iter_batch(R_batch[~use_emi],
+                                                W_valid[~use_emi])
 
         # Normalised amplitude vector
         v_ml  = np.exp(1j * phi_all)
@@ -190,12 +212,12 @@ class PSDS:
             phi_emi = np.angle(eigvecs[:, min_idx])
             phi = phi_emi - phi_emi[self.reference_idx]
         elif method == 2:
-            # MLE method with early stopping
+            # MLE method — uses unified R = W * |W_inv| (same as EMI)
             U, _, _ = np.linalg.svd(self.W + 1e-14 * np.eye(N))
             phi_mle = np.angle(U[:, 0] / U[self.reference_idx, 0])
-            R = self.W * np.abs(self.W)
-            
+
             # Iterative refinement with early stopping — vectorised inner p-loop
+            # R already computed above as W * |W_inv|
             diag_R = np.diag(R)
             for iteration in range(self.max_mle_iterations):
                 phi_previous = phi_mle.copy()
@@ -205,10 +227,32 @@ class PSDS:
                 phi_mle = -np.angle(S_all)
                 if np.max(np.abs(phi_mle - phi_previous)) < self.early_stopping_tolerance:
                     break
-            
+
             phi = phi_mle - phi_mle[self.reference_idx]
+
+        elif method == 3:
+            # PTA: Phase Triangulation Algorithm (Samiei-Esfahany 2016)
+            # Uses R_pta = W * |W| — no matrix inversion required.
+            # Simpler and faster than MLE; intermediate accuracy between EMI and MLE.
+            R_pta = self.W * np.abs(self.W)
+            R_pta[~np.isfinite(R_pta)] = 1e-14
+
+            U, _, _ = np.linalg.svd(self.W + 1e-14 * np.eye(N))
+            phi_mle = np.angle(U[:, 0] / U[self.reference_idx, 0])
+
+            diag_R_pta = np.diag(R_pta)
+            for iteration in range(self.max_mle_iterations):
+                phi_previous = phi_mle.copy()
+                exp_phi = np.exp(-1j * phi_mle)
+                S_all   = R_pta.T @ exp_phi - diag_R_pta * exp_phi
+                phi_mle = -np.angle(S_all)
+                if np.max(np.abs(phi_mle - phi_previous)) < self.early_stopping_tolerance:
+                    break
+
+            phi = phi_mle - phi_mle[self.reference_idx]
+
         else:
-            raise ValueError("Unknown method. Use 1 for EMI, 2 for MLE.")
+            raise ValueError("Unknown method. Use 1=EMI, 2=MLE, 3=PTA.")
 
         # Normalize phase
         phi = np.angle(np.exp(1j * phi))
@@ -345,7 +389,7 @@ class PSDS:
             del self.slcImg_despeckle
 
     def run(self):
-        self.interf_linking()
+        self.interf_linking(method=self.phase_linking_method)
         self.interf_filtering()
         self.slc_despeckle()
         self.slc_filtering()

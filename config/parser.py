@@ -1,6 +1,7 @@
 # type: ignore
 import json
 import os
+import time
 import psutil
 import platform
 from typing import Optional, Dict, Any, List, Union
@@ -8,9 +9,10 @@ import distro
 import subprocess
 
 class ConfigParser:
-    def __init__(self, config_path: str):
+    def __init__(self, config_path: str, readonly: bool = False):
         # Normalize config_path to absolute path using actual file system
         self.config_path = os.path.abspath(config_path).replace('\\', '/')
+        self.readonly = readonly
         self.config = self._load_config()
         # Derive project_path from config.json location: config.json is at project_path/config/config.json
         # Use actual file system path, not the string path
@@ -18,14 +20,21 @@ class ConfigParser:
         self.project_path = os.path.abspath(os.path.dirname(config_dir)).replace('\\', '/')
         
     def _load_config(self) -> Dict[str, Any]:
-        """Load configuration from JSON file"""
-        try:
-            with open(self.config_path, 'r') as f:
-                return json.load(f)
-        except FileNotFoundError:
-            raise FileNotFoundError(f"Configuration file not found at {self.config_path}")
-        except json.JSONDecodeError:
-            raise ValueError(f"Invalid JSON format in configuration file {self.config_path}")
+        """Load configuration from JSON file, with one retry for transient write contention"""
+        for attempt in range(2):
+            try:
+                with open(self.config_path, 'r') as f:
+                    content = f.read()
+                if not content.strip():
+                    raise json.JSONDecodeError("empty file", "", 0)
+                return json.loads(content)
+            except FileNotFoundError:
+                raise FileNotFoundError(f"Configuration file not found at {self.config_path}")
+            except json.JSONDecodeError:
+                if attempt == 0:
+                    time.sleep(0.1)
+                    continue
+                raise ValueError(f"Invalid JSON format in configuration file {self.config_path}")
     
     def reload_config(self) -> None:
         """Reload configuration from JSON file to get latest values"""
@@ -84,6 +93,8 @@ class ConfigParser:
         frame_from_json = None
         mask_from_json = None
         forced_points_from_json = None
+        phase_linking_from_json = None
+        shp_test_from_json = None
         
         if os.path.exists(in_json_path):
             try:
@@ -116,6 +127,10 @@ class ConfigParser:
                     # Get MASK and FORCED_POINTS
                     mask_from_json = in_config.get('MASK')
                     forced_points_from_json = in_config.get('FORCED_POINTS')
+
+                    # Override phase linking method if specified in in.json
+                    phase_linking_from_json = in_config.get('tomo_phase_linking_method')
+                    shp_test_from_json = in_config.get('tomo_shp_test')
             except (FileNotFoundError, json.JSONDecodeError, KeyError):
                 pass
         
@@ -204,6 +219,12 @@ class ConfigParser:
             config['MASK'] = mask_from_json
         if forced_points_from_json is not None:
             config['FORCED_POINTS'] = forced_points_from_json
+        if phase_linking_from_json is not None:
+            config.setdefault('processing_parameters', {}).setdefault(
+                'psds_optimization', {})['phase_linking_method'] = phase_linking_from_json
+        if shp_test_from_json is not None:
+            config.setdefault('processing_parameters', {}).setdefault(
+                'psds_optimization', {})['shp_test'] = shp_test_from_json
         
         # Update snap_gpt path based on platform
         plf = platform.system()
@@ -298,9 +319,19 @@ class ConfigParser:
         self._save_config()
     
     def _save_config(self) -> None:
-        """Save configuration to JSON file"""
-        with open(self.config_path, 'w') as f:
-            json.dump(self.config, f, indent=2)
+        """Save configuration to JSON file. Skipped in readonly mode (worker processes)."""
+        if self.readonly:
+            return
+        tmp_path = self.config_path + f'.{os.getpid()}.tmp'
+        try:
+            with open(tmp_path, 'w') as f:
+                json.dump(self.config, f, indent=2)
+            os.replace(tmp_path, self.config_path)
+        except (PermissionError, OSError):
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
     
     def _scan_and_update_result_folders(self, project_name: str, project_def: Dict[str, Any], config: Dict[str, Any]) -> None:
         """Scan result folders to detect DESCENDING/ASCENDING based on orbit.txt and update current_result.
@@ -374,7 +405,6 @@ class ConfigParser:
             processing_params = config.get('processing_parameters', {})
             processing_params['current_result'] = highest_version_folder.replace('\\', '/')
             config['processing_parameters'] = processing_params
-            print(f"-> Detected latest {target_direction} folder: {os.path.basename(highest_version_folder)}")
 
     def _create_project_config(self, project_name: str) -> Dict[str, Any]:
         """
@@ -480,7 +510,8 @@ class ConfigParser:
                 'max_mle_iterations': 10,
                 'early_stopping_tolerance': 0.0001,
                 'block_processing_size': 1,
-                'adaptive_coherence_threshold': 0.6
+                'adaptive_coherence_threshold': 0.6,
+                'phase_linking_method': 'adaptive'
             },
             'coherence_optimization': {
                 'vectorized_processing': True,

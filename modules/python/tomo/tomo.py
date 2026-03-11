@@ -41,14 +41,14 @@ class TomoSARControl:
         self.config = self.config_parser.get_project_config(project_name)
 
         # Use provided result_folder for tiling, otherwise use config
-        self.result_folder = result_folder if result_folder else self.result_folder
+        self.result_folder = result_folder if result_folder else self.config['processing_parameters']['current_result']
         # Create tomo folder in the same parent directory as raw folder
         if self.result_folder and "PART" in self.result_folder:
             # PART folder case: result_folder is .../raw, so tomo goes in parent directory
             self.tomo_dir = os.path.join(os.path.dirname(self.result_folder), 'tomo')
-        elif not self.result_folder:
-            # Normal case: tomo goes in result_folder
-            self.tomo_dir = os.path.join(self.config['processing_parameters']['current_result'], 'tomo')
+        else:
+            # Normal case: tomo goes inside result_folder
+            self.tomo_dir = os.path.join(self.result_folder, 'tomo')
         print(f"-> Tomo directory: {self.tomo_dir}")
         os.makedirs(self.tomo_dir, exist_ok=True)
         
@@ -87,7 +87,14 @@ class TomoSARControl:
         import glob
         
         if self.input.InSAR_processor == 'snap':
-            reference_date = self.input.InSAR_path.strip().split('/')[-1].split('_')[1]
+            # Robustly extract reference date from folder name on all platforms.
+            # InSAR_path may end in /raw (e.g. .../INSAR_20201015_NORMAL_v1/raw).
+            _norm = self.input.InSAR_path.replace('\\', '/').rstrip('/')
+            _folder = os.path.basename(_norm)
+            if _folder.lower() == 'raw':          # step up if path ends in /raw
+                _folder = os.path.basename(os.path.dirname(_norm))
+            _parts = _folder.split('_')
+            reference_date = _parts[1] if len(_parts) > 1 else _parts[0]
             file_par = f"{self.input.InSAR_path}/rslc/{reference_date}.rslc.par"
             
             with open(file_par, 'r') as f:
@@ -188,7 +195,7 @@ class TomoSARControl:
         else:
             raise NotImplementedError("Only SNAP processor supported for streaming mode")
 
-    def process_chunk(self, instance, chunk_info, calwin, alpha, project_name):
+    def process_chunk(self, instance, chunk_info, calwin, alpha, project_name, shp_test='bws'):
         """Process a single chunk of data for SHP analysis with streaming data loading."""
         # Load data on-demand for SHP processing
         if chunk_info['datastack'] is None:
@@ -198,7 +205,8 @@ class TomoSARControl:
             # Use existing data if already loaded
             chunk_data = chunk_info['datastack']
 
-        _shp = SHP(chunk_data, calwin, alpha, project_name, result_folder=instance.result_folder)
+        _shp = SHP(chunk_data, calwin, alpha, project_name, result_folder=instance.result_folder,
+                   shp_test=shp_test)
         chunk_result = _shp.run()
         
         # Immediate cleanup
@@ -246,7 +254,8 @@ class TomoSARControl:
                         chunk_info,
                         self.CalWin,
                         self.Alpha,
-                        self.project_name
+                        self.project_name,
+                        self.input.shp_test
                     ) for chunk_info in batch_chunks
                 ]
                 
@@ -859,7 +868,8 @@ class TomoSARControl:
                         max_mle_iterations=self.input.max_mle_iterations,
                         early_stopping_tolerance=self.input.early_stopping_tolerance,
                         block_processing_size=self.input.block_processing_size,
-                        adaptive_coherence_threshold=self.input.adaptive_coherence_threshold)
+                        adaptive_coherence_threshold=self.input.adaptive_coherence_threshold,
+                        phase_linking_method=self.input.phase_linking_method)
 
             slc_despeckle, interf_filtered = psds.run()
 
@@ -974,7 +984,8 @@ class TomoSARControl:
                         max_mle_iterations=self.input.max_mle_iterations,
                         early_stopping_tolerance=self.input.early_stopping_tolerance,
                         block_processing_size=self.input.block_processing_size,
-                        adaptive_coherence_threshold=self.input.adaptive_coherence_threshold)
+                        adaptive_coherence_threshold=self.input.adaptive_coherence_threshold,
+                        phase_linking_method=self.input.phase_linking_method)
 
             slc_despeckle, interf_filtered = psds.run()
 
@@ -1103,14 +1114,10 @@ class TomoSARControl:
         imag_index = np.arange(1, nwidths * 2, 2)
         line_cpx = np.zeros(nwidths * 2, dtype=np.float32)
 
-        master_id = [self.slcstack["filename"].index(f) for f in self.slcstack["filename"] if f not in self.interfstack["filename"]][0]
         for i in range(n_interf):
-            slave_id = self.interfstack["filename"][i]
+            slave_id = self.interfstack["filename"][i]  # already 'master_slave' format
             if self.input.InSAR_processor == 'snap':
-                if "PART" in self.result_folder:
-                    filename = os.path.join(path, f"{self.result_folder}/diff0/{slave_id}{extension}")
-                else:
-                    filename = os.path.join(path, f"{self.slcstack['filename'][master_id]}_{slave_id}{extension}")
+                filename = os.path.join(path, f"{slave_id}{extension}")
                 fid = open(filename, 'wb')
             elif self.input.InSAR_processor == 'isce':
                 isce_dir = os.path.join(path, str(slave_id))
@@ -1188,7 +1195,8 @@ class TomoSARControl:
                        self.input.miniStackSize,
                        self.Cohthre_slc_filt,
                        self.input.Unified_flag,
-                       self.input.InSAR_processor).run()
+                       self.input.InSAR_processor,
+                       phase_linking_method=self.input.phase_linking_method).run()
 
             print("-> ComSAR processing complete!\n")
         else:
@@ -1273,14 +1281,19 @@ class TomoSARControl:
             # Create output directories if they don't exist
             # Check if this is a PART folder (tiling) case
             result_folder = self.result_folder
-            if result_folder and "PART" in result_folder:
-                # PART folder case: result_folder already includes /raw, so add rslc/diff0 directly
+            _rf_norm = result_folder.rstrip('/\\').replace('\\', '/') if result_folder else ''
+            _rf_ends_raw = _rf_norm.endswith('/raw') or _rf_norm == 'raw'
+            if result_folder and _rf_ends_raw:
+                # result_folder already points to the raw dir (e.g. INSAR_.../raw)
                 slc_output_dir = os.path.join(result_folder, 'rslc')
                 interf_output_dir = os.path.join(result_folder, 'diff0')
-            elif not result_folder:
-                # Normal case: add raw/rslc and raw/diff0
-                slc_output_dir = os.path.join(self.input.InSAR_path, 'raw', 'rslc')
-                interf_output_dir = os.path.join(self.input.InSAR_path, 'raw', 'diff0')
+            elif result_folder:
+                # result_folder is the INSAR_ root; append raw/
+                slc_output_dir = os.path.join(result_folder, 'raw', 'rslc')
+                interf_output_dir = os.path.join(result_folder, 'raw', 'diff0')
+            else:
+                slc_output_dir = os.path.join(self.input.InSAR_path, 'rslc')
+                interf_output_dir = os.path.join(self.input.InSAR_path, 'diff0')
             os.makedirs(slc_output_dir, exist_ok=True)
             os.makedirs(interf_output_dir, exist_ok=True)
 

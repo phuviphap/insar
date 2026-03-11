@@ -1,9 +1,10 @@
 #type:ignore
 import json
+import os
 import time
 import warnings
 
-with open("in.json", "r") as config_file:
+with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "in.json"), "r") as config_file:
     config = json.load(config_file)
     ENGINE = config["ENGINE"]
     if ENGINE == "PYTHON":

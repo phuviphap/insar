@@ -16,10 +16,19 @@ sys.path.append(project_path)
 
 from config.parser import ConfigParser
 from modules.python.tomo.bwstest import BWS
+from modules.python.tomo.adtest import AD
+
+
+def _run_shp_test(x, y, alpha, method='bws'):
+    """Dispatch statistical homogeneity test. method: 'bws' | 'ad'"""
+    if method == 'ad':
+        return AD(x, y, alpha).run()
+    return BWS(x, y, alpha).run()
 
 
 class SHP:
-    def __init__(self, slcstack, calwin=[15, 15], alpha=0.05, project_name="default", result_folder=None):
+    def __init__(self, slcstack, calwin=[15, 15], alpha=0.05, project_name="default",
+                 result_folder=None, shp_test='bws'):
         """
         Identify statistically homogeneous pixels (SHPs) in a stack.
 
@@ -35,12 +44,13 @@ class SHP:
         self.slcstack = np.array(np.abs(slcstack), dtype=np.float32)
         self.CalWin = calwin
         self.Alpha = alpha
+        self.shp_test = shp_test  # 'bws' or 'ad'
 
         if self.slcstack.ndim != 3:
             raise ValueError("Input must be a 3D matrix.")
 
         self.project_name = project_name
-        self.config_parser = ConfigParser(os.path.join(project_path, "config", "config.json"))
+        self.config_parser = ConfigParser(os.path.join(project_path, "config", "config.json"), readonly=True)
         self.config = self.config_parser.get_project_config(self.project_name)
 
         # Use provided result_folder for tiling, otherwise use config
@@ -78,7 +88,7 @@ class SHP:
             npages = block.shape[2]
             matrix_reshaped = block.reshape(-1, npages).T  # (npages, win_pixels)
             ref_reshaped = ref.reshape(-1, 1)  # (npages, 1)
-            T = BWS(ref_reshaped, matrix_reshaped, alpha).run()
+            T = _run_shp_test(ref_reshaped, matrix_reshaped, alpha)
             seed_mask = np.reshape(~T, calwin)
             labeled, _ = label(seed_mask)
             mask = (labeled == labeled[init_row, init_col])
@@ -104,7 +114,7 @@ class SHP:
             ref_data = refs[i]  # (npages,)
 
             # Statistical test
-            T = BWS(ref_data.reshape(-1, 1), block_data, alpha).run()
+            T = _run_shp_test(ref_data.reshape(-1, 1), block_data, alpha)
             seed_mask = np.reshape(~T, calwin)
             labeled, _ = label(seed_mask)
 
@@ -182,7 +192,7 @@ class SHP:
 
                 # Process this chunk
                 chunk_pixel_ind, chunk_bronum = self._process_chunk_vectorized(
-                    chunk_windows, calwin, self.Alpha, row_start, col_start)
+                    chunk_windows, calwin, self.Alpha, row_start, col_start, self.shp_test)
 
                 pixel_ind_list.append(chunk_pixel_ind)
                 bronum_list.append(chunk_bronum)
@@ -226,14 +236,17 @@ class SHP:
                         # For _BroNum (spatial grid)
                         _BroNum[row_start:row_end, col_start:col_end] = bronum_chunk[:actual_chunk_rows, :actual_chunk_cols]
 
-                        # For _PixelInd (flattened pixel indices)
-                        for local_i in range(actual_chunk_rows):
-                            for local_j in range(actual_chunk_cols):
-                                global_i = row_start + local_i
-                                global_j = col_start + local_j
-                                pixel_pos = global_i * nwidths + global_j
-                                chunk_pixel_pos = local_i * chunk_cols + local_j
-                                _PixelInd[:, pixel_pos] = pixel_ind_chunk[:, chunk_pixel_pos]
+                        # For _PixelInd (flattened pixel indices) — vectorised
+                        local_rows = np.arange(actual_chunk_rows)
+                        local_cols = np.arange(actual_chunk_cols)
+                        global_pixel_pos = (
+                            (local_rows[:, None] + row_start) * nwidths
+                            + (local_cols[None, :] + col_start)
+                        ).ravel()                                        # (actual_chunk_rows * actual_chunk_cols,)
+                        chunk_pixel_pos = (
+                            local_rows[:, None] * chunk_cols + local_cols[None, :]
+                        ).ravel()
+                        _PixelInd[:, global_pixel_pos] = pixel_ind_chunk[:, chunk_pixel_pos]
 
                         idx += 1
         else:
@@ -244,7 +257,7 @@ class SHP:
 
         return _PixelInd, _BroNum
 
-    def _process_chunk_vectorized(self, chunk_windows, calwin, alpha, row_offset, col_offset):
+    def _process_chunk_vectorized(self, chunk_windows, calwin, alpha, row_offset, col_offset, shp_test='bws'):
         """Process a chunk of windows vectorized."""
         chunk_rows, chunk_cols = chunk_windows.shape[:2]
         win_pixels = calwin[0] * calwin[1]
@@ -289,7 +302,7 @@ class SHP:
                         ref_reshaped = ref.reshape(-1, 1)  # (npages, 1)
                         window_transposed = window_flat.T  # (npages, win_pixels)
 
-                        T = BWS(ref_reshaped, window_transposed, alpha).run()
+                        T = _run_shp_test(ref_reshaped, window_transposed, alpha, shp_test)
                         seed_mask = np.reshape(~T, calwin)
                         labeled, _ = label(seed_mask)
 
@@ -332,31 +345,32 @@ class SHP:
         return chunk_size
 
     def _create_windows_array(self, calwin, radius_row, radius_col, nlines, nwidths):
-        """Create windows array by extracting each window individually."""
-        # Pad the image symmetrically
+        """
+        Create windows array using stride_tricks — O(1) memory views, no Python loops.
+        Shape: (nlines, nwidths, calwin[0], calwin[1], npages)
+        """
+        npages = self.slcstack.shape[2]
+
+        # Symmetric padding so every pixel has a full calwin neighbourhood
         padded = np.pad(self.slcstack,
-                       ((radius_row, radius_row), (radius_col, radius_col), (0, 0)),
-                       mode='symmetric')
+                        ((radius_row, radius_row), (radius_col, radius_col), (0, 0)),
+                        mode='symmetric')
 
-        # Create empty array to store windows
-        # Shape: (nlines, nwidths, calwin[0], calwin[1], npages)
-        windows = np.empty((nlines, nwidths, calwin[0], calwin[1], self.slcstack.shape[2]), dtype=self.slcstack.dtype)
+        # stride_tricks sliding-window view:
+        #   windows[i, j, di, dj, k] = padded[i+di, j+dj, k]
+        #   strides: (row_stride, col_stride, row_stride, col_stride, page_stride)
+        s = padded.strides                               # (sr, sc, sp)
+        windows = np.lib.stride_tricks.as_strided(
+            padded,
+            shape=(nlines, nwidths, calwin[0], calwin[1], npages),
+            strides=(s[0], s[1], s[0], s[1], s[2])
+        )
 
-        # Extract each window
-        for i in range(nlines):
-            for j in range(nwidths):
-                # Calculate position in padded array
-                padded_i = i + radius_row
-                padded_j = j + radius_col
-
-                # Extract window
-                window = padded[padded_i - radius_row:padded_i - radius_row + calwin[0],
-                              padded_j - radius_col:padded_j - radius_col + calwin[1], :]
-
-                windows[i, j] = window
+        # .copy() → contiguous, writable array (safe to use after padded goes out of scope)
+        windows = windows.copy()
 
         self._write_to_log(f"Created windows array: shape {windows.shape}")
-        self._write_to_log(f"Individual window shape: {windows[0,0].shape}")
+        self._write_to_log(f"Individual window shape: {windows[0, 0].shape}")
         return windows
 
     def run(self):

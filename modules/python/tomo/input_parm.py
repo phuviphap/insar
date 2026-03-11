@@ -34,11 +34,15 @@ class Input:
         self.early_stopping_tolerance = float(psds_opt.get('early_stopping_tolerance', 1e-4))
         self.block_processing_size = int(psds_opt.get('block_processing_size', 1))
         self.adaptive_coherence_threshold = float(psds_opt.get('adaptive_coherence_threshold', 0.6))
-        
+        self.phase_linking_method = str(psds_opt.get('phase_linking_method', 'adaptive'))
+        self.shp_test = str(psds_opt.get('shp_test', 'bws'))
+
         print(f"-> PSDS Optimization: MLE iterations={self.max_mle_iterations}, "
               f"early_stop_tol={self.early_stopping_tolerance}, "
               f"block_size={self.block_processing_size}, "
-              f"adaptive_coh_thresh={self.adaptive_coherence_threshold}")
+              f"adaptive_coh_thresh={self.adaptive_coherence_threshold}, "
+              f"phase_linking={self.phase_linking_method}, "
+              f"shp_test={self.shp_test}")
         
         # Load coherence optimization parameters with smart defaults  
         coh_opt = self.config.get('processing_parameters', {}).get('coherence_optimization', {})

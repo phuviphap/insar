@@ -7,8 +7,9 @@ from concurrent.futures import ProcessPoolExecutor, as_completed
 class ComSAR:
     def __init__(self, slcstack, interfstack, shp,
                  InSAR_path, bronumthre, cohthre,
-                 ministacksize, cohthre_slc_filt, unified_flag, InSAR_processor):
-        
+                 ministacksize, cohthre_slc_filt, unified_flag, InSAR_processor,
+                 phase_linking_method='emi'):
+
         self.slcstack = slcstack
         self.interfstack = interfstack
         self.shp = shp
@@ -22,20 +23,26 @@ class ComSAR:
             self.Unified_flag = False
         self.InSAR_processor = InSAR_processor
         self.reference_idx = 0
+        self.phase_linking_method = phase_linking_method  # 'emi', 'mle', 'pta'
       
-    def interf_linking(self, coh, idx=None):
+    def interf_linking(self, coh, idx=None, method='emi'):
         """
         Batched phase linking across all pixels simultaneously.
         Replaces pixel-by-pixel loop with NumPy batched eig/inv.
 
-        Parameters:
-        - coh: np.ndarray, shape (n_slc, n_slc, nlines, nwidths)
-        - idx: reference SLC index (default: self.reference_idx)
+        Parameters
+        ----------
+        coh    : np.ndarray, shape (n_slc, n_slc, nlines, nwidths)
+        idx    : reference SLC index (default: self.reference_idx)
+        method : 'emi' (default) — fast eigenvalue minimisation.
+                 'pta'           — Phase Triangulation Algorithm (R = W*|W|).
+                 'mle'           — MLE iterative (R = W*|W_inv|).
 
-        Returns:
-        - phi_PL:  (nlines, nwidths, n_slc)  float32
-        - Coh_cal: (nlines, nwidths)          float32
-        - v_PL:    (nlines, nwidths, n_slc)   float32
+        Returns
+        -------
+        phi_PL  : (nlines, nwidths, n_slc) float32
+        Coh_cal : (nlines, nwidths)         float32
+        v_PL    : (nlines, nwidths, n_slc) float32
         """
         if idx is None:
             idx = self.reference_idx
@@ -63,18 +70,47 @@ class ComSAR:
         I    = np.eye(n_slc, dtype=np.float32)
         W_valid = (1.0 - beta) * W_valid + beta * I
 
-        # Batched inverse + R = W * |W_inv|
+        # Batched inverse + R = W * |W_inv|  (used by EMI and MLE)
         W_inv   = np.linalg.inv(W_valid + 1e-14 * I)   # (M, n_slc, n_slc)
         R_batch = W_valid * np.abs(W_inv)
         R_batch = np.where(np.isfinite(R_batch), R_batch, 1e-14)
 
-        # Batched EMI: eigendecomposition on all valid pixels at once
-        eigvals, eigvecs = np.linalg.eig(R_batch)       # (M, n_slc), (M, n_slc, n_slc)
-        min_idx_arr      = np.argmin(np.real(eigvals), axis=1)   # (M,)
-        best_vecs        = eigvecs[np.arange(len(min_idx_arr)), :, min_idx_arr]  # (M, n_slc)
+        # ------------------------------------------------------------------ #
+        # Dispatch by method                                                   #
+        # ------------------------------------------------------------------ #
+        def _iter_batch(R_sub, W_sub, n_iter=10):
+            """Shared batched iterative update for MLE and PTA."""
+            M_sub = R_sub.shape[0]
+            U, _, _ = np.linalg.svd(W_sub + 1e-14 * I)
+            ref_col = U[:, idx, 0:1]
+            phi     = np.angle(U[:, :, 0] / ref_col).astype(np.float32)
+            diag_R  = np.diagonal(R_sub, axis1=1, axis2=2)
+            for _ in range(n_iter):
+                exp_phi = np.exp(-1j * phi)
+                S_all   = (np.einsum('kji,kj->ki', R_sub, exp_phi)
+                           - diag_R * exp_phi)
+                phi     = -np.angle(S_all).astype(np.float32)
+            phi -= phi[:, [idx]]
+            return np.angle(np.exp(1j * phi)).astype(np.float32)
 
-        phi_all = np.angle(best_vecs) - np.angle(best_vecs[:, [idx]])  # (M, n_slc)
-        phi_all = np.angle(np.exp(1j * phi_all)).astype(np.float32)
+        M = W_valid.shape[0]
+        if method == 'pta':
+            # PTA: R = W * |W| — no inversion required
+            R_pta   = W_valid * np.abs(W_valid)
+            R_pta   = np.where(np.isfinite(R_pta), R_pta, 1e-14)
+            phi_all = _iter_batch(R_pta, W_valid)
+
+        elif method == 'mle':
+            # MLE: R = W * |W_inv| (unified with EMI)
+            phi_all = _iter_batch(R_batch, W_valid)
+
+        else:  # 'emi' (default)
+            # Batched EMI: eigendecomposition on all valid pixels at once
+            eigvals, eigvecs = np.linalg.eig(R_batch)
+            min_idx_arr = np.argmin(np.real(eigvals), axis=1)
+            best_vecs   = eigvecs[np.arange(M), :, min_idx_arr]
+            phi_all     = np.angle(best_vecs) - np.angle(best_vecs[:, [idx]])
+            phi_all     = np.angle(np.exp(1j * phi_all)).astype(np.float32)
 
         # Normalised amplitude vector
         v_ml   = np.exp(1j * phi_all)
@@ -130,26 +166,40 @@ class ComSAR:
         R[np.isnan(R)] = 1e-14
 
         if method == 1:
-            # EMI method - match MATLAB's implementation
+            # EMI method
             eigvals, eigvecs = np.linalg.eig(R)
             min_idx = np.argmin(np.real(eigvals))
-            phi_emi = np.angle(eigvecs[:, min_idx])  # Note: MATLAB returns eigenvectors in columns
+            phi_emi = np.angle(eigvecs[:, min_idx])
             phi = phi_emi - phi_emi[idx]
 
         elif method == 2:
-            # MLE method - vectorized inner loop (no per-p iteration)
+            # MLE method — uses unified R = W * |W_inv| (same as EMI)
             U, _, _ = np.linalg.svd(self.W + 1e-14 * np.eye(N, dtype=np.float32))
             phi_mle = np.angle(U[:, 0] / U[idx, 0])
             diag_R  = np.diag(R)
-            for _ in range(10):  # N_iter=10 in MATLAB
+            for _ in range(10):
                 # sum_{k≠p} R[k,p]*exp(-j*phi[k])  =  R^T @ exp_phi − diag(R)*exp_phi
                 exp_phi = np.exp(-1j * phi_mle)
                 S_all   = R.T @ exp_phi - diag_R * exp_phi
                 phi_mle = -np.angle(S_all)
             phi = phi_mle - phi_mle[idx]
 
+        elif method == 3:
+            # PTA: Phase Triangulation Algorithm (Samiei-Esfahany 2016)
+            # R_pta = W * |W| — no matrix inversion required.
+            R_pta = self.W * np.abs(self.W)
+            R_pta[~np.isfinite(R_pta)] = 1e-14
+            U, _, _ = np.linalg.svd(self.W + 1e-14 * np.eye(N, dtype=np.float32))
+            phi_mle = np.angle(U[:, 0] / U[idx, 0])
+            diag_R_pta = np.diag(R_pta)
+            for _ in range(10):
+                exp_phi = np.exp(-1j * phi_mle)
+                S_all   = R_pta.T @ exp_phi - diag_R_pta * exp_phi
+                phi_mle = -np.angle(S_all)
+            phi = phi_mle - phi_mle[idx]
+
         else:
-            raise ValueError("Unknown method. Use 1 for EMI, 2 for MLE.")
+            raise ValueError("Unknown method. Use 1=EMI, 2=MLE, 3=PTA.")
 
         # Normalize phase - match MATLAB exactly
         phi = np.angle(np.exp(1j * phi))
@@ -525,7 +575,7 @@ class ComSAR:
             Coh_temp = self.slc_cov(self.interfstack["datastack"][:, :, cal_ind], self.shp)
 
             # Phase linking
-            phi_PL, _, v_PL = self.interf_linking(Coh_temp)
+            phi_PL, _, v_PL = self.interf_linking(Coh_temp, method=self.phase_linking_method)
 
             # Compress SLCs via coherent summation
             self.compressed_SLCs[:, :, k] = np.sum(v_PL * self.interfstack["datastack"][:, :, cal_ind], axis=2)
@@ -538,7 +588,9 @@ class ComSAR:
 
         # Phase linking on compressed SLCs
         cov_compressed_slc = self.slc_cov(self.compressed_SLCs, self.shp)
-        phi_PL_compressed, Coh_cal, _ = self.interf_linking(cov_compressed_slc, self.reference_ComSAR_ind)
+        phi_PL_compressed, Coh_cal, _ = self.interf_linking(cov_compressed_slc,
+                                                             self.reference_ComSAR_ind,
+                                                             method=self.phase_linking_method)
 
         if self.Unified_flag:
             # Update full time series
