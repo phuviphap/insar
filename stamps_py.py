@@ -28,7 +28,7 @@ sys.path.append(project_folder)
 
 from config.parser import ConfigParser
 from modules.python.stamps.flow import run_normal
-from modules.python.tomo.ps_parms import Parms
+from modules.python.prestamps.ps_parms import Parms
 
 # Try optional modules
 try:

@@ -4,7 +4,7 @@ import sys
 project_path = os.path.join(os.path.dirname(__file__), '../..')
 sys.path.append(project_path)
 
-from modules.python.tomo.ps_parms import Parms
+from modules.python.prestamps.ps_parms import Parms
 from modules.python.stamps.flow import StaMPSStep
 
 class AutoRun:

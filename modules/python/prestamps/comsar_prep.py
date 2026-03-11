@@ -6,28 +6,21 @@ import sys
 import time
 from datetime import datetime
 from pathlib import Path
-import numpy as np
+import json
 
-project_path = os.path.abspath(os.path.join(os.path.dirname(__file__), '../../..'))
+project_path = os.path.abspath(os.path.join(__file__, '../../../..')).replace("/config", "")
 sys.path.append(project_path)
 
-from modules.python.tomo.extract_pixels import MTExtractCands
-from modules.python.tomo.ps_parms import Parms
+from modules.python.prestamps.extract_pixels import MTExtractCands
+from modules.python.prestamps.ps_parms import Parms
 from config.parser import ConfigParser
 
-try:
-    import pandas as pd
-    from scipy.spatial import cKDTree
-except ImportError:
-    pd = None
-    cKDTree = None
 
-
-class StampsPrep:
+class ComSAR_Prep:
     def __init__(self, master_date, data_dir, da_thresh=None, rg_patches=1, az_patches=1, 
-                 rg_overlap=50, az_overlap=50, maskfile=None, project_name="default", forced_points_file=None):
+                 rg_overlap=50, az_overlap=50, maskfile=None, project_name="default"):
         """
-        Initialize Stamps preparation class
+        Initialize ComSAR preparation class
         
         Args:
             master_date (str): Master date in YYYYMMDD format
@@ -43,9 +36,9 @@ class StampsPrep:
         self.config_parser = ConfigParser(os.path.join(project_path, "config", "config.json"))
         self.config = self.config_parser.get_project_config(self.project_name)
         if platform.system() == "Linux":
-            self.calamp_path = Path(os.path.join(project_path, "modules/python/tomo/calamp"))
+            self.calamp_path = Path(os.path.join(project_path, "modules/python/prestamps/calamp"))
         else:
-            self.calamp_path = Path(os.path.join(project_path, "modules/python/tomo/calamp.exe"))
+            self.calamp_path = Path(os.path.join(project_path, "modules/python/prestamps/calamp.exe"))
 
         self.master_date = master_date
         self.data_dir = Path(data_dir.replace('\\', '/'))
@@ -54,7 +47,6 @@ class StampsPrep:
         self.rg_overlap = int(rg_overlap)
         self.az_overlap = int(az_overlap)
         self.maskfile = maskfile
-        self.forced_points_file = forced_points_file
         
         # Set work_dir: if data_dir is 'raw', work_dir should be parent
         if self.data_dir.name == 'raw':
@@ -66,10 +58,10 @@ class StampsPrep:
         log_dir = self.work_dir / "logs"
         log_dir.mkdir(exist_ok=True)
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        self.log_file = log_dir / f"stamps_prep_{timestamp}.log"
+        self.log_file = log_dir / f"comsar_prep_{timestamp}.log"
         
         # Check if small baseline processing
-        self.sb_flag = (self.data_dir / "raw/SMALL_BASELINES").exists()
+        self.sb_flag = (self.data_dir / "SMALL_BASELINES").exists()
         
         # Set default da_thresh based on processing type
         if da_thresh is None:
@@ -81,26 +73,6 @@ class StampsPrep:
         self.width = None
         self.length = None
         self.rsc_file = None
-
-        os.makedirs(self.work_dir / "input", exist_ok=True)
-        
-        # Determine direction from project_name and write orbit.txt
-        direction = None
-        if project_name.endswith("_DESC"):
-            direction = "DESCENDING"
-        elif project_name.endswith("_ASC"):
-            direction = "ASCENDING"
-        else:
-            # Try to get from config
-            try:
-                direction = self.config.get('search_parameters', {}).get('direction', 'DESCENDING')
-            except:
-                direction = "DESCENDING"  # Default fallback
-        
-        # Write orbit.txt to mark DESCENDING or ASCENDING
-        orbit_file = self.work_dir / "input" / "orbit.txt"
-        with open(orbit_file, 'w') as f:
-            f.write(direction.upper() + "\n")
 
     def find_rsc_file(self):
         """Find the RSC file based on processing type"""
@@ -139,18 +111,17 @@ class StampsPrep:
             
     def create_patches(self):
         """Create patch directories and configuration files"""
-        os.makedirs(self.work_dir / "process", exist_ok=True)
         width_p = self.width // self.rg_patches
         length_p = self.length // self.az_patches
         
         # Remove existing patch directories
-        for patch_dir in self.work_dir.glob("process/PATCH_*"):
+        for patch_dir in self.work_dir.glob("PATCH_*"):
             if patch_dir.is_dir():
                 import shutil
                 shutil.rmtree(patch_dir)
                 
         # Create patch list file
-        with open(self.work_dir / "input/patch.list", 'w') as f:
+        with open(self.work_dir / "patch.list", 'w') as f:
             pass
             
         patch_num = 0
@@ -170,124 +141,20 @@ class StampsPrep:
                 end_az = min(self.length, end_az1 + self.az_overlap)
                 
                 # Create patch directory
-                patch_dir = self.work_dir / f"process/PATCH_{patch_num}"
+                patch_dir = self.work_dir / f"PATCH_{patch_num}"
                 patch_dir.mkdir(exist_ok=True)
                 
                 # Write patch configuration files
-                with open(self.work_dir / "input/patch.in", 'w') as f:
+                with open(patch_dir / "patch.in", 'w') as f:
                     f.write(f"{start_rg}\n{end_rg}\n{start_az}\n{end_az}\n")
                     
-                with open(self.work_dir / "input/patch_noover.in", 'w') as f:
+                with open(patch_dir / "patch_noover.in", 'w') as f:
                     f.write(f"{start_rg1}\n{end_rg1}\n{start_az1}\n{end_az1}\n")
                     
-                with open(self.work_dir / "input/patch.list", 'a') as f:
+                with open(self.work_dir / "patch.list", 'a') as f:
                     f.write(f"PATCH_{patch_num}\n")
-
-    def _get_patch_for_pixel(self, y, x):
-        """Find which patch(es) a pixel belongs to, including overlaps."""
-        width_p = self.width // self.rg_patches
-        length_p = self.length // self.az_patches
-        
-        patches = []
-        patch_num = 0
-        for irg in range(self.rg_patches):
-            for iaz in range(self.az_patches):
-                patch_num += 1
-                
-                # Boundaries (1-based)
-                start_rg1 = width_p * irg + 1
-                start_rg = max(1, start_rg1 - self.rg_overlap)
-                end_rg1 = width_p * (irg + 1)
-                end_rg = min(self.width, end_rg1 + self.rg_overlap)
-                
-                start_az1 = length_p * iaz + 1
-                start_az = max(1, start_az1 - self.az_overlap)
-                end_az1 = length_p * (iaz + 1)
-                end_az = min(self.length, end_az1 + self.az_overlap)
-                
-                # Check if pixel (y, x) is inside (1-based)
-                if start_az <= y <= end_az and start_rg <= x <= end_rg:
-                    patches.append(f"PATCH_{patch_num}")
-        return patches
-
-    def _map_forced_points(self):
-        """Map Lon/Lat points from file to pixel coordinates and patches."""
-        if not self.forced_points_file or not os.path.exists(self.forced_points_file):
-            return {}
-            
-        try:
-            if pd is None or cKDTree is None:
-                print("-> Error: pandas and scipy are required for forced points extraction. Skipping.")
-                return {}
-            
-            df = pd.read_csv(self.forced_points_file)
-            if df.empty or 'lon' not in df.columns or 'lat' not in df.columns:
-                print(f"-> Forced points file {self.forced_points_file} is empty or invalid (header: lon,lat required). Skipping.")
-                return {}
-            
-            print(f"-> Mapping {len(df)} forced points to pixel coordinates...")
-            
-            # Load Lon/Lat grids
-            str_data_dir = str(self.data_dir).replace('\\', '/')
-            if str_data_dir.endswith('/raw') or "/raw/" in str_data_dir or "PART" in str_data_dir:
-                base_path = self.data_dir
-                raw_prefix = ""
-            else:
-                base_path = self.data_dir
-                raw_prefix = "raw/"
-                
-            lon_files = list(base_path.glob(f"{raw_prefix}geo/*.lon"))
-            lat_files = list(base_path.glob(f"{raw_prefix}geo/*.lat"))
-            
-            if not lon_files or not lat_files:
-                print("-> Error: Could not find lon/lat files in geo/ for coordinate mapping.")
-                return {}
-                
-            lon_grid = np.fromfile(lon_files[0], dtype=">f4").reshape(-1, self.width)
-            lat_grid = np.fromfile(lat_files[0], dtype=">f4").reshape(-1, self.width)
-            
-            # Subsample for faster tree building if image is huge? 
-            # For now, build on full grid.
-            # To be efficient, only use valid pixels (non-zero)
-            mask = (lon_grid != 0) & (lat_grid != 0)
-            y_coords, x_coords = np.where(mask)
-            grid_points = np.column_stack([lon_grid[mask], lat_grid[mask]])
-            
-            tree = cKDTree(grid_points)
-            
-            query_points = df[['lon', 'lat']].values
-            dist, indices = tree.query(query_points, k=1)
-            
-            # Resulting y, x (0-based)
-            res_y = y_coords[indices]
-            res_x = x_coords[indices]
-            
-            # Filter by distance (if point is way outside, discard)
-            # 0.01 degree is ~1km, reasonable threshold?
-            valid = dist < 0.1 
-            
-            patch_points = {} # patch_name -> list of (y, x)
-            for i in range(len(df)):
-                if not valid[i]: continue
-                
-                # Convert to 1-based for Stamps/mt_extract_cands compatibility
-                y1, x1 = res_y[i] + 1, res_x[i] + 1
-                
-                target_patches = self._get_patch_for_pixel(y1, x1)
-                for p_name in target_patches:
-                    if p_name not in patch_points:
-                        patch_points[p_name] = []
-                    patch_points[p_name].append((y1, x1))
-            
-            print(f"   -> Successfully mapped {len(patch_points)} patches with forced points.")
-            return patch_points
-        except Exception as e:
-            print(f"-> Error in forced points mapping: {e}")
-            import traceback
-            traceback.print_exc()
-            return {}
                     
-    def prepare_files(self):
+    def prepare_comsar_files(self):
         """Prepare PSDs files for processing"""
         # Determine base path for file searches
         str_data_dir = str(self.data_dir).replace('\\', '/')
@@ -299,22 +166,22 @@ class StampsPrep:
             raw_prefix = "raw/"
 
         # Write width to pscphase.in
-        with open(self.work_dir / "input/pscphase.in", 'w') as f:
+        with open(self.work_dir / "pscphase.in", 'w') as f:
             f.write(f"{self.width}\n")
             if self.sb_flag:
-                diff_files = list(base_path.glob(f"{raw_prefix}SMALL_BASELINES/*/*.diff"))
+                comsar_files = list(base_path.glob(f"{raw_prefix}SMALL_BASELINES/*/*.comp"))
             else:
-                diff_files = list(base_path.glob(f"{raw_prefix}diff0/*.diff"))
-            diff_files = list(sorted(diff_files, key = lambda x: int(x.stem.split('_')[-1])))
-            for diff_file in diff_files:
-                diff_file = str(diff_file).replace('\\', '/')
+                comsar_files = list(base_path.glob(f"{raw_prefix}diff0/*.comp"))
+            comsar_files = list(sorted(comsar_files, key = lambda x: int(x.stem.split('_')[-1])))
+            for comsar_file in comsar_files:
+                comsar_file = str(comsar_file).replace('\\', '/')
                 if platform.system() == "Linux":
-                    f.write(f"{diff_file}\n")
+                    f.write(f"{comsar_file}\n")
                 else:
-                    f.write("    "+diff_file+"\n")
+                    f.write("    "+comsar_file+"\n")
                 
         # Write width to pscdem.in
-        with open(self.work_dir / "input/pscdem.in", 'w') as f:
+        with open(self.work_dir / "pscdem.in", 'w') as f:
             f.write(f"{self.width}\n")
             dem_files = list(base_path.glob(f"{raw_prefix}geo/*dem.rdc"))
             for dem_file in dem_files:
@@ -322,7 +189,7 @@ class StampsPrep:
                 f.write(f"{dem_file}\n")
 
         # Write width to psclonlat.in
-        with open(self.work_dir / "input/psclonlat.in", 'w') as f:
+        with open(self.work_dir / "psclonlat.in", 'w') as f:
             f.write(f"{self.width}\n")
             lon_files = list(base_path.glob(f"{raw_prefix}geo/*.lon"))
             lat_files = list(base_path.glob(f"{raw_prefix}geo/*.lat"))
@@ -342,17 +209,15 @@ class StampsPrep:
         self.get_dimensions()
         
         # Write processor type
-        with open(self.work_dir / "input/processor.txt", 'w') as f:
+        with open(self.work_dir / "processor.txt", 'w') as f:
             f.write("snap\n")
 
         # Write initial parameters
-        # Pass data_dir to Parms so it uses the correct result folder (not from config)
-        # This is important in dual-direction mode where each direction has its own result folder
-        parms = Parms(self.project_name, data_dir=str(self.work_dir))
+        parms = Parms(self.project_name)
         parms.initialize()
 
         # Calibrate amplitudes
-        selfile = self.work_dir / "input/selsbc.in" if self.sb_flag else self.work_dir / "input/selpsc.in"
+        selfile = self.work_dir / "selsbc.in" if self.sb_flag else self.work_dir / "selpsc.in"
         if os.path.exists(selfile):
             os.remove(selfile)
         
@@ -365,13 +230,11 @@ class StampsPrep:
             base_path = self.data_dir
             raw_prefix = "raw/"
 
-        with open(self.work_dir / "input/calamp.in", 'w') as f:
-            for file in glob.glob(f"{base_path}/{raw_prefix}*slc/*.*slc"):
+        with open(self.work_dir / "calamp.in", 'w') as f:
+            for file in glob.glob(f"{base_path}/{raw_prefix}*slc/*.csar"):
                 file = file.replace('\\', '/')
                 f.write(f"{file}\n")
-        # Construct calamp command string
-        mask_arg = self.maskfile if self.maskfile else ""
-        command = f"{self.calamp_path} {self.work_dir}/input/calamp.in {self.width} {self.work_dir}/input/calamp.out f 1 {mask_arg}"
+        command = f"{self.calamp_path} {self.work_dir}/calamp.in {self.width} {self.work_dir}/calamp.out f 1 {self.maskfile}"
         
         # Run calamp and log its output
         with open(self.log_file, 'w') as log:
@@ -408,16 +271,16 @@ class StampsPrep:
                 sys.exit(1)
             
         # Write dimensions to files
-        with open(self.work_dir / "input/width.txt", 'w') as f:
+        with open(self.work_dir / "width.txt", 'w') as f:
             f.write(f"{self.width}\n")
-        with open(self.work_dir / "input/len.txt", 'w') as f:
+        with open(self.work_dir / "len.txt", 'w') as f:
             f.write(f"{self.length}\n")
-        with open(self.work_dir / "input/rsc.txt", 'w') as f:
+        with open(self.work_dir / "rsc.txt", 'w') as f:
             f.write(f"{self.rsc_file}\n")
         with open(self.work_dir / selfile, 'w') as f:
             f.write(f"{self.da_thresh}\n")
             f.write(f"{self.width}\n")
-            with open(self.work_dir / "input/calamp.out", 'r') as f2:
+            with open(self.work_dir / "calamp.out", 'r') as f2:
                 for line in f2.readlines():
                     if platform.system() == "Linux":
                         f.write(line)
@@ -425,18 +288,14 @@ class StampsPrep:
                         f.write("     "+line)
             
         self.create_patches()
-        self.prepare_files()
+        self.prepare_comsar_files()
         
         print(f"-> Processing {self.rg_patches} patch(es) in range and {self.az_patches} in azimuth")
         print(f"-> Amplitude Dispersion Threshold: {self.da_thresh}")
 
-        # Map forced points (if any)
-        forced_points_dict = self._map_forced_points()
-
         # Run mt_extract_cands
         print("-> Extracting candidate PS pixels...")
-        mt_extract_cands = MTExtractCands(self.project_name, str(self.work_dir), forced_points_dict=forced_points_dict)
-        mt_extract_cands.maskfile = self.maskfile
+        mt_extract_cands = MTExtractCands(self.project_name, str(self.work_dir))
         mt_extract_cands.run()
 
         end_time = time.time()
@@ -448,7 +307,7 @@ class StampsPrep:
 
 if __name__ == "__main__":
     if len(sys.argv) < 3:
-        print("usage: stamps_prep.py project_name yyyymmdd datadir da_thresh [rg_patches az_patches rg_overlap az_overlap maskfile]")
+        print("usage: comsar_prep.py project_name yyyymmdd datadir da_thresh [rg_patches az_patches rg_overlap az_overlap maskfile]")
         print("    project_name             = project name")
         print("    yyyymmdd                 = master date")
         print("    datadir                  = data directory (with expected structure)")
@@ -471,6 +330,6 @@ if __name__ == "__main__":
     az_overlap = int(sys.argv[8]) if len(sys.argv) > 8 else 50
     maskfile = sys.argv[9] if len(sys.argv) > 9 else None
     
-    prep = StampsPrep(master_date, data_dir, da_thresh, rg_patches, az_patches, 
+    prep = ComSAR_Prep(master_date, data_dir, da_thresh, rg_patches, az_patches, 
                      rg_overlap, az_overlap, maskfile, project_name)
     prep.run()

@@ -10,8 +10,8 @@ from pathlib import Path
 project_path = os.path.abspath(os.path.join(os.path.dirname(__file__), '../../..'))
 sys.path.append(project_path)
 
-from modules.python.tomo.extract_pixels import MTExtractCands
-from modules.python.tomo.ps_parms import Parms
+from modules.python.prestamps.extract_pixels import MTExtractCands
+from modules.python.prestamps.ps_parms import Parms
 from config.parser import ConfigParser
 
 
@@ -35,10 +35,10 @@ class PSDS_Prep:
         self.config_parser = ConfigParser(os.path.join(project_path, "config", "config.json"))
         self.config = self.config_parser.get_project_config(self.project_name)
         if platform.system() == "Linux":
-            self.calamp_path = Path(os.path.join(project_path, "modules/python/tomo/calamp"))
+            self.calamp_path = Path(os.path.join(project_path, "modules/python/prestamps/calamp"))
             os.system(f"chmod +x {self.calamp_path}")
         else:
-            self.calamp_path = Path(os.path.join(project_path, "modules/python/tomo/calamp.exe"))
+            self.calamp_path = Path(os.path.join(project_path, "modules/python/prestamps/calamp.exe"))
 
         self.master_date = master_date
         self.data_dir = Path(data_dir.replace('\\', '/'))

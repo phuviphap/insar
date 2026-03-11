@@ -11,7 +11,7 @@ import numpy as np
 import psutil
 from tqdm import tqdm
 
-from modules.python.tomo.calamp import SLCAmplitudeCalibrator
+from modules.python.prestamps.calamp import SLCAmplitudeCalibrator
 
 # Suppress specific warnings
 warnings.filterwarnings("ignore", message="pkg_resources is deprecated as an API", category=UserWarning)
