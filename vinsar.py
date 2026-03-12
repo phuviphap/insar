@@ -12,7 +12,7 @@ with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "in.json"), "
     elif ENGINE == "MATLAB":
         from stamps_mat import StaMPSEXE
 
-from crlink import CRLink
+from modules.utils.crlink import CRLink
 from snap2stamps import Manager
 
 # Suppress pkg_resources deprecation warnings
