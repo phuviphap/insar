@@ -95,7 +95,8 @@ class ConfigParser:
         forced_points_from_json = None
         phase_linking_from_json = None
         shp_test_from_json = None
-        
+        stamps_flag_from_json = None
+
         if os.path.exists(in_json_path):
             try:
                 with open(in_json_path, 'r') as f:
@@ -106,7 +107,7 @@ class ConfigParser:
                         if isinstance(bbox_val, list) and len(bbox_val) == 4:
                             if all(x is not None for x in bbox_val):
                                 bbox_from_json = bbox_val
-                    
+
                     # Get FRAME from in.json if available
                     if 'FRAME' in in_config and in_config['FRAME'] is not None:
                         frame_val = in_config['FRAME']
@@ -123,7 +124,7 @@ class ConfigParser:
                             frame_from_json = frame_val[0]
                         else:
                             frame_from_json = frame_val
-                            
+
                     # Get MASK and FORCED_POINTS
                     mask_from_json = in_config.get('MASK')
                     forced_points_from_json = in_config.get('FORCED_POINTS')
@@ -131,6 +132,9 @@ class ConfigParser:
                     # Override phase linking method if specified in in.json
                     phase_linking_from_json = in_config.get('tomo_phase_linking_method')
                     shp_test_from_json = in_config.get('tomo_shp_test')
+
+                    # Get STAMPS flag to filter result folders by processing type
+                    stamps_flag_from_json = in_config.get('STAMPS')
             except (FileNotFoundError, json.JSONDecodeError, KeyError):
                 pass
         
@@ -189,7 +193,7 @@ class ConfigParser:
                     project_def['master'] = new_master
         
         # Scan result folders and update current_result based on orbit.txt and version numbers
-        self._scan_and_update_result_folders(project_name, project_def, config)
+        self._scan_and_update_result_folders(project_name, project_def, config, stamps_flag_from_json)
         
         # Update cache files
         cache_files = config.get('cache_files', {})
@@ -333,24 +337,25 @@ class ConfigParser:
             except OSError:
                 pass
     
-    def _scan_and_update_result_folders(self, project_name: str, project_def: Dict[str, Any], config: Dict[str, Any]) -> None:
+    def _scan_and_update_result_folders(self, project_name: str, project_def: Dict[str, Any], config: Dict[str, Any], stamps_flag: str = None) -> None:
         """Scan result folders to detect DESCENDING/ASCENDING based on orbit.txt and update current_result.
         Prioritizes orbit.txt, falls back to largest odd version for DESCENDING, even for ASCENDING.
+        Only considers folders matching stamps_flag type (NORMAL, PSDS, TOMO) when provided.
         """
         stamp_folder = project_def.get('stamp_folder', '')
         if not stamp_folder or not os.path.exists(stamp_folder):
             return
-        
+
         # Determine if this is DESCENDING or ASCENDING project
         is_desc = project_name.endswith("_DESC")
         is_asc = project_name.endswith("_ASC")
-        
+
         if not is_desc and not is_asc:
             # Base project - scan for both directions
             return
-        
+
         target_direction = "DESCENDING" if is_desc else "ASCENDING"
-        
+
         # Scan all result folders
         candidate_folders = []
         try:
@@ -358,10 +363,17 @@ class ConfigParser:
                 folder_path = os.path.join(stamp_folder, folder_name)
                 if not os.path.isdir(folder_path):
                     continue
-                
+
                 # Check if it matches INSAR_*_*_v* pattern
                 if not folder_name.startswith("INSAR_") or "_v" not in folder_name:
                     continue
+
+                # Filter by processing type (NORMAL, PSDS, TOMO, etc.) if stamps_flag is known
+                if stamps_flag:
+                    folder_type = folder_name.upper()
+                    flag_upper = stamps_flag.upper()
+                    if f"_{flag_upper}_" not in folder_type:
+                        continue
                 
                 # Extract version number
                 try:
