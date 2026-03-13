@@ -1,4 +1,4 @@
-#type:ignore
+# type: ignore
 import json
 import os
 import time
@@ -6,14 +6,16 @@ import warnings
 
 with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "in.json"), "r") as config_file:
     config = json.load(config_file)
-    ENGINE = config["ENGINE"]
+    ENGINE = config.get("ENGINE", "PYTHON")
     if ENGINE == "PYTHON":
         from stamps_py import StaMPSEXE
     elif ENGINE == "MATLAB":
         from stamps_mat import StaMPSEXE
+    else:
+        raise ValueError(f"Unsupported ENGINE value in in.json: {ENGINE}")
 
 from modules.utils.crlink import CRLink
-from snap2stamps import Manager
+from modules.snap2stamps import run as run_snap2stamps
 
 # Suppress pkg_resources deprecation warnings
 warnings.filterwarnings("ignore", message="pkg_resources is deprecated as an API", category=UserWarning)
@@ -47,19 +49,19 @@ if __name__ == "__main__":
     ministack_size = int(config["MSIZE"])
     oobj = str(config["OOBJ"])
     n_rovers = int(config["NROVERS"])
+    result_folder = str(config.get("RESULT_FOLDER", ""))
 
     #########################################################
     # Running phases
     #########################################################
     with open("control.json", "r") as control_file:
         control = json.load(control_file)
+
     if control["mamanger_run"]:
-        session = Manager(bbox, direction, frame_no, download_range, max_date, reest_flag, identity_master,
-                        max_perp, da_threshold, renew_flag=renew_flag, process_range=process_range,
-                        stamps_flag=stamps_flag, ptype=ptype,
-                        stack_size=ministack_size, uni=unified_flag, project_name=project_name).run_stages()
+        # Delegate SNAP2STAMPS phase to unified dispatcher (handles ITYPE from in.json)
+        run_snap2stamps()
         time.sleep(1)
-    
+
     ps_results = None
     if control["stamps_run"]:
         # StaMPSEXE.run() intelligently handles single orbit (if direction is set)
@@ -81,5 +83,3 @@ if __name__ == "__main__":
                         CRLink(res_path, n_rovers, project_name).run()
         else:
             CRLink(ps_results, n_rovers, project_name).run()
-
-

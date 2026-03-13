@@ -25,9 +25,31 @@ from shapely.geometry import Point
 
 project_folder = os.path.split(os.path.abspath(__file__))[0].replace("\\", "/")
 sys.path.append(project_folder)
+project_path = project_folder
 
 from config.parser import ConfigParser
-from modules.python.stamps.flow import run_normal
+
+# Select StaMPS backend (S1 / TSX / Capella) based on ITYPE in in.json
+_in_json_path = os.path.join(project_path, "in.json")
+if os.path.exists(_in_json_path):
+    try:
+        with open(_in_json_path, "r") as _f:
+            _cfg = json.load(_f)
+        ITYPE = _cfg.get("ITYPE", _cfg.get("itype", 1))
+    except Exception:
+        ITYPE = 1
+else:
+    ITYPE = 1
+
+_ITYPE_VAL = str(ITYPE).upper()
+if _ITYPE_VAL in ["2", "TSX"]:
+    from modules.python.tsx.stamps.flow import run_normal
+elif _ITYPE_VAL in ["3", "CAPELLA"]:
+    from modules.python.capella.stamps.flow import run_normal
+else:
+    # Default: Sentinel-1 (ITYPE=1 or "S1")
+    from modules.python.s1.stamps.flow import run_normal
+
 from modules.python.prestamps.ps_parms import Parms
 
 # Try optional modules
