@@ -398,11 +398,20 @@ class ConfigParser:
         
         # Update current_result based on candidates
         if candidate_folders:
+            processing_params = config.get('processing_parameters', {})
+            existing_result = processing_params.get('current_result', '')
+
+            # Don't override current_result if it already points to a valid existing path.
+            # The explicit value set by _update_config (after export) must be preserved so
+            # that switching stamps_flag (e.g. NORMAL → TOMO) picks the correct core-type
+            # folder even when multiple INSAR_*_v* folders with the same version number exist.
+            if existing_result and os.path.exists(existing_result):
+                return
+
             # Sort by version number and take the highest one
             candidate_folders.sort(key=lambda x: x[0], reverse=True)
             highest_version_folder = candidate_folders[0][1]
-            
-            processing_params = config.get('processing_parameters', {})
+
             processing_params['current_result'] = highest_version_folder.replace('\\', '/')
             config['processing_parameters'] = processing_params
 

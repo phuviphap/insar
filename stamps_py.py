@@ -104,12 +104,12 @@ class StaMPSEXE:
                 current = parent
         
         # Check if path ends with common subdirectories (raw, process)
-        # Go up one level to get the main folder
-        if abs_path.endswith(("/raw", "/process")):
+        # Use basename check to handle both / and \ separators (Windows/Linux)
+        if os.path.basename(abs_path) in ("raw", "process"):
             parent = os.path.dirname(abs_path)
             if os.path.basename(parent).startswith("INSAR_"):
                 return parent
-        
+
         # If we can't find the main folder, return the original path
         # (fallback to avoid breaking existing functionality)
         return abs_path
