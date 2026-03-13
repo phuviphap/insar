@@ -1294,19 +1294,19 @@ class StaMPSEXE:
             print(f"-> Warning: Results folder not found: {stamp_folder}")
             return None, None
         
-        # Pattern: INSAR_YYYYMMDD_<anything>_v<number>
+        # Pattern: INSAR_YYYYMMDD_NORMAL_v<number> only (exclude PSDS and other types)
         pattern = re.compile(
-            r"INSAR_(\d{8})_.*_v(\d+)$",
+            r"INSAR_(\d{8})_NORMAL_v(\d+)$",
             re.IGNORECASE
         )
-        
+
         desc_folders = []
         asc_folders = []
-        
+
         for subdir in Path(stamp_folder).iterdir():
             if not subdir.is_dir():
                 continue
-            
+
             m = pattern.match(subdir.name)
             if not m:
                 continue
@@ -2425,7 +2425,10 @@ class StaMPSEXE:
         self.csv_files = []
         
         # Check if we are running for a specific orbit or the base project
-        is_specific_orbit = self.project_name.endswith("_DESC") or self.project_name.endswith("_ASC")
+        # PSDS projects are single-orbit only — skip dual orbit detection
+        current_folder_name = os.path.basename(self.current_result_base)
+        is_psds = "_PSDS_" in current_folder_name.upper()
+        is_specific_orbit = self.project_name.endswith("_DESC") or self.project_name.endswith("_ASC") or is_psds
         
         # Initialize folders
         desc_folder, asc_folder = None, None
