@@ -1,4 +1,5 @@
 # type: ignore
+import json
 import os
 import platform
 import sys
@@ -150,7 +151,13 @@ class StaMPSPrep:
         self.config = self.config_parser.get_project_config(self.project_name)
         
         # Check if we're in dual direction mode (base project name without _DESC/_ASC suffix)
-        self.is_dual_mode = not self.project_name.endswith("_DESC") and not self.project_name.endswith("_ASC")
+        _in_json = os.path.join(project_path, "in.json")
+        _in_direction = json.load(open(_in_json)).get("DIRECTION") or None if os.path.exists(_in_json) else None
+        self.is_dual_mode = (
+            not self.project_name.endswith("_DESC") and
+            not self.project_name.endswith("_ASC") and
+            not _in_direction
+        )
         
         if self.is_dual_mode:
             # Dual direction mode: collect folders from both DESCENDING and ASCENDING configs
