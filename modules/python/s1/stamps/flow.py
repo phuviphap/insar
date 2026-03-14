@@ -31,7 +31,7 @@ from scipy.signal import convolve, convolve2d, lfilter, resample_poly, windows
 from scipy.spatial import Delaunay, cKDTree
 from tqdm import tqdm
 
-project_path = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(__file__)))))
+project_path = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(__file__))))))
 sys.path.append(project_path)
 sys.path.append(os.path.join(project_path, 'modules/triangle'))
 

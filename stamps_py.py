@@ -2450,7 +2450,9 @@ class StaMPSEXE:
         # PSDS projects are single-orbit only — skip dual orbit detection
         current_folder_name = os.path.basename(self.current_result_base)
         is_psds = "_PSDS_" in current_folder_name.upper()
-        is_specific_orbit = self.project_name.endswith("_DESC") or self.project_name.endswith("_ASC") or is_psds
+        _in_json = os.path.join(project_path, "in.json")
+        _in_direction = json.load(open(_in_json)).get("DIRECTION") or None if os.path.exists(_in_json) else None
+        is_specific_orbit = self.project_name.endswith("_DESC") or self.project_name.endswith("_ASC") or is_psds or bool(_in_direction)
         
         # Initialize folders
         desc_folder, asc_folder = None, None
