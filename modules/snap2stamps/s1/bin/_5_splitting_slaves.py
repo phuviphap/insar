@@ -1,4 +1,5 @@
 #type:ignore
+import json
 import os
 import glob
 import subprocess
@@ -94,10 +95,15 @@ class SlavesSplitter:
         is_base_project = not self.project_name.endswith("_DESC") and not self.project_name.endswith("_ASC")
         
         if is_base_project:
-            # Base project: always process both directions
-            print("-> Base project detected. Processing both DESCENDING and ASCENDING...")
-            self._process_direction("DESCENDING")
-            self._process_direction("ASCENDING")
+            _in_json = os.path.join(project_path, "in.json")
+            _in_direction = json.load(open(_in_json)).get("DIRECTION") or None if os.path.exists(_in_json) else None
+            if _in_direction:
+                print(f"-> Single direction from in.json: {_in_direction}")
+                self._process_direction(_in_direction)
+            else:
+                print("-> Base project detected. Processing both DESCENDING and ASCENDING...")
+                self._process_direction("DESCENDING")
+                self._process_direction("ASCENDING")
         else:
             # Sub-project: process only that direction
             # Determine direction from project name

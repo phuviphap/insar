@@ -317,11 +317,19 @@ class CoregIFG:
         has_desc = os.path.exists(slaves_desc_folder) and any(os.listdir(slaves_desc_folder))
         has_asc = os.path.exists(slaves_asc_folder) and any(os.listdir(slaves_asc_folder))
         
-        if has_desc and has_asc:
+        _in_json = os.path.join(project_path, "in.json")
+        _in_direction = json.load(open(_in_json)).get("DIRECTION") or None if os.path.exists(_in_json) else None
+
+        if has_desc and has_asc and not _in_direction:
             # Dual direction mode: process both directions separately
             print("-> Dual direction mode detected. Processing DESCENDING and ASCENDING separately...")
             self._process_direction("DESCENDING", slaves_desc_folder)
             self._process_direction("ASCENDING", slaves_asc_folder)
+        elif has_desc and has_asc and _in_direction:
+            # Override to single direction from in.json
+            print(f"-> Single direction from in.json: {_in_direction}")
+            slaves_folder = slaves_desc_folder if _in_direction.upper() == "DESCENDING" else slaves_asc_folder
+            self._process_direction(_in_direction, slaves_folder)
         else:
             # Single direction mode: process current slaves_folder
             direction = "DESCENDING" if has_desc else "ASCENDING" if has_asc else "DESCENDING"
