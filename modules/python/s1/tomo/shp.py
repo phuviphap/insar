@@ -15,8 +15,8 @@ project_path = os.path.abspath(os.path.join(os.path.dirname(__file__), '../../..
 sys.path.append(project_path)
 
 from config.parser import ConfigParser
-from modules.python.tomo.bwstest import BWS
-from modules.python.tomo.adtest import AD
+from modules.python.s1.tomo.bwstest import BWS
+from modules.python.s1.tomo.adtest import AD
 
 
 def _run_shp_test(x, y, alpha, method='bws'):

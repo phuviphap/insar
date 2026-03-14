@@ -27,10 +27,10 @@ project_path = os.path.abspath(os.path.join(os.path.dirname(__file__), '../../..
 sys.path.append(project_path)
 
 from config.parser import ConfigParser
-from modules.python.tomo.comsar_estimator import ComSAR
-from modules.python.tomo.input_parm import Input
-from modules.python.tomo.psds_estimator import PSDS
-from modules.python.tomo.shp import SHP
+from modules.python.s1.tomo.comsar_estimator import ComSAR
+from modules.python.s1.tomo.input_parm import Input
+from modules.python.s1.tomo.psds_estimator import PSDS
+from modules.python.s1.tomo.shp import SHP
 
 
 class TomoSARControl:
