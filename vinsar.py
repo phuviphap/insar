@@ -1,4 +1,6 @@
 # type: ignore
+__version__ = "1.0.0"
+
 import json
 import os
 import time

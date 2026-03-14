@@ -28,6 +28,7 @@ sys.path.append(project_folder)
 project_path = project_folder
 
 from config.parser import ConfigParser
+from modules.utils.metadata_writer import write_metadata
 
 # Select StaMPS backend (S1 / TSX / Capella) based on ITYPE in in.json
 _in_json_path = os.path.join(project_path, "in.json")
@@ -2424,6 +2425,29 @@ class StaMPSEXE:
                     self.ps_lonlat_err(identity)
                     self.ps_export_gis(csv_filename, shp_filename, None, None, 'ortho', identity)
                     print(f"   -> Successfully exported CSV for {identity}")
+                    # Write ISO 19115 metadata alongside the CSV
+                    try:
+                        import pandas as _pd
+                        _qs = {}
+                        if os.path.exists(csv_filename):
+                            _df = _pd.read_csv(csv_filename)
+                            _qs["n_points"] = len(_df)
+                            if "COHERENCE" in _df.columns:
+                                _qs["mean_coherence"] = float(_df["COHERENCE"].mean())
+                            if "RMSE_RAW" in _df.columns:
+                                _qs["mean_rmse"] = float(_df["RMSE_RAW"].mean())
+                            _dcols = sorted([c for c in _df.columns if c.startswith("D") and len(c) == 9])
+                            if _dcols:
+                                _qs["date_min"] = _dcols[0][1:]
+                                _qs["date_max"] = _dcols[-1][1:]
+                        _in_cfg = {}
+                        _in_json = os.path.join(project_path, "in.json")
+                        if os.path.exists(_in_json):
+                            with open(_in_json) as _f:
+                                _in_cfg = json.load(_f)
+                        write_metadata(csv_filename, orbit_name, _in_cfg, _qs)
+                    except Exception as _meta_err:
+                        print(f"   -> Warning: metadata write failed: {_meta_err}")
                 except Exception as e:
                     import traceback
                     print(f"   -> Error exporting CSV for {identity}: {e}")
