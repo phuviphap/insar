@@ -13,6 +13,16 @@ import '@maplibre/maplibre-gl-compare/dist/maplibre-gl-compare.css';
 import { LineChart, Line, XAxis, YAxis, CartesianGrid, Tooltip as ChartTooltip, ResponsiveContainer, ReferenceLine, Legend } from 'recharts';
 import * as api from './api';
 
+// Default color classification (RdBu diverging)
+const DEFAULT_COLOR_CLASSES = [
+    { break: -20, color: '#d73027' },
+    { break: -10, color: '#f46d43' },
+    { break: -3,  color: '#fee090' },
+    { break: 3,   color: '#abd9e9' },
+    { break: 10,  color: '#74add1' },
+    { break: 20,  color: '#313695' },
+];
+
 // --- Parameter Grouping Definition ---
 const PARAMETER_GROUPS = [
     {
@@ -20,6 +30,11 @@ const PARAMETER_GROUPS = [
         icon: Globe,
         fields: [
             { key: "PROJECT_NAME", label: "Project Name", desc: "Unique identifier for the processing project.", type: "text" },
+            {
+                key: "ITYPE", label: "Sensor Type", desc: "Input satellite sensor: 1 = Sentinel-1, 2 = TerraSAR-X, 3 = Capella.",
+                type: "select", options: [{ label: "Sentinel-1 (S1)", value: 1 }, { label: "TerraSAR-X (TSX)", value: 2 }, { label: "Capella", value: 3 }]
+            },
+            { key: "imagery_root", label: "Imagery Root", desc: "Root directory where raw SAR imagery is stored (e.g. D:/data/imagery/).", type: "text" },
             {
                 key: "ENGINE", label: "Engine", desc: "Processing engine to use (e.g., PYTHON, MATLAB).",
                 type: "select", options: ["PYTHON", "MATLAB"]
@@ -37,7 +52,7 @@ const PARAMETER_GROUPS = [
                 type: "text"
             },
             {
-                key: "FORCE_POINTS", label: "Pre-defined CR Points", desc: "CR points to extract from the image.",
+                key: "FORCED_POINTS", label: "Pre-defined CR Points", desc: "CR points to extract from the image.",
                 type: "text"
             },
         ]
@@ -121,7 +136,7 @@ const PARAMETER_GROUPS = [
             { key: "goldfilt_flag", label: "Step 6: Apply Goldstein Filter", desc: "Enable Goldstein phase filtering.", type: "boolean" },
             {
                 key: "unwrap_method", label: "Step 6: Unwrap Method", desc: "Algorithm used for phase unwrapping.",
-                type: "select", options: ["SNAPHU", "IRLS"]
+                type: "select", options: ["SNAPHU", "IRLS", "Refine IRLS"]
             },
             { key: "unwrap_grid_size", label: "Step 6: Unwrap Grid Size", desc: "Grid size for unwrapping.", type: "number" },
             { key: "unwrap_time_win", label: "Step 6: Unwrap Time Window", desc: "Time window for smoothing in unwrapping.", type: "number" },
@@ -227,7 +242,7 @@ const CustomDatePicker = ({ value, onChange, placeholder }: { value: string, onC
             <div className="relative">
                 <input
                     type="text"
-                    className="w-full bg-black/20 border border-white/10 rounded-lg pl-8 pr-3 py-1.5 text-gray-200 focus:outline-none focus:border-blue-500/50 font-mono text-[11px] uppercase"
+                    className="w-full bg-black/20 border border-white/10 rounded-lg pl-8 pr-3 py-1.5 text-gray-200 focus:outline-none focus:border-blue-500/50 font-mono text-xs uppercase"
                     placeholder={placeholder}
                     value={value || ''}
                     onChange={(e) => onChange(e.target.value)}
@@ -248,7 +263,7 @@ const CustomDatePicker = ({ value, onChange, placeholder }: { value: string, onC
                                 key={i}
                                 disabled={!day}
                                 onClick={() => day && handleSelectDate(day)}
-                                className={`h-6 w-6 rounded text-[10px] ${!day ? 'invisible' : (value && parseInt(value.substring(6, 8)) === day ? 'bg-blue-600 text-white' : 'text-gray-300 hover:bg-white/10')}`}
+                                className={`h-6 w-6 rounded text-xs ${!day ? 'invisible' : (value && parseInt(value.substring(6, 8)) === day ? 'bg-blue-600 text-white' : 'text-gray-300 hover:bg-white/10')}`}
                             >
                                 {day}
                             </button>
@@ -271,7 +286,7 @@ const Tooltip = ({ children, text, position = 'bottom' }: { children: React.Reac
     return (
         <div className="group relative">
             {children}
-            <div className={`absolute ${posClasses[position]} px-2.5 py-1 bg-gray-900 text-white text-[9px] font-black uppercase tracking-widest rounded-lg opacity-0 group-hover:opacity-100 transition-all pointer-events-none z-[500] border border-white/10 shadow-2xl whitespace-nowrap scale-95 group-hover:scale-100 backdrop-blur-md`}>
+            <div className={`absolute ${posClasses[position]} px-2.5 py-1 bg-gray-900 text-white text-xs font-black uppercase tracking-widest rounded-lg opacity-0 group-hover:opacity-100 transition-all pointer-events-none z-[500] border border-white/10 shadow-2xl whitespace-nowrap scale-95 group-hover:scale-100 backdrop-blur-md`}>
                 {text}
                 <div className={`absolute w-1.5 h-1.5 bg-gray-900 border-white/10 rotate-45 ${position === 'top' ? 'bottom-[-4px] left-1/2 -translate-x-1/2 border-b border-r' :
                     position === 'bottom' ? 'top-[-4px] left-1/2 -translate-x-1/2 border-t border-l' :
@@ -304,6 +319,14 @@ function App() {
     const [contextMenu, setContextMenu] = useState<{ x: number, y: number, taskId: string | null }>({ x: 0, y: 0, taskId: null });
     const [filterStart, setFilterStart] = useState("");
     const [filterEnd, setFilterEnd] = useState("");
+    const [taskSearch, setTaskSearch] = useState("");
+    const [currentPage, setCurrentPage] = useState(1);
+    const [pageSize, setPageSize] = useState(10);
+    const [presets, setPresets] = useState<{name: string, config: any}[]>([]);
+    const [showPresetMenu, setShowPresetMenu] = useState(false);
+    const presetMenuRef = useRef<HTMLDivElement>(null);
+    const [builderTab, setBuilderTab] = useState<string>('pipeline');
+    const [colorClasses, setColorClasses] = useState<{break: number, color: string}[]>(DEFAULT_COLOR_CLASSES);
 
     // Data Analysis State
     const [dataFiles, setDataFiles] = useState<any[]>([]);
@@ -317,6 +340,7 @@ function App() {
     const [loadingTs, setLoadingTs] = useState(false);
     const [basemap, setBasemap] = useState<'dark' | 'light' | 'satellite'>('dark');
     const [vFilter, setVFilter] = useState<[number, number]>([-50, 50]);
+    const [vFilterBounds, setVFilterBounds] = useState<[number, number]>([-50, 50]);
     const [is3D, setIs3D] = useState(false);
     const [compareMode, setCompareMode] = useState(false);
     const [comparisonPoints, setComparisonPoints] = useState<any[]>([]);
@@ -336,6 +360,7 @@ function App() {
     const [isPlaying, setIsPlaying] = useState(false);
     const [showAnnotations, setShowAnnotations] = useState(false);
     const [isSwipeMode, setIsSwipeMode] = useState(false);
+    const [showVelocityEngine, setShowVelocityEngine] = useState(true);
     const [stacQuery, setStacQuery] = useState({ collection: 'sentinel-2-l2a', date: '' });
 
 
@@ -376,6 +401,8 @@ function App() {
         refreshStatus();
         refreshQueue();
         loadDashboard();
+        const stored = localStorage.getItem('vinsar_presets');
+        if (stored) { try { setPresets(JSON.parse(stored)); } catch { } }
         const intv = setInterval(() => {
             refreshStatus();
             refreshQueue();
@@ -383,6 +410,33 @@ function App() {
         }, 3000);
         return () => clearInterval(intv);
     }, [activeTab, filterStart, filterEnd]);
+
+    const savePreset = () => {
+        const name = prompt("Preset name:");
+        if (!name) return;
+        const updated = [...presets.filter(p => p.name !== name), { name, config }];
+        setPresets(updated);
+        localStorage.setItem('vinsar_presets', JSON.stringify(updated));
+    };
+
+    const loadPreset = (preset: {name: string, config: any}) => {
+        setConfig(preset.config);
+        setShowPresetMenu(false);
+    };
+
+    const deletePreset = (name: string) => {
+        const updated = presets.filter(p => p.name !== name);
+        setPresets(updated);
+        localStorage.setItem('vinsar_presets', JSON.stringify(updated));
+    };
+
+    useEffect(() => {
+        const handleClick = (e: MouseEvent) => {
+            if (presetMenuRef.current && !presetMenuRef.current.contains(e.target as Node)) setShowPresetMenu(false);
+        };
+        document.addEventListener('mousedown', handleClick);
+        return () => document.removeEventListener('mousedown', handleClick);
+    }, []);
 
     // --- Actions ---
     const pushTask = async () => {
@@ -444,8 +498,19 @@ function App() {
         setSelectedPoint(null);
         try {
             const res = await api.loadData(path);
-            setMapPoints(res.data.points);
+            const pts = res.data.points || [];
+            setMapPoints(pts);
             setAnomaliesFound(res.data.anomalies_found || 0);
+            // Auto-reset vFilter to actual data range so no points are hidden
+            if (pts.length > 0) {
+                const vlosVals = pts.map((p: any) => parseFloat(p.VLOS ?? p.vlos ?? 0)).filter((v: number) => isFinite(v));
+                if (vlosVals.length > 0) {
+                    const vMin = Math.floor(Math.min(...vlosVals));
+                    const vMax = Math.ceil(Math.max(...vlosVals));
+                    setVFilter([vMin, vMax]);
+                    setVFilterBounds([vMin, vMax]);
+                }
+            }
         } catch (e) { setError("Load map failed"); }
         finally { setLoadingData(false); }
     };
@@ -476,6 +541,25 @@ function App() {
     };
 
     useEffect(() => { if (activeTab === 'analysis') loadAnalysisFiles(); }, [activeTab]);
+
+    const exportGeoJSON = () => {
+        if (!mapPoints || mapPoints.length === 0) { setError("No data loaded to export."); return; }
+        const geojson = {
+            type: "FeatureCollection",
+            features: mapPoints.map((pt: any) => ({
+                type: "Feature",
+                geometry: { type: "Point", coordinates: [pt.LON ?? pt.lon, pt.LAT ?? pt.lat] },
+                properties: { ...pt }
+            }))
+        };
+        const blob = new Blob([JSON.stringify(geojson, null, 2)], { type: 'application/json' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = `${selectedFile ? selectedFile.split(/[\\/]/).pop()?.replace('.csv', '') : 'export'}.geojson`;
+        a.click();
+        URL.revokeObjectURL(url);
+    };
 
     const handleStacSearch = async () => {
         setSearchingStac(true);
@@ -520,7 +604,7 @@ function App() {
                         >
                             {activeTab === item.id && <div className="absolute left-0 w-1 h-5 bg-blue-500 rounded-r-full" />}
                             <item.icon className={`w-4 h-4 transition-transform ${activeTab === item.id ? 'scale-110' : 'group-hover:scale-110'}`} />
-                            <span className="text-[11px] font-black tracking-widest uppercase hidden lg:block">{item.label}</span>
+                            <span className="text-xs font-black tracking-widest uppercase hidden lg:block">{item.label}</span>
                         </button>
                     ))}
                 </nav>
@@ -532,9 +616,9 @@ function App() {
                                 <div className={`absolute inset-0 rounded-full blur-[2px] ${queueStatus ? 'bg-green-500/50 animate-pulse' : 'bg-gray-500/20'}`} />
                                 <span className={`relative block w-2 h-2 rounded-full ${queueStatus ? 'bg-green-500' : 'bg-gray-500'}`} />
                             </div>
-                            <span className="text-[9px] uppercase font-black tracking-tighter text-gray-400">System {queueStatus ? 'Active' : 'Idle'}</span>
+                            <span className="text-xs uppercase font-black tracking-tighter text-gray-400">System {queueStatus ? 'Active' : 'Idle'}</span>
                         </div>
-                        <div className="text-[10px] font-mono text-gray-600 truncate">{status}</div>
+                        <div className="text-xs font-mono text-gray-600 truncate">{status}</div>
                     </div>
                 </div>
             </aside>
@@ -557,17 +641,17 @@ function App() {
                                         <h2 className="text-2xl font-black text-white tracking-tighter uppercase italic">System Pulse</h2>
                                         <div className="flex items-center gap-2">
                                             <div className="w-1.5 h-1.5 rounded-full bg-blue-500 shadow-[0_0_8px_rgba(59,130,246,0.5)]" />
-                                            <p className="text-gray-500 text-[10px] font-bold tracking-widest uppercase">Autonomous Monitoring Active</p>
+                                            <p className="text-gray-500 text-xs font-bold tracking-widest uppercase">Autonomous Monitoring Active</p>
                                         </div>
                                     </div>
                                     <div className="flex bg-[#11121d] border border-white/5 rounded-2xl p-3 px-6 gap-6 items-center shadow-2xl backdrop-blur-xl">
                                         <div className="flex flex-col">
-                                            <span className="text-[10px] font-black text-gray-500 uppercase tracking-widest">Network Latency</span>
+                                            <span className="text-xs font-black text-gray-500 uppercase tracking-widest">Network Latency</span>
                                             <span className="text-sm font-mono text-green-400 font-bold">24ms</span>
                                         </div>
                                         <div className="w-px h-8 bg-white/5" />
                                         <div className="flex flex-col items-end">
-                                            <span className="text-[10px] font-black text-gray-500 uppercase tracking-widest">Status Time</span>
+                                            <span className="text-xs font-black text-gray-500 uppercase tracking-widest">Status Time</span>
                                             <span className="text-sm font-mono text-white">{new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })}</span>
                                         </div>
                                     </div>
@@ -585,7 +669,7 @@ function App() {
                                                 <s.icon className={`text-${s.color}-500 w-5 h-5`} />
                                             </div>
                                             <div>
-                                                <div className="text-[10px] font-black text-gray-500 uppercase tracking-widest mb-1">{s.label}</div>
+                                                <div className="text-xs font-black text-gray-500 uppercase tracking-widest mb-1">{s.label}</div>
                                                 <div className={`text-2xl font-black ${s.color === 'red' && s.val > 0 ? 'text-red-500 animate-pulse' : 'text-white'} tracking-tighter`}>{s.val}</div>
                                             </div>
                                         </div>
@@ -606,7 +690,7 @@ function App() {
                                                 <div className="absolute inset-0 bg-blue-500/20 blur-3xl rounded-full" />
                                                 <Activity className="w-16 h-16 text-gray-500 relative z-10" />
                                             </div>
-                                            <p className="text-[10px] text-gray-600 font-black uppercase tracking-[0.2em]">Awaiting Data Stream</p>
+                                            <p className="text-xs text-gray-600 font-black uppercase tracking-[0.2em]">Awaiting Data Stream</p>
                                         </div>
                                     </div>
 
@@ -619,13 +703,13 @@ function App() {
                                                 <Globe className="w-6 h-6 text-blue-500" />
                                             </div>
                                             <h3 className="text-xl font-black text-white leading-tight tracking-tight uppercase">Global Network<br /><span className="text-blue-500">Insights</span></h3>
-                                            <p className="text-gray-400 text-[11px] font-medium leading-relaxed">
+                                            <p className="text-gray-400 text-xs font-medium leading-relaxed">
                                                 Integrated monitoring for 1,240km² of strategic infrastructure with millimetric precision.
                                             </p>
                                         </div>
                                         <button
                                             onClick={() => setActiveTab('analysis')}
-                                            className="relative z-10 w-full bg-blue-600 text-white font-black py-3 rounded-xl text-[10px] uppercase tracking-[0.2em] hover:bg-blue-500 transition-all shadow-lg shadow-blue-600/20 active:scale-[0.98] mt-6"
+                                            className="relative z-10 w-full bg-blue-600 text-white font-black py-3 rounded-xl text-xs uppercase tracking-[0.2em] hover:bg-blue-500 transition-all shadow-lg shadow-blue-600/20 active:scale-[0.98] mt-6"
                                         >
                                             Exploration Map
                                         </button>
@@ -634,14 +718,21 @@ function App() {
                             </div>
                         )}
 
-                        {activeTab === 'queue' && (
+                        {activeTab === 'queue' && (() => {
+                            const filteredTasks = tasks.slice().reverse().filter(t =>
+                                !taskSearch || t.id.toLowerCase().includes(taskSearch.toLowerCase()) || t.status.toLowerCase().includes(taskSearch.toLowerCase())
+                            );
+                            const totalPages = Math.max(1, Math.ceil(filteredTasks.length / pageSize));
+                            const safePage = Math.min(currentPage, totalPages);
+                            const pagedTasks = filteredTasks.slice((safePage - 1) * pageSize, safePage * pageSize);
+                            return (
                             <div className="space-y-6 flex flex-col h-full animate-in fade-in duration-500">
                                 <div className="flex flex-col md:flex-row justify-between items-end gap-6">
                                     <div className="space-y-1">
                                         <h2 className="text-2xl font-black text-white tracking-tighter uppercase italic">Work Queue</h2>
                                         <div className="flex items-center gap-2">
                                             <div className="w-1.5 h-1.5 rounded-full bg-blue-500 shadow-[0_0_8px_rgba(59,130,246,0.5)]" />
-                                            <p className="text-gray-500 text-[10px] font-bold tracking-widest uppercase">System Load balancing: Optimal</p>
+                                            <p className="text-gray-500 text-xs font-bold tracking-widest uppercase">System Load balancing: Optimal</p>
                                         </div>
                                     </div>
                                     <div className="flex flex-wrap gap-4 items-center bg-[#11121d] border border-white/5 p-2 px-4 rounded-2xl shadow-2xl backdrop-blur-xl">
@@ -654,11 +745,23 @@ function App() {
                                             )}
                                         </div>
                                         <div className="h-6 w-px bg-white/10 mx-2" />
+                                        <div className="relative">
+                                            <Filter className="absolute left-3 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-gray-600" />
+                                            <input
+                                                type="text"
+                                                placeholder="Search task ID / status..."
+                                                value={taskSearch}
+                                                onChange={e => { setTaskSearch(e.target.value); setCurrentPage(1); }}
+                                                className="bg-white/5 border border-white/10 rounded-xl pl-9 pr-3 py-2 text-xs text-white placeholder:text-gray-600 focus:border-blue-500/50 outline-none w-48"
+                                            />
+                                            {taskSearch && <button onClick={() => setTaskSearch("")} className="absolute right-2 top-1/2 -translate-y-1/2 text-gray-500 hover:text-white"><X size={12} /></button>}
+                                        </div>
+                                        <div className="h-6 w-px bg-white/10 mx-2" />
                                         <div className="flex gap-2">
-                                            <button onClick={() => api.startQueue().then(refreshStatus)} className="p-2.5 rounded-xl bg-green-500/10 text-green-400 border border-green-500/20 font-black text-[10px] uppercase tracking-widest hover:bg-green-500/20 transition-all flex items-center gap-2">
+                                            <button onClick={() => api.startQueue().then(refreshStatus)} className="p-2.5 rounded-xl bg-green-500/10 text-green-400 border border-green-500/20 font-black text-xs uppercase tracking-widest hover:bg-green-500/20 transition-all flex items-center gap-2">
                                                 <Play className="w-3.5 h-3.5" /> Resume
                                             </button>
-                                            <button onClick={() => api.stopQueue().then(refreshStatus)} className="p-2.5 rounded-xl bg-orange-500/10 text-orange-400 border border-orange-500/20 font-black text-[10px] uppercase tracking-widest hover:bg-orange-500/20 transition-all flex items-center gap-2">
+                                            <button onClick={() => api.stopQueue().then(refreshStatus)} className="p-2.5 rounded-xl bg-orange-500/10 text-orange-400 border border-orange-500/20 font-black text-xs uppercase tracking-widest hover:bg-orange-500/20 transition-all flex items-center gap-2">
                                                 <XCircle className="w-3.5 h-3.5" /> Pause
                                             </button>
                                         </div>
@@ -666,10 +769,10 @@ function App() {
                                 </div>
 
                                 <div className="flex-1 bg-[#11121d] rounded-3xl border border-white/5 overflow-hidden flex flex-col">
-                                    <div className="overflow-x-auto">
+                                    <div className="overflow-x-auto flex-1">
                                         <table className="w-full text-left">
                                             <thead>
-                                                <tr className="bg-white/5 text-gray-500 text-[10px] font-black uppercase tracking-widest border-b border-white/5">
+                                                <tr className="bg-white/5 text-gray-500 text-xs font-black uppercase tracking-widest border-b border-white/5">
                                                     <th className="px-8 py-5">Status</th>
                                                     <th className="px-8 py-5">Identifier</th>
                                                     <th className="px-8 py-5">Timestamp</th>
@@ -677,25 +780,25 @@ function App() {
                                                 </tr>
                                             </thead>
                                             <tbody className="divide-y divide-white/[0.03] text-sm">
-                                                {tasks.length === 0 && (
+                                                {pagedTasks.length === 0 && (
                                                     <tr>
                                                         <td colSpan={4} className="px-8 py-32 text-center">
                                                             <div className="flex flex-col items-center opacity-20">
                                                                 <ListTodo className="w-16 h-16 mb-4 text-gray-500" />
-                                                                <p className="text-[10px] font-black uppercase tracking-[0.3em]">No Active Operations</p>
+                                                                <p className="text-xs font-black uppercase tracking-[0.3em]">{taskSearch ? 'No matching tasks' : 'No Active Operations'}</p>
                                                             </div>
                                                         </td>
                                                     </tr>
                                                 )}
-                                                {tasks.slice().reverse().map(t => (
+                                                {pagedTasks.map(t => (
                                                     <tr key={t.id} className="hover:bg-white/5 group transition-colors" onContextMenu={(e) => { e.preventDefault(); setContextMenu({ x: e.clientX, y: e.clientY, taskId: t.id }); }}>
                                                         <td className="px-6 py-3">
-                                                            <span className={`px-2 py-0.5 rounded-full text-[9px] font-black tracking-tighter border ${t.status === 'COMPLETED' ? 'bg-green-500/10 text-green-400 border-green-500/30' : t.status === 'RUNNING' ? 'bg-blue-500/10 text-blue-400 border-blue-500/30 animate-pulse' : 'bg-gray-500/10 text-gray-500 border-white/10'}`}>
+                                                            <span className={`px-2 py-0.5 rounded-full text-xs font-black tracking-tighter border ${t.status === 'COMPLETED' ? 'bg-green-500/10 text-green-400 border-green-500/30' : t.status === 'RUNNING' ? 'bg-blue-500/10 text-blue-400 border-blue-500/30 animate-pulse' : t.status === 'FAILED' ? 'bg-red-500/10 text-red-400 border-red-500/30' : 'bg-gray-500/10 text-gray-500 border-white/10'}`}>
                                                                 {t.status}
                                                             </span>
                                                         </td>
                                                         <td className="px-6 py-3 font-bold text-white uppercase tracking-tight text-xs">{t.id.split('-')[0]}</td>
-                                                        <td className="px-6 py-3 text-gray-500 font-mono text-[10px]">{new Date(t.created_at).toLocaleString()}</td>
+                                                        <td className="px-6 py-3 text-gray-500 font-mono text-xs">{new Date(t.created_at).toLocaleString()}</td>
                                                         <td className="px-6 py-3 text-right">
                                                             <div className="flex justify-end gap-1.5">
                                                                 <button onClick={() => runTaskNow(t.id)} className="p-1.5 hover:bg-white/10 rounded-lg text-green-400"><Play className="w-3.5 h-3.5" /></button>
@@ -707,9 +810,27 @@ function App() {
                                             </tbody>
                                         </table>
                                     </div>
+                                    {/* Pagination bar */}
+                                    <div className="flex items-center justify-between px-8 py-4 border-t border-white/5 bg-white/[0.01]">
+                                        <div className="flex items-center gap-3">
+                                            <span className="text-xs text-gray-500 font-bold">Rows per page:</span>
+                                            {[10, 25, 50].map(n => (
+                                                <button key={n} onClick={() => { setPageSize(n); setCurrentPage(1); }} className={`px-2 py-1 rounded-lg text-xs font-black transition-all ${pageSize === n ? 'bg-blue-600 text-white' : 'text-gray-500 hover:text-white hover:bg-white/10'}`}>{n}</button>
+                                            ))}
+                                        </div>
+                                        <div className="flex items-center gap-2 text-xs text-gray-500">
+                                            <span>{filteredTasks.length} total</span>
+                                            <span className="text-gray-700">|</span>
+                                            <button onClick={() => setCurrentPage(p => Math.max(1, p - 1))} disabled={safePage <= 1} className="p-1 rounded hover:bg-white/10 disabled:opacity-30 disabled:cursor-not-allowed"><ChevronLeft className="w-4 h-4" /></button>
+                                            <span className="font-bold text-white">{safePage}</span>
+                                            <span>/ {totalPages}</span>
+                                            <button onClick={() => setCurrentPage(p => Math.min(totalPages, p + 1))} disabled={safePage >= totalPages} className="p-1 rounded hover:bg-white/10 disabled:opacity-30 disabled:cursor-not-allowed"><ChevronRight className="w-4 h-4" /></button>
+                                        </div>
+                                    </div>
                                 </div>
                             </div>
-                        )}
+                            );
+                        })()}
 
                         {activeTab === 'builder' && (
                             <div className="h-full flex flex-col space-y-6 animate-in fade-in duration-500">
@@ -718,153 +839,212 @@ function App() {
                                         <h2 className="text-2xl font-black text-white tracking-tighter uppercase italic">Task Configuration</h2>
                                         <div className="flex items-center gap-2">
                                             <div className="w-1.5 h-1.5 rounded-full bg-blue-500 shadow-[0_0_8px_rgba(59,130,246,0.5)]" />
-                                            <p className="text-gray-500 text-[10px] font-bold tracking-widest uppercase">Pipeline Architect v1.08</p>
+                                            <p className="text-gray-500 text-xs font-bold tracking-widest uppercase">Pipeline Architect v1.08</p>
                                         </div>
                                     </div>
-                                    <button onClick={pushTask} className="bg-blue-600 hover:bg-blue-500 text-white px-10 py-4 rounded-2xl flex items-center gap-4 font-black shadow-2xl shadow-blue-600/30 transition-all hover:translate-y-[-2px] active:translate-y-[1px] group">
-                                        <Plus className="w-6 h-6 group-hover:rotate-90 transition-transform duration-300" />
-                                        <span className="tracking-[0.2em] text-xs">CREATE OPERATION</span>
-                                    </button>
-                                </div>
-
-                                <div className="flex-1 overflow-y-auto pr-2 custom-scrollbar grid grid-cols-1 xl:grid-cols-4 gap-6 pb-10">
-                                    <div className="xl:col-span-1">
-                                        <div className="bg-[#11121d] rounded-2xl border border-white/5 p-6 sticky top-0 shadow-2xl bg-gradient-to-b from-white/[0.02] to-transparent">
-                                            <div className="flex items-center justify-between mb-8">
-                                                <h3 className="text-xs font-black uppercase tracking-[0.2em] text-blue-500">Pipeline Flow</h3>
-                                                <div className="px-2 py-1 bg-blue-500/10 rounded text-[8px] font-black text-blue-400">8 MODULES</div>
-                                            </div>
-                                            <div className="space-y-1.5">
-                                                {PIPELINE_STRUCTURE[0].substeps?.map((s, idx) => (
-                                                    <label key={s.id} className={`flex items-center gap-3 p-3 rounded-xl border transition-all cursor-pointer group ${config.control?.[s.id] ? 'bg-blue-600/10 border-blue-600/30 text-blue-100' : 'bg-white/[0.02] border-transparent hover:bg-white/5 text-gray-500'}`}>
-                                                        <input type="checkbox" className="hidden" checked={!!config.control?.[s.id]} onChange={() => toggleStep(s.id)} />
-                                                        <div className="relative">
-                                                            <div className={`w-5 h-5 rounded-lg flex items-center justify-center border transition-all ${config.control?.[s.id] ? 'bg-blue-600 border-blue-600 shadow-lg shadow-blue-500/20' : 'border-gray-700 bg-black/20 group-hover:border-gray-500'}`}>
-                                                                {config.control?.[s.id] && <CheckCircle2 className="w-3 h-3 text-white" />}
-                                                            </div>
-                                                            {idx < (PIPELINE_STRUCTURE[0].substeps?.length || 0) - 1 && (
-                                                                <div className="absolute top-5 left-1/2 -translate-x-1/2 w-[1px] h-3 bg-white/5" />
-                                                            )}
-                                                        </div>
-                                                        <span className="text-[10px] font-black uppercase tracking-wider">{s.label}</span>
-                                                    </label>
-                                                ))}
-                                            </div>
-                                        </div>
-                                    </div>
-
-                                    <div className="xl:col-span-3 space-y-6">
-                                        {PARAMETER_GROUPS.map(g => (
-                                            <div key={g.title} className="bg-[#11121d] rounded-2xl border border-white/5 p-8 shadow-2xl bg-gradient-to-br from-white/[0.01] to-transparent">
-                                                <div className="flex items-center gap-4 mb-10">
-                                                    <div className="w-12 h-12 bg-white/5 rounded-2xl flex items-center justify-center border border-white/10 shadow-inner">
-                                                        <g.icon className="w-5 h-5 text-blue-400" />
-                                                    </div>
-                                                    <div>
-                                                        <h3 className="text-xl font-black text-white tracking-tight uppercase italic">{g.title}</h3>
-                                                        <p className="text-[9px] text-gray-500 font-bold uppercase tracking-widest mt-0.5">Configuration Subset Base</p>
-                                                    </div>
-                                                </div>
-                                                <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-x-8 gap-y-10">
-                                                    {g.fields.map((f: any) => (
-                                                        <div key={f.key} className="space-y-3 group/field">
-                                                            <div className="flex items-center justify-between">
-                                                                <label className="text-[10px] font-black uppercase tracking-[0.15em] text-gray-500 group-hover/field:text-blue-400 transition-colors">{f.label}</label>
-                                                                <Tooltip text={f.desc} position="top">
-                                                                    <Info className="w-3.5 h-3.5 text-gray-700 hover:text-blue-500 transition-colors cursor-help" />
-                                                                </Tooltip>
-                                                            </div>
-                                                            <div className="relative">
-                                                                {f.type === 'date_range' ? (
-                                                                    <div className="flex gap-2">
-                                                                        <CustomDatePicker placeholder="Start" value={config.in?.[f.key]?.[0] || ''} onChange={(v) => { const r = [...(config.in?.[f.key] || ["", ""])]; r[0] = v; updateInValue(f.key, r); }} />
-                                                                        <CustomDatePicker placeholder="End" value={config.in?.[f.key]?.[1] || ''} onChange={(v) => { const r = [...(config.in?.[f.key] || ["", ""])]; r[1] = v; updateInValue(f.key, r); }} />
-                                                                    </div>
-                                                                ) : f.type === 'select' ? (
-                                                                    <select className="w-full bg-white/5 border border-white/10 rounded-xl px-4 py-3 text-[11px] font-bold text-white focus:border-blue-500/50 outline-none appearance-none transition-all hover:bg-white/[0.08]" value={config.in?.[f.key] || ''} onChange={e => updateInValue(f.key, e.target.value)}>
-                                                                        {f.options.map((o: any) => <option key={typeof o === 'string' ? o : o.value} value={typeof o === 'string' ? o : o.value} className="bg-[#1a1b26] text-xs transition-colors">{typeof o === 'string' ? o : o.label}</option>)}
-                                                                    </select>
-                                                                ) : f.type === 'boolean' ? (
-                                                                    <div className="flex gap-2">
-                                                                        <button onClick={() => updateInValue(f.key, f.mapTrue ?? true)} className={`flex-1 py-3 px-4 rounded-xl text-[10px] font-black border transition-all ${config.in?.[f.key] === (f.mapTrue ?? true) ? 'bg-blue-600 text-white border-blue-600 shadow-lg shadow-blue-600/20' : 'bg-white/5 text-gray-500 border-white/5 hover:bg-white/10 hover:text-gray-300'}`}>ON</button>
-                                                                        <button onClick={() => updateInValue(f.key, f.mapFalse ?? false)} className={`flex-1 py-3 px-4 rounded-xl text-[10px] font-black border transition-all ${config.in?.[f.key] === (f.mapFalse ?? false) ? 'bg-red-600/20 text-red-500 border-red-600/30' : 'bg-white/5 text-gray-500 border-white/5 hover:bg-white/10 hover:text-gray-300'}`}>OFF</button>
-                                                                    </div>
-                                                                ) : (
-                                                                    <input type={f.type === 'password' ? 'password' : 'text'} className="w-full bg-white/5 border border-white/10 rounded-xl px-4 py-3 text-[11px] font-mono text-blue-100 focus:border-blue-500/50 outline-none transition-all hover:bg-white/[0.08]" value={config.in?.[f.key] || ''} onChange={e => updateInValue(f.key, e.target.value)} placeholder={f.label} />
-                                                                )}
-                                                                {(f.type === 'select' || f.type === 'text' || f.type === 'number') && (
-                                                                    <div className="absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none opacity-20">
-                                                                        {f.type === 'select' ? <ChevronRight className="w-3 h-3 rotate-90" /> : <Terminal className="w-3 h-3" />}
-                                                                    </div>
-                                                                )}
-                                                            </div>
+                                    <div className="flex items-center gap-3">
+                                        {/* Preset Dropdown */}
+                                        <div className="relative" ref={presetMenuRef}>
+                                            <button
+                                                onClick={() => setShowPresetMenu(v => !v)}
+                                                className="flex items-center gap-2 px-4 py-3 rounded-2xl bg-white/5 border border-white/10 text-gray-400 hover:text-white hover:bg-white/10 font-black text-xs uppercase tracking-widest transition-all"
+                                            >
+                                                <Settings className="w-4 h-4" /> Presets <ChevronRight className={`w-3 h-3 transition-transform ${showPresetMenu ? 'rotate-90' : ''}`} />
+                                            </button>
+                                            {showPresetMenu && (
+                                                <div className="absolute right-0 top-full mt-2 w-56 bg-[#1a1b26] border border-white/10 rounded-xl shadow-2xl z-50 overflow-hidden">
+                                                    <button
+                                                        onClick={savePreset}
+                                                        className="w-full flex items-center gap-3 px-4 py-3 text-xs font-black uppercase tracking-widest text-blue-400 hover:bg-blue-500/10 border-b border-white/5 transition-colors"
+                                                    >
+                                                        <Plus className="w-3.5 h-3.5" /> Save current as preset
+                                                    </button>
+                                                    {presets.length === 0 && (
+                                                        <p className="px-4 py-4 text-xs text-gray-600 font-bold uppercase tracking-wider text-center">No presets saved</p>
+                                                    )}
+                                                    {presets.map(p => (
+                                                        <div key={p.name} className="flex items-center justify-between px-4 py-2.5 hover:bg-white/5 group">
+                                                            <button onClick={() => loadPreset(p)} className="flex-1 text-left text-xs text-gray-300 font-bold truncate hover:text-white">{p.name}</button>
+                                                            <button onClick={() => deletePreset(p.name)} className="ml-2 text-gray-600 hover:text-red-400 opacity-0 group-hover:opacity-100 transition-all"><X className="w-3.5 h-3.5" /></button>
                                                         </div>
                                                     ))}
                                                 </div>
-                                            </div>
-                                        ))}
+                                            )}
+                                        </div>
+                                        <button onClick={pushTask} className="bg-blue-600 hover:bg-blue-500 text-white px-10 py-4 rounded-2xl flex items-center gap-4 font-black shadow-2xl shadow-blue-600/30 transition-all hover:translate-y-[-2px] active:translate-y-[1px] group">
+                                            <Plus className="w-6 h-6 group-hover:rotate-90 transition-transform duration-300" />
+                                            <span className="tracking-[0.2em] text-xs">CREATE OPERATION</span>
+                                        </button>
                                     </div>
+                                </div>
+
+                                {/* Horizontal Tab Bar */}
+                                <div className="flex gap-1 bg-[#11121d] border border-white/5 rounded-2xl p-1.5 overflow-x-auto scrollbar-hide">
+                                    {/* Pipeline tab */}
+                                    <button
+                                        onClick={() => setBuilderTab('pipeline')}
+                                        className={`flex items-center gap-2 px-4 py-2.5 rounded-xl whitespace-nowrap transition-all text-xs font-black uppercase tracking-widest flex-shrink-0 ${builderTab === 'pipeline' ? 'bg-blue-600 text-white shadow-lg shadow-blue-600/20' : 'text-gray-500 hover:text-white hover:bg-white/5'}`}
+                                    >
+                                        <Layers className="w-3.5 h-3.5" />
+                                        Pipeline
+                                        <span className={`px-1.5 py-0.5 rounded text-[10px] font-black ${builderTab === 'pipeline' ? 'bg-white/20' : 'bg-white/5'}`}>
+                                            {PIPELINE_STRUCTURE[0].substeps?.filter(s => config.control?.[s.id]).length || 0}/{PIPELINE_STRUCTURE[0].substeps?.length}
+                                        </span>
+                                    </button>
+                                    <div className="w-px bg-white/5 my-1 flex-shrink-0" />
+                                    {/* Config group tabs */}
+                                    {PARAMETER_GROUPS.map(g => {
+                                        const filled = g.fields.filter((f: any) => {
+                                            const v = config.in?.[f.key];
+                                            return v !== undefined && v !== '' && v !== null;
+                                        }).length;
+                                        const isActive = builderTab === g.title;
+                                        return (
+                                            <button
+                                                key={g.title}
+                                                onClick={() => setBuilderTab(g.title)}
+                                                className={`flex items-center gap-2 px-4 py-2.5 rounded-xl whitespace-nowrap transition-all text-xs font-black uppercase tracking-widest flex-shrink-0 ${isActive ? 'bg-blue-600 text-white shadow-lg shadow-blue-600/20' : 'text-gray-500 hover:text-white hover:bg-white/5'}`}
+                                            >
+                                                <g.icon className="w-3.5 h-3.5" />
+                                                {g.title}
+                                                {filled > 0 && (
+                                                    <span className={`px-1.5 py-0.5 rounded text-[10px] font-black ${isActive ? 'bg-white/20' : 'bg-blue-500/20 text-blue-400'}`}>
+                                                        {filled}
+                                                    </span>
+                                                )}
+                                            </button>
+                                        );
+                                    })}
+                                </div>
+
+                                {/* Tab Content */}
+                                <div className="flex-1 overflow-y-auto custom-scrollbar pb-6">
+                                    {/* Pipeline Tab */}
+                                    {builderTab === 'pipeline' && (
+                                        <div className="bg-[#11121d] rounded-2xl border border-white/5 p-6 shadow-2xl animate-in fade-in duration-300">
+                                            <div className="flex items-center justify-between mb-6">
+                                                <div>
+                                                    <h3 className="text-sm font-black text-white uppercase tracking-widest">Pipeline Flow</h3>
+                                                    <p className="text-xs text-gray-500 mt-1">Select which processing steps to run</p>
+                                                </div>
+                                                <div className="flex gap-2">
+                                                    <button onClick={() => PIPELINE_STRUCTURE[0].substeps?.forEach(s => { if (!config.control?.[s.id]) toggleStep(s.id); })} className="px-3 py-1.5 rounded-lg bg-blue-500/10 text-blue-400 text-xs font-black hover:bg-blue-500/20 transition-all">All On</button>
+                                                    <button onClick={() => PIPELINE_STRUCTURE[0].substeps?.forEach(s => { if (config.control?.[s.id]) toggleStep(s.id); })} className="px-3 py-1.5 rounded-lg bg-white/5 text-gray-500 text-xs font-black hover:bg-white/10 hover:text-white transition-all">All Off</button>
+                                                </div>
+                                            </div>
+                                            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+                                                {PIPELINE_STRUCTURE[0].substeps?.map((s, idx) => (
+                                                    <label key={s.id} className={`flex items-center gap-3 p-4 rounded-xl border-2 transition-all cursor-pointer ${config.control?.[s.id] ? 'bg-blue-600/10 border-blue-600/40 text-blue-100' : 'bg-white/[0.02] border-white/5 hover:border-white/15 text-gray-500 hover:text-gray-300'}`}>
+                                                        <input type="checkbox" className="hidden" checked={!!config.control?.[s.id]} onChange={() => toggleStep(s.id)} />
+                                                        <div className={`w-5 h-5 rounded-lg flex items-center justify-center border-2 flex-shrink-0 transition-all ${config.control?.[s.id] ? 'bg-blue-600 border-blue-600 shadow-lg shadow-blue-500/30' : 'border-gray-700 bg-black/20'}`}>
+                                                            {config.control?.[s.id] && <CheckCircle2 className="w-3 h-3 text-white" />}
+                                                        </div>
+                                                        <div>
+                                                            <div className="text-xs font-black uppercase tracking-wide">{s.label}</div>
+                                                            <div className="text-[10px] text-gray-600 mt-0.5">Step {idx + 1}</div>
+                                                        </div>
+                                                    </label>
+                                                ))}
+                                            </div>
+                                            {/* Top-level phases */}
+                                            <div className="mt-6 pt-6 border-t border-white/5">
+                                                <p className="text-xs text-gray-600 font-black uppercase tracking-widest mb-3">Additional Phases</p>
+                                                <div className="flex gap-3">
+                                                    {PIPELINE_STRUCTURE.slice(1).map(phase => (
+                                                        <label key={phase.id} className={`flex items-center gap-3 px-4 py-3 rounded-xl border-2 cursor-pointer transition-all ${config.control?.[phase.id] ? 'bg-blue-600/10 border-blue-600/40 text-blue-100' : 'bg-white/[0.02] border-white/5 hover:border-white/15 text-gray-500 hover:text-gray-300'}`}>
+                                                            <input type="checkbox" className="hidden" checked={!!config.control?.[phase.id]} onChange={() => toggleStep(phase.id)} />
+                                                            <div className={`w-4 h-4 rounded flex items-center justify-center border-2 flex-shrink-0 transition-all ${config.control?.[phase.id] ? 'bg-blue-600 border-blue-600' : 'border-gray-700 bg-black/20'}`}>
+                                                                {config.control?.[phase.id] && <CheckCircle2 className="w-2.5 h-2.5 text-white" />}
+                                                            </div>
+                                                            <phase.icon className="w-4 h-4" />
+                                                            <div>
+                                                                <div className="text-xs font-black uppercase tracking-wide">{phase.label}</div>
+                                                                <div className="text-[10px] text-gray-600">{phase.desc}</div>
+                                                            </div>
+                                                        </label>
+                                                    ))}
+                                                </div>
+                                            </div>
+                                        </div>
+                                    )}
+
+                                    {/* Parameter Group Tabs */}
+                                    {PARAMETER_GROUPS.map(g => builderTab === g.title && (
+                                        <div key={g.title} className="bg-[#11121d] rounded-2xl border border-white/5 p-8 shadow-2xl animate-in fade-in duration-300">
+                                            <div className="flex items-center gap-4 mb-8">
+                                                <div className="w-10 h-10 bg-blue-500/10 rounded-2xl flex items-center justify-center border border-blue-500/20">
+                                                    <g.icon className="w-5 h-5 text-blue-400" />
+                                                </div>
+                                                <div>
+                                                    <h3 className="text-lg font-black text-white tracking-tight uppercase">{g.title}</h3>
+                                                    <p className="text-xs text-gray-500 mt-0.5">{g.fields.length} parameters</p>
+                                                </div>
+                                            </div>
+                                            <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-x-8 gap-y-8">
+                                                {g.fields.map((f: any) => (
+                                                    <div key={f.key} className="space-y-2.5 group/field">
+                                                        <div className="flex items-center justify-between">
+                                                            <label className="text-xs font-black uppercase tracking-[0.15em] text-gray-500 group-hover/field:text-blue-400 transition-colors">{f.label}</label>
+                                                            <Tooltip text={f.desc} position="top">
+                                                                <Info className="w-3.5 h-3.5 text-gray-700 hover:text-blue-500 transition-colors cursor-help" />
+                                                            </Tooltip>
+                                                        </div>
+                                                        <div className="relative">
+                                                            {f.type === 'date_range' ? (
+                                                                <div className="flex gap-2">
+                                                                    <CustomDatePicker placeholder="Start" value={config.in?.[f.key]?.[0] || ''} onChange={(v) => { const r = [...(config.in?.[f.key] || ["", ""])]; r[0] = v; updateInValue(f.key, r); }} />
+                                                                    <CustomDatePicker placeholder="End" value={config.in?.[f.key]?.[1] || ''} onChange={(v) => { const r = [...(config.in?.[f.key] || ["", ""])]; r[1] = v; updateInValue(f.key, r); }} />
+                                                                </div>
+                                                            ) : f.type === 'select' ? (
+                                                                <select className="w-full bg-white/5 border border-white/10 rounded-xl px-4 py-3 text-xs font-bold text-white focus:border-blue-500/50 outline-none appearance-none transition-all hover:bg-white/[0.08]" value={config.in?.[f.key] ?? ''} onChange={e => { const opt = f.options.find((o: any) => String(typeof o === 'object' ? o.value : o) === e.target.value); updateInValue(f.key, opt && typeof opt === 'object' ? opt.value : e.target.value); }}>
+                                                                    {f.options.map((o: any) => <option key={typeof o === 'object' ? o.value : o} value={typeof o === 'object' ? o.value : o} className="bg-[#1a1b26]">{typeof o === 'object' ? o.label : o}</option>)}
+                                                                </select>
+                                                            ) : f.type === 'boolean' ? (
+                                                                <div className="flex gap-2">
+                                                                    <button onClick={() => updateInValue(f.key, f.mapTrue ?? true)} className={`flex-1 py-3 px-4 rounded-xl text-xs font-black border transition-all ${config.in?.[f.key] === (f.mapTrue ?? true) ? 'bg-blue-600 text-white border-blue-600 shadow-lg shadow-blue-600/20' : 'bg-white/5 text-gray-500 border-white/5 hover:bg-white/10 hover:text-gray-300'}`}>ON</button>
+                                                                    <button onClick={() => updateInValue(f.key, f.mapFalse ?? false)} className={`flex-1 py-3 px-4 rounded-xl text-xs font-black border transition-all ${config.in?.[f.key] === (f.mapFalse ?? false) ? 'bg-red-600/20 text-red-500 border-red-600/30' : 'bg-white/5 text-gray-500 border-white/5 hover:bg-white/10 hover:text-gray-300'}`}>OFF</button>
+                                                                </div>
+                                                            ) : (
+                                                                <input type={f.type === 'password' ? 'password' : 'text'} className="w-full bg-white/5 border border-white/10 rounded-xl px-4 py-3 text-xs font-mono text-blue-100 focus:border-blue-500/50 outline-none transition-all hover:bg-white/[0.08]" value={config.in?.[f.key] ?? ''} onChange={e => updateInValue(f.key, e.target.value)} placeholder={f.label} />
+                                                            )}
+                                                            {(f.type === 'select' || f.type === 'text' || f.type === 'number') && (
+                                                                <div className="absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none opacity-20">
+                                                                    {f.type === 'select' ? <ChevronRight className="w-3 h-3 rotate-90" /> : <Terminal className="w-3 h-3" />}
+                                                                </div>
+                                                            )}
+                                                        </div>
+                                                    </div>
+                                                ))}
+                                            </div>
+                                        </div>
+                                    ))}
                                 </div>
                             </div>
                         )}
 
                         {activeTab === 'analysis' && (
                             <div className="h-full flex flex-col space-y-3 overflow-hidden animate-in fade-in duration-500">
-                                <div className="bg-[#11121d] border border-white/5 rounded-2xl p-4 flex flex-col md:flex-row justify-between items-center gap-4 shadow-2xl backdrop-blur-xl">
-                                    <div className="flex items-center gap-4">
-                                        <div className="w-10 h-10 rounded-xl bg-blue-500/10 flex items-center justify-center">
-                                            <Globe className="text-blue-500 w-5 h-5" />
+                                <div className="bg-[#11121d] border border-white/5 rounded-2xl px-5 py-3 flex justify-between items-center shadow-xl backdrop-blur-xl">
+                                    <div className="flex items-center gap-3">
+                                        <div className="w-8 h-8 rounded-xl bg-blue-500/10 flex items-center justify-center">
+                                            <Globe className="text-blue-500 w-4 h-4" />
                                         </div>
                                         <div>
-                                            <h2 className="text-base font-black text-white uppercase tracking-tighter italic">Geospatial Analytics</h2>
+                                            <h2 className="text-sm font-black text-white uppercase tracking-tighter italic">Geospatial Analytics</h2>
                                             <div className="flex items-center gap-2">
                                                 <div className="w-1 h-1 rounded-full bg-green-500 animate-pulse" />
-                                                <span className="text-gray-500 text-[9px] font-bold tracking-widest uppercase">Live Vector Engine</span>
+                                                <span className="text-gray-600 text-xs font-bold tracking-widest uppercase">Live Vector Engine</span>
                                                 {(mapPoints || []).length > 0 && (
-                                                    <span className="ml-2 px-2 py-0.5 bg-blue-500/10 text-blue-400 text-[8px] font-black rounded-md border border-blue-500/20 uppercase tracking-widest">
+                                                    <span className="px-2 py-0.5 bg-blue-500/10 text-blue-400 text-xs font-black rounded-md border border-blue-500/20 uppercase tracking-widest">
                                                         {mapPoints.length.toLocaleString()} Nodes
                                                     </span>
                                                 )}
                                             </div>
                                         </div>
                                     </div>
-
-                                    <div className="flex items-center gap-3">
-                                        <div className="flex bg-white/5 p-1 rounded-xl border border-white/5">
-                                            <Tooltip text="Dark Basemap"><button onClick={() => setBasemap('dark')} className={`p-2 rounded-lg transition-all ${basemap === 'dark' ? 'bg-blue-600 text-white shadow-lg' : 'text-gray-500 hover:text-white'}`}><Moon className="w-4 h-4" /></button></Tooltip>
-                                            <Tooltip text="Light Basemap"><button onClick={() => setBasemap('light')} className={`p-2 rounded-lg transition-all ${basemap === 'light' ? 'bg-blue-600 text-white shadow-lg' : 'text-gray-500 hover:text-white'}`}><Sun className="w-4 h-4" /></button></Tooltip>
-                                            <Tooltip text="Satellite View"><button onClick={() => setBasemap('satellite')} className={`p-2 rounded-lg transition-all ${basemap === 'satellite' ? 'bg-blue-600 text-white shadow-lg' : 'text-gray-500 hover:text-white'}`}><Satellite className="w-4 h-4" /></button></Tooltip>
-                                        </div>
-                                        <div className="h-6 w-px bg-white/10 mx-1" />
-                                        <Tooltip text="Toggle 3D Perspective">
-                                            <button onClick={() => setIs3D(!is3D)} className={`p-2.5 rounded-xl border transition-all ${is3D ? 'bg-blue-600 border-blue-600 text-white shadow-lg shadow-blue-500/30' : 'bg-white/5 border-white/10 text-gray-500 hover:text-white'}`}><Box className="w-4 h-4" /></button>
-                                        </Tooltip>
-                                        <Tooltip text="Export Vector Layer">
-                                            <button onClick={() => {/* ... export logic ... */ }} className="p-2.5 rounded-xl border border-white/10 bg-white/5 text-gray-500 hover:text-white transition-all"><Download className="w-4 h-4" /></button>
-                                        </Tooltip>
-                                        <div className="h-6 w-px bg-white/10 mx-1" />
-                                        <Tooltip text="Refresh Data">
-                                            <button onClick={async () => { await loadAnalysisFiles(); if (selectedFile) loadMapData(selectedFile); }} className={`p-2.5 bg-blue-600/10 border border-blue-500/20 rounded-xl transition-all ${loadingData ? 'text-blue-400' : 'text-blue-500 hover:bg-blue-600/20'}`}><RefreshCw className={`w-4 h-4 ${loadingData ? 'animate-spin' : ''}`} /></button>
-                                        </Tooltip>
-                                        <div className="h-6 w-px bg-white/10 mx-1" />
-                                        <Tooltip text="STAC Discovery">
-                                            <button onClick={() => setShowStacPanel(!showStacPanel)} className={`p-2.5 rounded-xl border transition-all ${showStacPanel ? 'bg-orange-500 border-orange-500 text-white shadow-lg shadow-orange-500/30' : 'bg-white/5 border-white/10 text-gray-500 hover:text-white'}`}>
-                                                <Satellite className="w-4 h-4" />
-                                            </button>
-                                        </Tooltip>
-                                        <div className="h-6 w-px bg-white/10 mx-1" />
-                                        <Tooltip text="SWIPE COMPARISON">
-                                            <button onClick={() => setIsSwipeMode(!isSwipeMode)} className={`p-2.5 rounded-xl border transition-all ${isSwipeMode ? 'bg-purple-600 border-purple-600 text-white shadow-lg shadow-purple-600/30' : 'bg-white/5 border-white/10 text-gray-500 hover:text-white'}`}>
-                                                <Box className="w-4 h-4" />
-                                            </button>
-                                        </Tooltip>
-                                        <div className="h-6 w-px bg-white/10 mx-1" />
-                                        <Tooltip text={showDatasets ? "Hide Datasets" : "Show Datasets"}>
-                                            <button onClick={() => setShowDatasets(!showDatasets)} className={`p-2.5 rounded-xl border transition-all ${showDatasets ? 'bg-blue-500 border-blue-500 text-white' : 'bg-white/5 border-white/10 text-gray-500 hover:text-white'}`}>
-                                                <Database className="w-4 h-4" />
-                                            </button>
-                                        </Tooltip>
-                                    </div>
+                                    <Tooltip text="Refresh Data">
+                                        <button onClick={async () => { await loadAnalysisFiles(); if (selectedFile) loadMapData(selectedFile); }} className={`p-2.5 bg-blue-600/10 border border-blue-500/20 rounded-xl transition-all ${loadingData ? 'text-blue-400' : 'text-blue-500 hover:bg-blue-600/20'}`}><RefreshCw className={`w-4 h-4 ${loadingData ? 'animate-spin' : ''}`} /></button>
+                                    </Tooltip>
                                 </div>
 
                                 <div className="flex-1 min-h-0 relative bg-[#0d0e1a] rounded-[32px] border border-white/5 overflow-hidden shadow-[0_32px_96px_-12px_rgba(0,0,0,0.9)]">
@@ -879,20 +1059,19 @@ function App() {
                                         onProfilePointAdd={(pt) => setProfilePoints(p => [...p, pt])}
                                         stacResults={stacResults}
                                         isSwipeMode={isSwipeMode}
+                                        colorClasses={colorClasses}
                                     />
 
                                     {/* Dataset List Overlay */}
                                     {showDatasets && (
-                                        <div className="absolute top-6 left-6 bottom-6 w-80 bg-[#0d0e1a]/90 backdrop-blur-3xl border border-white/10 rounded-[32px] flex flex-col overflow-hidden shadow-[0_32px_64px_-12px_rgba(0,0,0,0.8)] z-20 animate-in fade-in slide-in-from-left duration-500">
-                                            <div className="p-8 border-b border-white/5 bg-white/[0.01]">
-                                                <div className="flex items-center justify-between mb-6">
-                                                    <div className="flex items-center gap-3">
+                                        <div className="absolute top-6 left-[68px] bottom-6 w-72 bg-[#0d0e1a]/90 backdrop-blur-3xl border border-white/10 rounded-[28px] flex flex-col overflow-hidden shadow-[0_32px_64px_-12px_rgba(0,0,0,0.8)] z-20 animate-in fade-in slide-in-from-left duration-300">
+                                            <div className="p-5 border-b border-white/5 bg-white/[0.01]">
+                                                <div className="flex items-center justify-between mb-4">
+                                                    <div className="flex items-center gap-2.5">
                                                         <div className="w-2 h-2 rounded-full bg-blue-500 shadow-[0_0_12px_rgba(59,130,246,0.6)]" />
-                                                        <h3 className="text-[12px] font-black tracking-[0.3em] text-white uppercase italic">Collections</h3>
+                                                        <h3 className="text-xs font-black tracking-[0.25em] text-white uppercase italic">Collections</h3>
                                                     </div>
-                                                    <div className="p-2 bg-white/5 rounded-xl border border-white/5">
-                                                        <Database className="w-4 h-4 text-gray-500" />
-                                                    </div>
+                                                    <button onClick={() => setShowDatasets(false)} className="p-1.5 hover:bg-white/5 rounded-xl text-gray-600 transition-colors"><X className="w-3.5 h-3.5" /></button>
                                                 </div>
                                                 <div className="relative group">
                                                     <Filter className="absolute left-4 top-1/2 -translate-y-1/2 w-4 h-4 text-gray-600 group-focus-within:text-blue-500 transition-colors" />
@@ -918,7 +1097,7 @@ function App() {
                                                             >
                                                                 <div className={`text-[12px] font-black tracking-tight uppercase leading-[1.3] ${selectedFile === f.path ? 'text-white' : 'text-gray-400 group-hover:text-white'}`}>{f.name}</div>
                                                                 <div className="flex items-center gap-2">
-                                                                    <div className={`text-[9px] font-bold uppercase tracking-widest opacity-40 truncate ${selectedFile === f.path ? 'text-blue-300' : 'text-gray-600'}`}>{f.folder}</div>
+                                                                    <div className={`text-xs font-bold uppercase tracking-widest opacity-40 truncate ${selectedFile === f.path ? 'text-blue-300' : 'text-gray-600'}`}>{f.folder}</div>
                                                                 </div>
                                                             </button>
                                                             {selectedFile === f.path && (
@@ -936,26 +1115,57 @@ function App() {
                                         </div>
                                     )}
 
-                                    {/* Floating Map Toolbar */}
-                                    <div className={`absolute top-6 z-20 flex flex-col gap-3 transition-all duration-500 ${showDatasets ? 'left-[344px]' : 'left-6'}`}>
-                                        <div className="bg-[#0d0e1a]/80 backdrop-blur-2xl border border-white/10 rounded-2xl p-1.5 shadow-2xl flex flex-col gap-2">
-                                            <Tooltip text={profileMode ? 'EXIT PROFILE MODE' : 'PROFILE GENERATOR'} position="right">
-                                                <button
-                                                    onClick={() => { setProfileMode(!profileMode); setProfilePoints([]); }}
-                                                    className={`w-12 h-12 rounded-xl transition-all flex items-center justify-center ${profileMode ? 'bg-orange-500 text-white shadow-lg shadow-orange-500/40 animate-pulse' : 'text-gray-400 hover:text-white hover:bg-white/10'}`}
-                                                >
-                                                    <TrendingUp className="w-5 h-5" />
+                                    {/* Map Toolbar */}
+                                    <div className="absolute top-6 left-6 z-30 flex flex-col gap-2">
+                                        <div className="bg-[#0d0e1a]/85 backdrop-blur-2xl border border-white/10 rounded-2xl p-1.5 shadow-2xl flex flex-col gap-1">
+                                            {/* Panels section */}
+                                            <Tooltip text="Collections" position="right">
+                                                <button onClick={() => setShowDatasets(!showDatasets)} className={`w-10 h-10 rounded-xl transition-all flex items-center justify-center ${showDatasets ? 'bg-blue-600 text-white shadow-lg shadow-blue-500/30' : 'text-gray-500 hover:text-white hover:bg-white/10'}`}>
+                                                    <Database className="w-4 h-4" />
                                                 </button>
                                             </Tooltip>
-                                            <div className="h-px bg-white/5 mx-2" />
-                                            <Tooltip text="TOGGLE ANNOTATIONS" position="right">
-                                                <button onClick={() => setShowAnnotations(!showAnnotations)} className={`w-12 h-12 rounded-xl transition-all flex items-center justify-center ${showAnnotations ? 'bg-purple-600 text-white shadow-lg' : 'text-gray-500 hover:text-white hover:bg-white/10'}`}>
-                                                    <Command className="w-5 h-5" />
+                                            <Tooltip text="Velocity Engine" position="right">
+                                                <button onClick={() => setShowVelocityEngine(!showVelocityEngine)} className={`w-10 h-10 rounded-xl transition-all flex items-center justify-center ${showVelocityEngine ? 'bg-blue-600 text-white shadow-lg shadow-blue-500/30' : 'text-gray-500 hover:text-white hover:bg-white/10'}`}>
+                                                    <Activity className="w-4 h-4" />
                                                 </button>
                                             </Tooltip>
-                                            <Tooltip text="TERRAIN ENGINE" position="right">
-                                                <button onClick={() => setIs3D(!is3D)} className={`w-12 h-12 rounded-xl transition-all flex items-center justify-center ${is3D ? 'bg-green-600 text-white shadow-lg' : 'text-gray-500 hover:text-white hover:bg-white/10'}`}>
-                                                    <Box className="w-5 h-5" />
+                                            <Tooltip text="STAC Discovery" position="right">
+                                                <button onClick={() => setShowStacPanel(!showStacPanel)} className={`w-10 h-10 rounded-xl transition-all flex items-center justify-center ${showStacPanel ? 'bg-orange-500 text-white shadow-lg shadow-orange-500/30' : 'text-gray-500 hover:text-white hover:bg-white/10'}`}>
+                                                    <Satellite className="w-4 h-4" />
+                                                </button>
+                                            </Tooltip>
+                                            <div className="h-px bg-white/5 mx-1.5 my-0.5" />
+                                            {/* Map tools section */}
+                                            <Tooltip text={profileMode ? 'Exit Profile' : 'Profile'} position="right">
+                                                <button onClick={() => { setProfileMode(!profileMode); setProfilePoints([]); }} className={`w-10 h-10 rounded-xl transition-all flex items-center justify-center ${profileMode ? 'bg-orange-500 text-white shadow-lg shadow-orange-500/30 animate-pulse' : 'text-gray-500 hover:text-white hover:bg-white/10'}`}>
+                                                    <TrendingUp className="w-4 h-4" />
+                                                </button>
+                                            </Tooltip>
+                                            <Tooltip text="Annotations" position="right">
+                                                <button onClick={() => setShowAnnotations(!showAnnotations)} className={`w-10 h-10 rounded-xl transition-all flex items-center justify-center ${showAnnotations ? 'bg-purple-600 text-white shadow-lg' : 'text-gray-500 hover:text-white hover:bg-white/10'}`}>
+                                                    <Command className="w-4 h-4" />
+                                                </button>
+                                            </Tooltip>
+                                            <Tooltip text="3D Terrain" position="right">
+                                                <button onClick={() => setIs3D(!is3D)} className={`w-10 h-10 rounded-xl transition-all flex items-center justify-center ${is3D ? 'bg-green-600 text-white shadow-lg' : 'text-gray-500 hover:text-white hover:bg-white/10'}`}>
+                                                    <Box className="w-4 h-4" />
+                                                </button>
+                                            </Tooltip>
+                                            <Tooltip text="Swipe Compare" position="right">
+                                                <button onClick={() => setIsSwipeMode(!isSwipeMode)} className={`w-10 h-10 rounded-xl transition-all flex items-center justify-center ${isSwipeMode ? 'bg-purple-600 text-white shadow-lg' : 'text-gray-500 hover:text-white hover:bg-white/10'}`}>
+                                                    <Maximize2 className="w-4 h-4" />
+                                                </button>
+                                            </Tooltip>
+                                            <div className="h-px bg-white/5 mx-1.5 my-0.5" />
+                                            {/* Basemap cycle */}
+                                            <Tooltip text={`Basemap: ${basemap}`} position="right">
+                                                <button onClick={() => setBasemap(basemap === 'dark' ? 'light' : basemap === 'light' ? 'satellite' : 'dark')} className="w-10 h-10 rounded-xl transition-all flex items-center justify-center text-gray-500 hover:text-white hover:bg-white/10">
+                                                    {basemap === 'dark' ? <Moon className="w-4 h-4" /> : basemap === 'light' ? <Sun className="w-4 h-4" /> : <Globe className="w-4 h-4" />}
+                                                </button>
+                                            </Tooltip>
+                                            <Tooltip text="Export GeoJSON" position="right">
+                                                <button onClick={exportGeoJSON} disabled={!mapPoints || mapPoints.length === 0} className="w-10 h-10 rounded-xl transition-all flex items-center justify-center text-gray-500 hover:text-white hover:bg-white/10 disabled:opacity-30 disabled:cursor-not-allowed">
+                                                    <Download className="w-4 h-4" />
                                                 </button>
                                             </Tooltip>
                                         </div>
@@ -963,7 +1173,7 @@ function App() {
 
                                     {/* STAC Discovery Panel */}
                                     {showStacPanel && (
-                                        <div className="absolute top-6 right-[344px] bottom-6 w-96 bg-[#0d0e1a]/95 backdrop-blur-3xl border border-white/10 rounded-[32px] flex flex-col overflow-hidden shadow-[0_32px_96px_-12px_rgba(0,0,0,0.9)] z-30 animate-in fade-in slide-in-from-right duration-500">
+                                        <div className="absolute top-6 right-6 bottom-6 w-80 bg-[#0d0e1a]/95 backdrop-blur-3xl border border-white/10 rounded-[32px] flex flex-col overflow-hidden shadow-[0_32px_96px_-12px_rgba(0,0,0,0.9)] z-30 animate-in fade-in slide-in-from-right duration-500">
                                             <div className="p-8 border-b border-white/5 bg-gradient-to-br from-orange-500/[0.05] to-transparent">
                                                 <div className="flex items-center justify-between mb-8">
                                                     <div className="flex items-center gap-3">
@@ -975,11 +1185,11 @@ function App() {
 
                                                 <div className="space-y-4">
                                                     <div className="space-y-2">
-                                                        <label className="text-[9px] font-black text-gray-500 uppercase tracking-widest ml-1">Archive Source</label>
+                                                        <label className="text-xs font-black text-gray-500 uppercase tracking-widest ml-1">Archive Source</label>
                                                         <select
                                                             value={stacQuery.collection}
                                                             onChange={(e) => setStacQuery({ ...stacQuery, collection: e.target.value })}
-                                                            className="w-full bg-white/[0.03] border border-white/10 rounded-2xl px-4 py-3 text-[11px] font-bold text-white outline-none focus:border-orange-500/30 transition-all appearance-none"
+                                                            className="w-full bg-white/[0.03] border border-white/10 rounded-2xl px-4 py-3 text-xs font-bold text-white outline-none focus:border-orange-500/30 transition-all appearance-none"
                                                         >
                                                             <option value="sentinel-2-l2a" className="bg-[#1a1b26]">Sentinel-2 L2A (Optical)</option>
                                                             <option value="sentinel-1-grd" className="bg-[#1a1b26]">Sentinel-1 GRD (SAR)</option>
@@ -990,7 +1200,7 @@ function App() {
                                                     <button
                                                         onClick={handleStacSearch}
                                                         disabled={searchingStac}
-                                                        className={`w-full py-4 rounded-2xl font-black text-[11px] uppercase tracking-[0.2em] transition-all flex items-center justify-center gap-3 ${searchingStac ? 'bg-white/5 text-gray-500 cursor-wait' : 'bg-orange-600 text-white shadow-lg shadow-orange-600/20 hover:bg-orange-500 hover:translate-y-[-2px]'}`}
+                                                        className={`w-full py-4 rounded-2xl font-black text-xs uppercase tracking-[0.2em] transition-all flex items-center justify-center gap-3 ${searchingStac ? 'bg-white/5 text-gray-500 cursor-wait' : 'bg-orange-600 text-white shadow-lg shadow-orange-600/20 hover:bg-orange-500 hover:translate-y-[-2px]'}`}
                                                     >
                                                         {searchingStac ? <RefreshCw className="w-4 h-4 animate-spin" /> : <Satellite className="w-4 h-4" />}
                                                         {searchingStac ? 'Querying Catalog...' : 'Initialize Discovery'}
@@ -1002,7 +1212,7 @@ function App() {
                                                 {(!stacResults || stacResults.length === 0) && !searchingStac && (
                                                     <div className="h-full flex flex-col items-center justify-center opacity-20 text-center px-10">
                                                         <Globe className="w-16 h-16 mb-4 text-gray-500" />
-                                                        <p className="text-[10px] font-black uppercase tracking-[0.3em]">No items in current viewport</p>
+                                                        <p className="text-xs font-black uppercase tracking-[0.3em]">No items in current viewport</p>
                                                     </div>
                                                 )}
 
@@ -1016,18 +1226,18 @@ function App() {
                                                             />
                                                             <div className="absolute inset-0 bg-gradient-to-t from-black/80 to-transparent" />
                                                             <div className="absolute bottom-3 left-3 flex flex-col gap-0.5">
-                                                                <span className="text-[10px] font-black text-white truncate w-48">{item.id}</span>
-                                                                <span className="text-[8px] font-bold text-orange-400 uppercase tracking-widest">{item.properties?.datetime ? new Date(item.properties.datetime).toLocaleDateString() : 'N/A'}</span>
+                                                                <span className="text-xs font-black text-white truncate w-48">{item.id}</span>
+                                                                <span className="text-xs font-bold text-orange-400 uppercase tracking-widest">{item.properties?.datetime ? new Date(item.properties.datetime).toLocaleDateString() : 'N/A'}</span>
                                                             </div>
                                                         </div>
                                                         <div className="p-4 flex items-center justify-between bg-white/[0.01]">
                                                             <div className="flex items-center gap-3">
                                                                 <div className="flex flex-col">
-                                                                    <span className="text-[8px] font-black text-gray-500 uppercase tracking-tighter">Cloud Cover</span>
-                                                                    <span className="text-[10px] font-mono font-bold text-white">{(item.properties?.['eo:cloud_cover'] || 0).toFixed(1)}%</span>
+                                                                    <span className="text-xs font-black text-gray-500 uppercase tracking-tighter">Cloud Cover</span>
+                                                                    <span className="text-xs font-mono font-bold text-white">{(item.properties?.['eo:cloud_cover'] || 0).toFixed(1)}%</span>
                                                                 </div>
                                                             </div>
-                                                            <button className="px-5 py-2 bg-white/5 rounded-lg border border-white/5 text-[9px] font-black uppercase tracking-widest hover:bg-orange-600 hover:text-white transition-all">Task Item</button>
+                                                            <button className="px-5 py-2 bg-white/5 rounded-lg border border-white/5 text-xs font-black uppercase tracking-widest hover:bg-orange-600 hover:text-white transition-all">Task Item</button>
                                                         </div>
                                                     </div>
                                                 ))}
@@ -1037,7 +1247,7 @@ function App() {
 
                                     {/* Time-series Playback Controller */}
                                     {selectedFile && (
-                                        <div className="absolute bottom-10 left-1/2 -translate-x-1/2 z-40 w-[600px] max-w-[90vw] animate-in slide-in-from-bottom duration-700">
+                                        <div className="absolute bottom-6 left-1/2 -translate-x-1/2 z-40 w-[560px] max-w-[70vw] animate-in slide-in-from-bottom duration-700">
                                             <div className="bg-[#0d0e1a]/90 backdrop-blur-3xl border border-white/10 rounded-[28px] p-6 shadow-[0_32px_64px_-12px_rgba(0,0,0,0.8)] flex flex-col gap-4">
                                                 <div className="flex items-center justify-between">
                                                     <div className="flex items-center gap-3">
@@ -1048,17 +1258,17 @@ function App() {
                                                             {isPlaying ? <Square className="w-4 h-4" /> : <Play className="w-4 h-4 ml-1" />}
                                                         </button>
                                                         <div className="flex flex-col">
-                                                            <span className="text-[8px] font-black text-gray-500 uppercase tracking-widest">Temporal Analysis</span>
+                                                            <span className="text-xs font-black text-gray-500 uppercase tracking-widest">Temporal Analysis</span>
                                                             <span className="text-sm font-mono font-black text-blue-400">{playbackDate || 'Select Frame'}</span>
                                                         </div>
                                                     </div>
                                                     <div className="flex items-center gap-4">
                                                         <div className="flex items-center bg-white/5 px-3 py-1.5 rounded-xl border border-white/5 gap-2">
-                                                            <span className="text-[9px] font-black text-gray-500 uppercase">1x</span>
+                                                            <span className="text-xs font-black text-gray-500 uppercase">1x</span>
                                                             <div className="w-40 h-1 bg-white/10 rounded-full overflow-hidden">
                                                                 <div className="w-1/3 h-full bg-blue-500" />
                                                             </div>
-                                                            <span className="text-[9px] font-black text-gray-500 uppercase">4x</span>
+                                                            <span className="text-xs font-black text-gray-500 uppercase">4x</span>
                                                         </div>
                                                         <button className="p-2.5 bg-white/5 rounded-xl border border-white/5 text-gray-400 hover:text-white transition-all"><Settings className="w-4 h-4" /></button>
                                                     </div>
@@ -1079,69 +1289,117 @@ function App() {
                                     )}
 
                                     {/* Velocity Engine Panel */}
-                                    <div className="absolute top-6 right-6 z-20 w-80 bg-[#0d0e1a]/85 backdrop-blur-3xl border border-white/10 rounded-[32px] p-8 shadow-2xl animate-in fade-in duration-700">
-                                        <div className="flex items-center justify-between mb-8">
-                                            <div className="flex items-center gap-3">
-                                                <div className="w-2.5 h-2.5 rounded-full bg-blue-500 shadow-[0_0_15px_rgba(59,130,246,0.6)]" />
-                                                <h4 className="text-[13px] font-black uppercase tracking-[0.2em] text-white">Velocity Engine</h4>
+                                    {showVelocityEngine && !showStacPanel && (
+                                    <div className="absolute top-6 right-6 z-20 w-72 bg-[#0d0e1a]/90 backdrop-blur-3xl border border-white/10 rounded-[28px] p-6 shadow-2xl animate-in fade-in duration-300 flex flex-col gap-5 max-h-[calc(100%-3rem)] overflow-y-auto scrollbar-hide">
+                                        {/* Header */}
+                                        <div className="flex items-center justify-between">
+                                            <div className="flex items-center gap-2.5">
+                                                <div className="w-2 h-2 rounded-full bg-blue-500 shadow-[0_0_12px_rgba(59,130,246,0.6)]" />
+                                                <h4 className="text-xs font-black uppercase tracking-[0.2em] text-white">Velocity Engine</h4>
                                             </div>
-                                            <div className="w-10 h-10 flex items-center justify-center bg-white/5 rounded-2xl border border-white/5">
-                                                <Filter className="w-4 h-4 text-gray-500" />
+                                            <div className="flex items-center gap-2 text-xs text-blue-400 font-mono font-bold">
+                                                {mapPoints.length.toLocaleString()} <span className="text-gray-600 font-black">pts</span>
                                             </div>
                                         </div>
-                                        <div className="space-y-8">
-                                            <div className="grid grid-cols-2 gap-4">
-                                                <div className="space-y-2">
-                                                    <span className="text-[9px] font-black text-gray-500 uppercase tracking-widest pl-1">Min Threshold</span>
-                                                    <div className="bg-white/[0.03] border border-white/5 rounded-2xl px-4 py-3 flex items-center justify-between">
-                                                        <span className="text-xs font-mono text-white font-bold">{vFilter[0]}</span>
-                                                        <span className="text-[9px] font-black text-gray-600 uppercase">mm/y</span>
+
+                                        {/* Range Filter */}
+                                        <div className="space-y-3">
+                                            <div className="flex items-center justify-between">
+                                                <span className="text-xs font-black text-gray-500 uppercase tracking-widest">Filter Range</span>
+                                                <span className="text-xs font-mono text-gray-400">{vFilter[0]} → {vFilter[1]} mm/y</span>
+                                            </div>
+                                            {/* Dual range track */}
+                                            <div className="relative h-10 flex items-center">
+                                                <div className="absolute left-0 right-0 h-2 bg-white/[0.06] rounded-full">
+                                                    {(() => {
+                                                        const bRange = vFilterBounds[1] - vFilterBounds[0] || 1;
+                                                        const leftPct = ((vFilter[0] - vFilterBounds[0]) / bRange) * 100;
+                                                        const rightPct = 100 - ((vFilter[1] - vFilterBounds[0]) / bRange) * 100;
+                                                        return <div className="absolute h-full bg-gradient-to-r from-blue-600 to-blue-400 rounded-full shadow-[0_0_12px_rgba(59,130,246,0.4)]"
+                                                            style={{ left: `${leftPct}%`, right: `${rightPct}%` }} />;
+                                                    })()}
+                                                </div>
+                                                <input type="range" min={vFilterBounds[0]} max={vFilterBounds[1]} step="0.5"
+                                                    value={vFilter[0]}
+                                                    onChange={e => setVFilter([Math.min(Number(e.target.value), vFilter[1] - 0.5), vFilter[1]])}
+                                                    className="dual-range"
+                                                    style={{ zIndex: vFilter[0] >= vFilter[1] - 5 ? 3 : 2 }} />
+                                                <input type="range" min={vFilterBounds[0]} max={vFilterBounds[1]} step="0.5"
+                                                    value={vFilter[1]}
+                                                    onChange={e => setVFilter([vFilter[0], Math.max(Number(e.target.value), vFilter[0] + 0.5)])}
+                                                    className="dual-range"
+                                                    style={{ zIndex: 2 }} />
+                                            </div>
+                                            <div className="flex justify-between">
+                                                <input type="number" min={vFilterBounds[0]} max={vFilter[1]-0.5} step="0.5" value={vFilter[0]}
+                                                    onChange={e => setVFilter([Math.min(Number(e.target.value), vFilter[1]-0.5), vFilter[1]])}
+                                                    className="w-20 bg-white/[0.04] border border-white/10 rounded-xl px-3 py-1.5 text-xs font-mono text-white text-center focus:border-blue-500/50 outline-none" />
+                                                <input type="number" min={vFilter[0]+0.5} max={vFilterBounds[1]} step="0.5" value={vFilter[1]}
+                                                    onChange={e => setVFilter([vFilter[0], Math.max(Number(e.target.value), vFilter[0]+0.5)])}
+                                                    className="w-20 bg-white/[0.04] border border-white/10 rounded-xl px-3 py-1.5 text-xs font-mono text-white text-center focus:border-blue-500/50 outline-none" />
+                                            </div>
+                                        </div>
+
+                                        {/* Color Classes */}
+                                        <div className="space-y-3 border-t border-white/5 pt-4">
+                                            <div className="flex items-center justify-between">
+                                                <span className="text-xs font-black text-gray-500 uppercase tracking-widest">Color Classes</span>
+                                                <button onClick={() => setColorClasses([...DEFAULT_COLOR_CLASSES])}
+                                                    className="text-xs text-gray-600 hover:text-gray-300 font-black uppercase tracking-wider transition-colors">↺ Reset</button>
+                                            </div>
+                                            <div className="space-y-1.5">
+                                                {[...colorClasses].sort((a,b) => b.break - a.break).map((cls, i) => {
+                                                    const sortedIdx = colorClasses.indexOf(cls);
+                                                    return (
+                                                    <div key={i} className="flex items-center gap-2 group">
+                                                        {/* Color swatch — native color picker */}
+                                                        <label className="relative cursor-pointer flex-shrink-0">
+                                                            <div className="w-7 h-7 rounded-lg border-2 border-white/10 shadow-lg hover:scale-110 transition-transform"
+                                                                style={{ backgroundColor: cls.color }} />
+                                                            <input type="color" value={cls.color}
+                                                                onChange={e => { const n = [...colorClasses]; n[sortedIdx] = {...cls, color: e.target.value}; setColorClasses(n); }}
+                                                                className="absolute inset-0 opacity-0 cursor-pointer w-full h-full" />
+                                                        </label>
+                                                        {/* Break value */}
+                                                        <div className="flex items-center gap-1 flex-1">
+                                                            <span className="text-xs text-gray-600 font-mono">≥</span>
+                                                            <input type="number" value={cls.break}
+                                                                onChange={e => { const n = [...colorClasses]; n[sortedIdx] = {...cls, break: Number(e.target.value)}; setColorClasses(n); }}
+                                                                className="w-full bg-white/[0.04] border border-white/[0.07] rounded-lg px-2 py-1 text-xs font-mono text-white text-center focus:border-blue-500/40 outline-none hover:bg-white/[0.07] transition-colors" />
+                                                            <span className="text-xs text-gray-700 font-mono flex-shrink-0">mm/y</span>
+                                                        </div>
+                                                        {/* Delete */}
+                                                        <button onClick={() => setColorClasses(colorClasses.filter((_, j) => j !== sortedIdx))}
+                                                            className="opacity-0 group-hover:opacity-100 text-gray-600 hover:text-red-400 transition-all flex-shrink-0">
+                                                            <X className="w-3.5 h-3.5" />
+                                                        </button>
                                                     </div>
-                                                </div>
-                                                <div className="space-y-2">
-                                                    <span className="text-[9px] font-black text-gray-500 uppercase tracking-widest pl-1">Max Threshold</span>
-                                                    <div className="bg-white/[0.03] border border-white/5 rounded-2xl px-4 py-3 flex items-center justify-between">
-                                                        <span className="text-xs font-mono text-white font-bold">{vFilter[1]}</span>
-                                                        <span className="text-[9px] font-black text-gray-600 uppercase">mm/y</span>
-                                                    </div>
-                                                </div>
+                                                    );
+                                                })}
                                             </div>
-                                            <div className="relative h-8 flex items-center px-2">
-                                                <div className="absolute left-2 right-2 h-2 bg-white/5 rounded-full overflow-hidden">
-                                                    <div className="absolute h-full bg-blue-600 shadow-[0_0_15px_rgba(59,130,246,0.5)]" style={{ left: `${((vFilter[0] + 50) / 100) * 100}%`, right: `${100 - ((vFilter[1] + 50) / 100) * 100}%` }} />
-                                                </div>
-                                                <input type="range" min="-50" max="50" step="1" value={vFilter[0]} onChange={(e) => setVFilter([Math.min(parseInt(e.target.value), vFilter[1]), vFilter[1]])} className="absolute inset-0 w-full appearance-none bg-transparent pointer-events-auto h-full z-10" />
-                                                <input type="range" min="-50" max="50" step="1" value={vFilter[1]} onChange={(e) => setVFilter([vFilter[0], Math.max(parseInt(e.target.value), vFilter[0])])} className="absolute inset-0 w-full appearance-none bg-transparent pointer-events-auto h-full z-10" />
-                                            </div>
-                                            <div className="pt-6 border-t border-white/5 flex items-center justify-between">
-                                                <div className="flex flex-col">
-                                                    <span className="text-[9px] font-black text-gray-600 uppercase tracking-tighter">Current Sampling</span>
-                                                    <span className="text-[11px] font-mono text-blue-400 font-black uppercase">Active Nodes</span>
-                                                </div>
-                                                <div className="flex items-center gap-3">
-                                                    <span className="text-base font-mono text-white font-bold">{mapPoints.length.toLocaleString()}</span>
-                                                    <div className="w-2 h-2 rounded-full bg-blue-500 animate-pulse" />
-                                                </div>
-                                            </div>
+                                            <button
+                                                onClick={() => setColorClasses([...colorClasses, { break: 0, color: '#ffffff' }])}
+                                                className="w-full flex items-center justify-center gap-2 py-2 rounded-xl border border-dashed border-white/10 text-xs text-gray-600 hover:text-white hover:border-white/30 transition-all font-black uppercase tracking-wider">
+                                                <Plus className="w-3 h-3" /> Add Class
+                                            </button>
                                         </div>
                                     </div>
+                                    )}
 
                                     {/* Map Legend Panel */}
-                                    <div className="absolute bottom-10 right-10 z-20 w-48 bg-[#0d0e1a]/90 backdrop-blur-3xl border border-white/10 rounded-3xl p-6 shadow-2xl">
-                                        <div className="text-[10px] font-black uppercase tracking-widest text-gray-500 mb-4">Legend (mm/y)</div>
-                                        <div className="space-y-3">
-                                            {[
-                                                { label: '+20+', color: 'bg-[#313695]' },
-                                                { label: '0', color: 'bg-[#e0f3f8]' },
-                                                { label: '-20-', color: 'bg-[#d73027]' }
-                                            ].map((item, i) => (
-                                                <div key={i} className="flex items-center gap-3">
-                                                    <div className={`w-3 h-3 rounded-full ${item.color} shadow-lg`} />
-                                                    <span className="text-[10px] font-mono text-white/80">{item.label}</span>
+                                    <div className={`absolute bottom-6 z-20 w-40 bg-[#0d0e1a]/90 backdrop-blur-3xl border border-white/10 rounded-2xl p-4 shadow-2xl transition-all duration-300 ${showVelocityEngine && !showStacPanel ? 'right-[304px]' : 'right-6'}`}>
+                                        <div className="text-xs font-black uppercase tracking-widest text-gray-500 mb-3">Legend (mm/y)</div>
+                                        <div className="space-y-1.5">
+                                            {[...colorClasses].sort((a,b) => b.break - a.break).map((cls, i) => (
+                                                <div key={i} className="flex items-center gap-2.5">
+                                                    <div className="w-2.5 h-2.5 rounded-sm flex-shrink-0 shadow" style={{ backgroundColor: cls.color }} />
+                                                    <span className="text-xs font-mono text-white/70">{cls.break > 0 ? `+${cls.break}` : cls.break}</span>
                                                 </div>
                                             ))}
-                                            <div className="h-1.5 w-full bg-gradient-to-r from-[#d73027] via-[#e0f3f8] to-[#313695] rounded-full mt-4" />
                                         </div>
+                                        <div className="mt-3 h-1 w-full rounded-full" style={{
+                                            background: `linear-gradient(to right, ${[...colorClasses].sort((a,b)=>a.break-b.break).map(c=>c.color).join(',')})`
+                                        }} />
                                     </div>
                                     {profileMode && profilePoints.length > 1 && (
                                         <div className="absolute bottom-6 left-6 right-6 z-30 h-48 bg-[#1a1b2a]/95 backdrop-blur-3xl border border-white/10 rounded-2xl p-6 shadow-2xl animate-in slide-in-from-bottom duration-500 overflow-hidden">
@@ -1149,12 +1407,12 @@ function App() {
                                             <div className="flex justify-between items-start mb-6">
                                                 <div className="flex items-center gap-6">
                                                     <div>
-                                                        <h4 className="text-[10px] font-black uppercase tracking-widest text-blue-400">Cross-section Profile</h4>
-                                                        <p className="text-[8px] text-gray-500">{profileDate === 'VLOS' ? 'Velocity (mm/y)' : 'Displacement (mm)'} vs Distance</p>
+                                                        <h4 className="text-xs font-black uppercase tracking-widest text-blue-400">Cross-section Profile</h4>
+                                                        <p className="text-xs text-gray-500">{profileDate === 'VLOS' ? 'Velocity (mm/y)' : 'Displacement (mm)'} vs Distance</p>
                                                     </div>
                                                     <div className="flex bg-white/5 rounded-xl border border-white/5 p-1">
                                                         <select
-                                                            className="bg-transparent text-[10px] font-black uppercase tracking-widest text-gray-300 outline-none px-2 py-1 cursor-pointer"
+                                                            className="bg-transparent text-xs font-black uppercase tracking-widest text-gray-300 outline-none px-2 py-1 cursor-pointer"
                                                             value={profileDate}
                                                             onChange={(e) => setProfileDate(e.target.value)}
                                                         >
@@ -1216,8 +1474,8 @@ function App() {
                                                     <RefreshCw className="w-8 h-8 text-blue-500 animate-spin" />
                                                 </div>
                                                 <div className="text-center">
-                                                    <span className="text-[10px] font-black tracking-[0.3em] text-white uppercase block">Streaming Nodes</span>
-                                                    <span className="text-[8px] font-bold text-gray-500 uppercase mt-1 block tracking-widest">Synchronizing Map Vector Engine</span>
+                                                    <span className="text-xs font-black tracking-[0.3em] text-white uppercase block">Streaming Nodes</span>
+                                                    <span className="text-xs font-bold text-gray-500 uppercase mt-1 block tracking-widest">Synchronizing Map Vector Engine</span>
                                                 </div>
                                             </div>
                                         </div>
@@ -1248,7 +1506,7 @@ function App() {
                                                 setComparisonPoints([...comparisonPoints, { ...selectedPoint, tsData }]);
                                             }
                                         }}
-                                        className={`px-3 py-1 rounded-full text-[10px] font-black transition-all ${comparisonPoints.some(p => p.CODE === selectedPoint.CODE) ? 'bg-red-500 text-white' : 'bg-blue-600 text-white'}`}
+                                        className={`px-3 py-1 rounded-full text-xs font-black transition-all ${comparisonPoints.some(p => p.CODE === selectedPoint.CODE) ? 'bg-red-500 text-white' : 'bg-blue-600 text-white'}`}
                                     >
                                         {comparisonPoints.some(p => p.CODE === selectedPoint.CODE) ? '- REMOVE FROM COMPARISON' : '+ ADD TO COMPARISON'}
                                     </button>
@@ -1256,7 +1514,7 @@ function App() {
                             </div>
                             <div className="flex gap-4">
                                 {comparisonPoints.length > 0 && (
-                                    <button onClick={() => setCompareMode(!compareMode)} className={`px-6 py-2 rounded-xl border text-[10px] font-black transition-all ${compareMode ? 'bg-purple-600 border-purple-600' : 'border-white/10 hover:bg-white/5'}`}>
+                                    <button onClick={() => setCompareMode(!compareMode)} className={`px-6 py-2 rounded-xl border text-xs font-black transition-all ${compareMode ? 'bg-purple-600 border-purple-600' : 'border-white/10 hover:bg-white/5'}`}>
                                         COMPARE {comparisonPoints.length} POINTS
                                     </button>
                                 )}
@@ -1274,7 +1532,7 @@ function App() {
                                             { l: 'Epochs', v: selectedPoint?.total_epochs ?? tsData.length },
                                         ].map((s, i) => (
                                             <div key={i} className="bg-white/2 border border-white/5 rounded-3xl p-6">
-                                                <div className="text-gray-500 text-[10px] font-black uppercase tracking-widest mb-1">{s.l}</div>
+                                                <div className="text-gray-500 text-xs font-black uppercase tracking-widest mb-1">{s.l}</div>
                                                 <div className={`text-xl font-black tracking-tighter ${s.c || 'text-white'}`}>{s.v}</div>
                                             </div>
                                         ))}
@@ -1309,7 +1567,7 @@ function App() {
                                         {comparisonPoints.map(p => (
                                             <div key={p.CODE} className="flex-shrink-0 bg-white/5 border border-white/10 rounded-2xl px-6 py-3 flex items-center gap-4">
                                                 <div className="w-2 h-2 rounded-full bg-blue-500" />
-                                                <span className="text-[10px] font-black text-white">{p.CODE}</span>
+                                                <span className="text-xs font-black text-white">{p.CODE}</span>
                                                 <span className={`text-xs font-bold ${(p.vlos ?? p.VLOS ?? 0) < 0 ? 'text-red-400' : 'text-green-400'}`}>{(p.vlos ?? p.VLOS ?? 0).toFixed(2)}</span>
                                                 <button onClick={() => setComparisonPoints(comparisonPoints.filter(cp => cp.CODE !== p.CODE))} className="text-gray-500 hover:text-red-500">
                                                     <X size={12} />
@@ -1361,7 +1619,7 @@ function App() {
                             <h3 className="font-black uppercase tracking-widest text-xs text-blue-500">System Terminal Buffer</h3>
                             <button onClick={() => setViewTaskLogs(null)} className="px-6 py-2 bg-white/5 rounded-xl text-xs font-bold hover:bg-white/10">STAIR DOWN</button>
                         </div>
-                        <div className="flex-1 overflow-auto p-10 font-mono text-[11px] bg-[#08090f] leading-relaxed">
+                        <div className="flex-1 overflow-auto p-10 font-mono text-xs bg-[#08090f] leading-relaxed">
                             {taskLogContent.length === 0 && <div className="text-gray-700 italic">No output in buffer yet...</div>}
                             {taskLogContent.map((l, i) => <div key={i} className="text-gray-400 border-l-2 border-transparent hover:border-blue-500/50 hover:bg-white/2 px-4 py-0.5">{l}</div>)}
                             <div ref={taskLogsEndRef} />
@@ -1383,10 +1641,18 @@ function App() {
 }
 
 // --- Map Component ---
-function MapLibrePanel({ points, onPointClick, basemap, vFilter, is3D, profileMode, profilePoints, onProfilePointAdd, stacResults, isSwipeMode }: {
+function buildColorExpr(classes: {break: number, color: string}[]): any[] {
+    const sorted = [...classes].sort((a, b) => a.break - b.break);
+    if (sorted.length === 0) return ['literal', '#abd9e9'];
+    const expr: any[] = ['step', ['number', ['get', 'VLOS'], 0], sorted[0].color];
+    sorted.forEach(c => expr.push(c.break, c.color));
+    return expr;
+}
+
+function MapLibrePanel({ points, onPointClick, basemap, vFilter, is3D, profileMode, profilePoints, onProfilePointAdd, stacResults, isSwipeMode, colorClasses }: {
     points: any[], onPointClick: (pt: any) => void, basemap: 'dark' | 'light' | 'satellite',
     vFilter: [number, number], is3D: boolean, profileMode?: boolean, profilePoints?: any[], onProfilePointAdd?: (pt: any) => void,
-    stacResults?: any[], isSwipeMode?: boolean
+    stacResults?: any[], isSwipeMode?: boolean, colorClasses?: {break: number, color: string}[]
 }) {
     const mapContainer = useRef<HTMLDivElement>(null);
     const map = useRef<maplibregl.Map | null>(null);
@@ -1397,6 +1663,7 @@ function MapLibrePanel({ points, onPointClick, basemap, vFilter, is3D, profileMo
     const profileModeRef = useRef(profileMode);
     const onProfilePointAddRef = useRef(onProfilePointAdd);
     const stacResultsRef = useRef(stacResults);
+    const colorClassesRef = useRef(colorClasses);
 
     const isSwipeModeRef = useRef(isSwipeMode);
 
@@ -1408,6 +1675,22 @@ function MapLibrePanel({ points, onPointClick, basemap, vFilter, is3D, profileMo
     useEffect(() => { onProfilePointAddRef.current = onProfilePointAdd; }, [onProfilePointAdd]);
     useEffect(() => { stacResultsRef.current = stacResults; }, [stacResults]);
     useEffect(() => { isSwipeModeRef.current = isSwipeMode; }, [isSwipeMode]);
+    useEffect(() => { colorClassesRef.current = colorClasses; }, [colorClasses]);
+
+    // Update circle-color paint when colorClasses changes
+    useEffect(() => {
+        const m = map.current;
+        if (!m || !colorClasses || colorClasses.length === 0) return;
+        const update = () => {
+            try {
+                if (m.isStyleLoaded() && m.getLayer('points-layer')) {
+                    m.setPaintProperty('points-layer', 'circle-color', buildColorExpr(colorClasses));
+                }
+            } catch (e) { console.warn('Color update failed', e); }
+        };
+        if (m.isStyleLoaded()) update();
+        else m.once('styledata', update);
+    }, [colorClasses]);
 
     const getStyle = (b: string) => {
         if (b === 'dark') return 'https://basemaps.cartocdn.com/gl/dark-matter-gl-style/style.json';
@@ -1470,20 +1753,7 @@ function MapLibrePanel({ points, onPointClick, basemap, vFilter, is3D, profileMo
                     source: 'points',
                     paint: {
                         'circle-radius': ['interpolate', ['linear'], ['zoom'], 10, 2, 16, 8],
-                        'circle-color': [
-                            'interpolate',
-                            ['linear'],
-                            ['number', ['get', 'VLOS'], 0],
-                            -20, '#d73027',
-                            -15, '#f46d43',
-                            -10, '#fdae61',
-                            -2, '#fee090',
-                            0, '#e0f3f8',
-                            2, '#abd9e9',
-                            10, '#74add1',
-                            15, '#4575b4',
-                            20, '#313695'
-                        ],
+                        'circle-color': buildColorExpr(colorClassesRef.current ?? DEFAULT_COLOR_CLASSES),
                         'circle-stroke-width': 0,
                         'circle-stroke-color': 'transparent',
                         'circle-opacity': 0.8
@@ -1570,8 +1840,9 @@ function MapLibrePanel({ points, onPointClick, basemap, vFilter, is3D, profileMo
         };
 
         m.on('load', setupLayers);
-        m.on('styledata', () => {
-            if (m.isStyleLoaded() && !m.getSource('points')) setupLayers();
+        // 'style.load' fires on initial load AND after every setStyle() call — use it to restore layers
+        m.on('style.load', () => {
+            if (!m.getSource('points')) setupLayers();
         });
 
         return () => {

@@ -164,11 +164,17 @@ def read_logs():
 
 def run_process_for_task(task):
     global process, log_lines
-    
-    # 1. Apply Configuration
+
+    # 1. Apply Configuration — merge with existing in.json to preserve fields not managed by UI
     try:
+        existing_in = {}
+        if os.path.exists(IN_JSON_PATH):
+            with open(IN_JSON_PATH, 'r') as f:
+                existing_in = json.load(f)
+        # Merge: existing values are base, task config overrides them
+        merged_in = {**existing_in, **task['config']['in']}
         with open(IN_JSON_PATH, 'w') as f:
-            json.dump(task['config']['in'], f, indent=4)
+            json.dump(merged_in, f, indent=4)
         with open(CONTROL_JSON_PATH, 'w') as f:
             json.dump(task['config']['control'], f, indent=4)
     except Exception as e:
@@ -463,16 +469,26 @@ def stream_logs(task_id):
 @app.route('/api/data/files', methods=['GET'])
 def get_data_files():
     csv_files = []
+    if not os.path.exists(RESULTS_DIR):
+        return jsonify({"files": []})
     for root, dirs, files in os.walk(RESULTS_DIR):
         for file in files:
-            if file.endswith('.csv'):
-                full_path = os.path.join(root, file)
-                rel_path = os.path.relpath(full_path, BASE_DIR)
-                csv_files.append({
-                    "name": file,
-                    "path": rel_path.replace('\\', '/'),
-                    "folder": os.path.basename(root)
-                })
+            if not file.endswith('.csv'):
+                continue
+            # Skip derivative files: _vector.csv and _interpolated.csv have different column structures
+            if file.endswith('_vector.csv') or file.endswith('_interpolated.csv'):
+                continue
+            full_path = os.path.join(root, file)
+            rel_path = os.path.relpath(full_path, BASE_DIR)
+            # Detect XML metadata sidecar
+            xml_path = full_path.replace('.csv', '.xml')
+            has_metadata = os.path.exists(xml_path)
+            csv_files.append({
+                "name": file,
+                "path": rel_path.replace('\\', '/'),
+                "folder": os.path.basename(root),
+                "has_metadata": has_metadata
+            })
     return jsonify({"files": csv_files})
 
 @app.route('/api/data/load', methods=['POST'])
@@ -483,37 +499,22 @@ def load_data():
         return jsonify({"error": "File not found"}), 404
         
     try:
-        # Load only necessary metadata + all date columns (DYYYYMMDD)
-        # First read just the header to identify date columns
-        temp_df = pd.read_csv(file_path, nrows=0)
-        date_cols = [c for c in temp_df.columns if str(c).startswith('D')]
-        load_cols = ['LAT', 'LON', 'CODE', 'VLOS'] + date_cols
-        
-        df = pd.read_csv(file_path, usecols=load_cols)
+        # For map display: only load LAT, LON, CODE, VLOS — date columns loaded on demand via /timeseries
+        df = pd.read_csv(file_path, usecols=['LAT', 'LON', 'CODE', 'VLOS'])
         df['LAT'] = pd.to_numeric(df['LAT'], errors='coerce')
         df['LON'] = pd.to_numeric(df['LON'], errors='coerce')
         df = df.dropna(subset=['LAT', 'LON'])
 
-        def clean_vlos_val(val):
-            nums = parse_vector(val)
-            v, _ = pick_best_val(nums, preferred_idx=3)
-            return v
+        df['VLOS'] = df['VLOS'].apply(lambda v: pick_best_val(parse_vector(v), preferred_idx=3)[0])
 
-        df['VLOS'] = df['VLOS'].apply(clean_vlos_val)
-        
-        # Process date columns to ensure they are numeric
-        for col in date_cols:
-            df[col] = df[col].apply(lambda x: pick_best_val(parse_vector(x), preferred_idx=3)[0])
-        
-        # Take a subset if extremely large to prevent browser lag (e.g., 100,000 pts)
+        # Subsample if extremely large to prevent browser lag
         MAX_PTS = 100000
         if len(df) > MAX_PTS:
-            df_display = df.iloc[::int(len(df)/MAX_PTS) or 1].copy()
+            df_display = df.iloc[::int(len(df) / MAX_PTS) or 1].copy()
         else:
             df_display = df.copy()
-            
-        # Basic Anomaly Detection: Points with high VLOS (> 20mm/yr)
-        anomalies_count = len(df[abs(df['VLOS']) > 20])
+
+        anomalies_count = int((df['VLOS'].abs() > 20).sum())
 
         return jsonify({
             "points": df_display.to_dict(orient='records'),
