@@ -23,7 +23,7 @@ if __name__ != "__main__":
     except RuntimeError:
         pass  # Already set
 
-project_path = os.path.abspath(os.path.join(__file__, '../../..')).replace("/config", "")
+project_path = os.path.abspath(os.path.join(os.path.dirname(__file__), '../../../..')).replace("/config", "")
 sys.path.append(project_path)
 
 from config.parser import ConfigParser

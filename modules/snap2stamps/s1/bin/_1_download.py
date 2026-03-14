@@ -22,7 +22,7 @@ import geopandas as gpd
 # Removed imports for batch processing - now handled by main workflow
 from modules.utils.single_search_download import Search_Download, Downloader
 
-project_path = os.path.abspath(os.path.join(__file__, '../../../..')).replace("/config", "")
+project_path = os.path.abspath(os.path.join(os.path.dirname(__file__), '../../../..')).replace("/config", "")
 sys.path.append(project_path)
 
 from config.parser import ConfigParser

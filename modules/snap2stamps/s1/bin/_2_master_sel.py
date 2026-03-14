@@ -12,7 +12,7 @@ import numpy as np
 import xml.etree.ElementTree as ET
 import bisect
 
-project_path = os.path.abspath(os.path.join(__file__, '../../../..')).replace("/config", "")
+project_path = os.path.abspath(os.path.join(os.path.dirname(__file__), '../../../..')).replace("/config", "")
 sys.path.append(project_path)
 from config.parser import ConfigParser
 from modules.utils.single_search_download import Search_Download, Downloader

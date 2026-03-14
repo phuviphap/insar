@@ -8,7 +8,7 @@ from datetime import datetime
 from pathlib import Path
 import json
 
-project_path = os.path.abspath(os.path.join(__file__, '../../..')).replace("/config", "")
+project_path = os.path.abspath(os.path.join(os.path.dirname(__file__), '../../../..')).replace("/config", "")
 sys.path.append(project_path)
 
 from modules.python.tsx.tomo.extract_pixels import MTExtractCands

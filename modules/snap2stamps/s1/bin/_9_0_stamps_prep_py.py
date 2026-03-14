@@ -9,7 +9,7 @@ from modules.python.prestamps.psds_prep import PSDS_Prep
 from modules.python.prestamps.stamps_prep import StampsPrep
 from modules.python.tomo.tomo import TomoSARControl
 
-project_path = os.path.abspath(os.path.join(__file__, '../../../..')).replace("/config", "")
+project_path = os.path.abspath(os.path.join(os.path.dirname(__file__), '../../../..')).replace("/config", "")
 sys.path.append(project_path)
 from config.parser import ConfigParser
 

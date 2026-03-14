@@ -10,7 +10,7 @@ sys.path.append(os.path.join(os.path.abspath(__file__), "../../../../"))
 from modules.utils.single_search_download import Search_Download, Downloader
 from modules.snap2stamps.s1.bin._3_find_bursts import Burst
 # from pta import PTA
-project_path = os.path.abspath(os.path.join(__file__, '../../../..')).replace("/config", "")
+project_path = os.path.abspath(os.path.join(os.path.dirname(__file__), '../../../..')).replace("/config", "")
 sys.path.append(project_path)
 from config.parser import ConfigParser
 

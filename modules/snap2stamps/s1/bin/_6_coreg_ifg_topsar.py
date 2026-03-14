@@ -13,7 +13,7 @@ import rasterio
 import rasterio.errors
 from shapely.io import from_wkt
 
-project_path = os.path.abspath(os.path.join(__file__, '../../../..')).replace("/config", "")
+project_path = os.path.abspath(os.path.join(os.path.dirname(__file__), '../../../..')).replace("/config", "")
 sys.path.append(project_path)
 from config.parser import ConfigParser
 from modules.snap2stamps.s1.bin._3_find_bursts import Burst
