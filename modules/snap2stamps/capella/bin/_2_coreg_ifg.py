@@ -13,7 +13,6 @@ import time
 import numpy as np
 import cv2
 import shutil
-from osgeo import gdal, osr
 
 project_path = os.path.abspath(os.path.join(__file__, '../../../..')).replace("/config", "")
 sys.path.append(project_path)
