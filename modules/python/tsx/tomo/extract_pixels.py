@@ -17,9 +17,9 @@ import glob
 project_path = os.path.abspath(os.path.join(__file__, '../../..')).replace("/config", "")
 sys.path.append(project_path)
 
-from modules.tomo.psclonlat import PSLonLat
-from modules.tomo.pscphase import PSCPhase
-from modules.tomo.pscdem import PSCDEM
+from modules.python.tsx.tomo.psclonlat import PSLonLat
+from modules.python.tsx.tomo.pscphase import PSCPhase
+from modules.python.tsx.tomo.pscdem import PSCDEM
 from config.parser import ConfigParser
 
 class MTExtractCands:

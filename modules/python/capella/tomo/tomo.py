@@ -11,7 +11,7 @@ import numpy as np
 import psutil
 from tqdm import tqdm
 
-from modules.tomo.calamp import SLCAmplitudeCalibrator
+from modules.python.capella.tomo.calamp import SLCAmplitudeCalibrator
 
 # Suppress specific warnings
 warnings.filterwarnings("ignore", message="pkg_resources is deprecated as an API", category=UserWarning)
@@ -27,10 +27,10 @@ project_path = os.path.abspath(os.path.join(__file__, '../../..')).replace("/con
 sys.path.append(project_path)
 
 from config.parser import ConfigParser
-from modules.tomo.comsar_estimator import ComSAR
-from modules.tomo.input_parm import Input
-from modules.tomo.psds_estimator import PSDS
-from modules.tomo.shp import SHP
+from modules.python.capella.tomo.comsar_estimator import ComSAR
+from modules.python.capella.tomo.input_parm import Input
+from modules.python.capella.tomo.psds_estimator import PSDS
+from modules.python.capella.tomo.shp import SHP
 
 
 class TomoSARControl:

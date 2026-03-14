@@ -11,8 +11,8 @@ import json
 project_path = os.path.abspath(os.path.join(__file__, '../../..')).replace("/config", "")
 sys.path.append(project_path)
 
-from modules.tomo.extract_pixels import MTExtractCands
-from modules.tomo.ps_parms import Parms
+from modules.python.tsx.tomo.extract_pixels import MTExtractCands
+from modules.python.tsx.tomo.ps_parms import Parms
 from config.parser import ConfigParser
 
 

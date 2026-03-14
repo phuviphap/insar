@@ -31,7 +31,7 @@ sys.path.append(project_path)
 sys.path.append(os.path.join(project_path, 'modules/triangle'))
 
 from config.parser import ConfigParser
-from modules.tomo.ps_parms import Parms
+from modules.python.tsx.tomo.ps_parms import Parms
 
 
 class StaMPSStep:

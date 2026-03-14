@@ -10,8 +10,8 @@ from pathlib import Path
 project_path = os.path.abspath(os.path.join(os.path.dirname(__file__), '../..'))
 sys.path.append(project_path)
 
-from modules.tomo.extract_pixels import MTExtractCands
-from modules.tomo.ps_parms import Parms
+from modules.python.capella.tomo.extract_pixels import MTExtractCands
+from modules.python.capella.tomo.ps_parms import Parms
 from config.parser import ConfigParser
 
 
