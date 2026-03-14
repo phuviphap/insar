@@ -15,6 +15,7 @@ from shapely.io import from_wkt
 
 project_path = os.path.abspath(os.path.join(os.path.dirname(__file__), '../../../..')).replace("/config", "")
 sys.path.append(project_path)
+s1_graphs_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', 'graphs')) + os.sep
 from config.parser import ConfigParser
 from modules.snap2stamps.s1.bin._3_find_bursts import Burst
 
@@ -76,8 +77,8 @@ class CoregIFG:
         self.polygon = f"POLYGON (({bbox['lon_min']} {bbox['lat_min']},{bbox['lon_max']} {bbox['lat_min']},{bbox['lon_max']} {bbox['lat_max']},{bbox['lon_min']} {bbox['lat_max']},{bbox['lon_min']} {bbox['lat_min']}))"
 
         self.outlog = self.config["project_definition"]["log_folder"] + 'coreg_ifg_proc_stdout.log'
-        self.graphxml = self.config["project_definition"]["graphs_folder"] + 'coreg_ifg_computation_subset.xml'
-        self.graph2run = self.config["project_definition"]["graphs_folder"] + 'coreg_ifg2run.xml'
+        self.graphxml = s1_graphs_dir + 'coreg_ifg_computation_subset.xml'
+        self.graph2run = s1_graphs_dir + 'coreg_ifg2run.xml'
 
         self.out_file = open(self.outlog, 'a')
         self.err_file = self.out_file

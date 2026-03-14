@@ -8,6 +8,7 @@ import time
 
 project_path = os.path.abspath(os.path.join(os.path.dirname(__file__), '../../../..')).replace("/config", "")
 sys.path.append(project_path)
+s1_graphs_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "graphs")) + os.sep
 from config.parser import ConfigParser
 from modules.snap2stamps.s1.bin._3_find_bursts import Burst
 
@@ -20,7 +21,7 @@ class MasterSplitter:
         self.bar_message = '\n#####################################################################\n'
         self._create_folders()
         # graph2run and outlog will be set per direction in _process_direction
-        self.graph2run = os.path.join(self.config["project_definition"]["graphs_folder"], 'splitgraph2run.xml')
+        self.graph2run = os.path.join(s1_graphs_dir, 'splitgraph2run.xml')
         self.outlog = os.path.join(self.config["project_definition"]["log_folder"], 'split_proc_stdout.log')
     
     def _create_folders(self):
@@ -68,7 +69,7 @@ class MasterSplitter:
             current_config = direction_config
             current_project_name = direction_project_name
             # Update graph2run and outlog for this direction
-            graph2run = os.path.join(direction_config["project_definition"]["graphs_folder"], 'splitgraph2run.xml')
+            graph2run = os.path.join(s1_graphs_dir, 'splitgraph2run.xml')
             outlog = os.path.join(direction_config["project_definition"]["log_folder"], 'split_proc_stdout.log')
         else:
             # Single direction mode: use current config
@@ -200,7 +201,7 @@ class MasterSplitter:
                     current_config["processing_parameters"]["last_burst"] = last_burst
                     self.config_parser.update_project_config(current_project_name, current_config)
                     print(f"-> Auto-detected subswath {subswath} from BBOX overlap (bursts {first_burst}-{last_burst})")
-                    graphxml = os.path.join(current_config["project_definition"]["graphs_folder"], 'slave_split_applyorbit.xml')
+                    graphxml = os.path.join(s1_graphs_dir, 'slave_split_applyorbit.xml')
                     with open(graphxml, 'r') as file:
                         filedata = file.read()
                         filedata = filedata.replace('INPUTFILE', files[0])

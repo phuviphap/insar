@@ -12,6 +12,7 @@ import rasterio.errors
 
 project_path = os.path.abspath(os.path.join(os.path.dirname(__file__), '../../../..')).replace("/config", "")
 sys.path.append(project_path)
+s1_graphs_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "graphs")) + os.sep
 from config.parser import ConfigParser
 
 warnings.simplefilter("ignore", rasterio.errors.NotGeoreferencedWarning)
@@ -172,9 +173,8 @@ class ImageTiler:
         return windows
 
     def _render_and_run_subset(self, input_dim, out_suffix_idx, x0, y0, x1, y1):
-        graphs_folder = self.config["project_definition"]["graphs_folder"]
-        template_xml = os.path.join(graphs_folder, 'tosubset.xml')
-        graph2run = os.path.join(graphs_folder, 'tosubset2run.xml')
+        template_xml = os.path.join(s1_graphs_dir, 'tosubset.xml')
+        graph2run = os.path.join(s1_graphs_dir, 'tosubset2run.xml')
         with open(template_xml, 'r') as f:
             filedata = f.read()
 

@@ -13,6 +13,7 @@ from modules.snap2stamps.s1.bin._3_find_bursts import Burst
 # from pta import PTA
 project_path = os.path.abspath(os.path.join(os.path.dirname(__file__), '../../../..')).replace("/config", "")
 sys.path.append(project_path)
+s1_graphs_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "graphs")) + os.sep
 from config.parser import ConfigParser
 
 class SlavesSplitter:
@@ -22,7 +23,7 @@ class SlavesSplitter:
         self.config = self.config_parser.get_project_config(self.project_name)
         self.bar_message = '\n#####################################################################\n'
         self._create_folders()
-        self.graph2run = os.path.join(self.config["project_definition"]["graphs_folder"], 'splitgraph2run.xml')
+        self.graph2run = os.path.join(s1_graphs_dir, 'splitgraph2run.xml')
         self.outlog = os.path.join(self.config["project_definition"]["log_folder"], 'split_proc_stdout.log')
     
     def _create_folders(self):
@@ -50,7 +51,7 @@ class SlavesSplitter:
         except Exception as e:
             print(f"Warning: PTA processing failed: {str(e)}")
         # if len(os.listdir(self.config["project_definition"]["master_folder"]) + os.listdir(self.config["project_definition"]["slaves_folder"])) > 2:
-        #     graphxml = os.path.join(self.config["project_definition"]["graphs_folder"], 'slaves_assemble_split_applyorbit.xml')
+        #     graphxml = os.path.join(s1_graphs_dir, 'slaves_assemble_split_applyorbit.xml')
         #     with open(graphxml, 'r') as file:
         #         filedata = file.read()
         #         filedata = filedata.replace('INPUTFILE1', self.config["project_definition"]["master"])
@@ -60,7 +61,7 @@ class SlavesSplitter:
         #         filedata = filedata.replace('LAST_BURST', str(last_burst))
         #         filedata = filedata.replace('OUTPUTFILE', output_name)
         # else:
-        graphxml = os.path.join(self.config["project_definition"]["graphs_folder"], 'slave_split_applyorbit.xml')
+        graphxml = os.path.join(s1_graphs_dir, 'slave_split_applyorbit.xml')
         with open(graphxml, 'r') as file:
             filedata = file.read()
             filedata = filedata.replace('INPUTFILE', input_file)

@@ -12,6 +12,7 @@ import numpy as np
 
 project_path = os.path.abspath(os.path.join(os.path.dirname(__file__), '../../../..')).replace("/config", "")
 sys.path.append(project_path)
+s1_graphs_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "graphs")) + os.sep
 from config.parser import ConfigParser
 
 class StaMPSExporter:
@@ -653,8 +654,8 @@ class StaMPSExporter:
                             print(f"PROGRESS:stamps_export:{successful_exports}/{total_files}:{percent:.1f}")
                             continue
 
-                graphxml = self.config["project_definition"]["graphs_folder"] + 'export.xml'
-                graph2run = self.config["project_definition"]["graphs_folder"] + 'export2run.xml'
+                graphxml = s1_graphs_dir + 'export.xml'
+                graph2run = s1_graphs_dir + 'export2run.xml'
 
                 with open(graphxml, 'r') as file:
                     filedata = file.read()
@@ -769,8 +770,8 @@ class StaMPSExporter:
                             print(f"PROGRESS:stamps_export:{successful_exports}/{total_files}:{percent:.1f}")
                             continue
 
-                graphxml = self.config["project_definition"]["graphs_folder"] + 'export.xml'
-                graph2run = self.config["project_definition"]["graphs_folder"] + 'export2run.xml'
+                graphxml = s1_graphs_dir + 'export.xml'
+                graph2run = s1_graphs_dir + 'export2run.xml'
 
                 with open(graphxml, 'r') as file:
                     filedata = file.read()
