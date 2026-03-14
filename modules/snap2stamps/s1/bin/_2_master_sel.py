@@ -14,6 +14,7 @@ import bisect
 
 project_path = os.path.abspath(os.path.join(os.path.dirname(__file__), '../../../..')).replace("/config", "")
 sys.path.append(project_path)
+s1_graphs_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', 'graphs'))
 from config.parser import ConfigParser
 from modules.utils.single_search_download import Search_Download, Downloader
 
@@ -29,8 +30,8 @@ class MasterSelect:
         self.config_parser = ConfigParser(os.path.join(project_path, "config", "config.json"))
         self.config = self.config_parser.get_project_config(self.project_name)
                     
-        self.graph2runms = os.path.join(self.config["project_definition"]["graphs_folder"], "toslaves2run.xml")
-        self.graph2runsm = os.path.join(self.config["project_definition"]["graphs_folder"], "tomaster2run.xml")
+        self.graph2runms = os.path.join(s1_graphs_dir, "toslaves2run.xml")
+        self.graph2runsm = os.path.join(s1_graphs_dir, "tomaster2run.xml")
         self.plf = platform.system()
         
         self.completed = open(self.config["cache_files"]["download_cache"], "r").readlines()
@@ -1076,7 +1077,7 @@ class MasterSelect:
         print(f"-> Preserving original subswath: {original_subswath}")
         new_slave = os.path.join(self.config["project_definition"]["slaves_folder"], om, om+"_M").replace("_M", f"_{original_subswath}.dim")
         
-        graphxml = os.path.join(self.config["project_definition"]["graphs_folder"], 'toslaves.xml')
+        graphxml = os.path.join(s1_graphs_dir, 'toslaves.xml')
         
         with open(graphxml, 'r') as file:
             filedata = file.read()
@@ -1129,7 +1130,7 @@ class MasterSelect:
             print(f"-> Preserving original subswath: {original_subswath}")
             new_master_output = current_master.replace(f"_{original_subswath}", "_M")
         
-            graphxml = os.path.join(self.config["project_definition"]["graphs_folder"], 'tomaster.xml')
+            graphxml = os.path.join(s1_graphs_dir, 'tomaster.xml')
             with open(graphxml, 'r') as file:
                 filedata = file.read()
                 filedata = filedata.replace('SOURCE', current_master)
@@ -1200,8 +1201,8 @@ class MasterSelect:
             self.master_files = self.get_files_in_directory(direction_config["project_definition"]["master_folder"])
             self.slave_files = self.get_files_in_directory(direction_config["project_definition"]["slaves_folder"])
             self.all_files = sorted(set(self.raw_files + self.master_files + self.slave_files))
-            self.graph2runms = os.path.join(direction_config["project_definition"]["graphs_folder"], "toslaves2run.xml")
-            self.graph2runsm = os.path.join(direction_config["project_definition"]["graphs_folder"], "tomaster2run.xml")
+            self.graph2runms = os.path.join(s1_graphs_dir, "toslaves2run.xml")
+            self.graph2runsm = os.path.join(s1_graphs_dir, "tomaster2run.xml")
         
         if self.identity_master:
             selected_master = [f for f in self.all_files if str(self.identity_master) in f][0]
