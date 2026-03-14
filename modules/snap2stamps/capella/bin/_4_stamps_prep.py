@@ -8,10 +8,10 @@ import shutil
 
 sys.path.append(os.path.join(os.path.abspath(__file__), "../../../.."))
 
-from modules.tomo.comsar_prep import ComSAR_Prep
-from modules.tomo.psds_prep import PSDS_Prep
-from modules.tomo.stamps_prep import StampsPrep
-from modules.tomo.tomo import TomoSARControl
+from modules.python.capella.tomo.comsar_prep import ComSAR_Prep
+from modules.python.capella.tomo.psds_prep import PSDS_Prep
+from modules.python.capella.tomo.stamps_prep import StampsPrep
+from modules.python.capella.tomo.tomo import TomoSARControl
 
 project_path = os.path.abspath(os.path.join(__file__, '../../../..')).replace("/config", "")
 sys.path.append(project_path)
