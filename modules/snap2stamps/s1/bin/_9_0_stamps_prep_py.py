@@ -7,7 +7,7 @@ import time
 from modules.python.prestamps.comsar_prep import ComSAR_Prep
 from modules.python.prestamps.psds_prep import PSDS_Prep
 from modules.python.prestamps.stamps_prep import StampsPrep
-from modules.python.tomo.tomo import TomoSARControl
+from modules.python.s1.tomo.tomo import TomoSARControl
 
 project_path = os.path.abspath(os.path.join(os.path.dirname(__file__), '../../../..')).replace("/config", "")
 sys.path.append(project_path)

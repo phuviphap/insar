@@ -110,16 +110,11 @@ class CoregIFG:
         has_desc = os.path.exists(slaves_desc_folder) and os.listdir(slaves_desc_folder)
         has_asc = os.path.exists(slaves_asc_folder) and os.listdir(slaves_asc_folder)
         
-        if has_desc and has_asc:
-            # Dual direction mode: create direction-specific subfolders
-            os.makedirs(os.path.join(coreg_folder, "DESCENDING"), exist_ok=True)
-            os.makedirs(os.path.join(coreg_folder, "ASCENDING"), exist_ok=True)
-            os.makedirs(os.path.join(ifg_folder, "DESCENDING"), exist_ok=True)
-            os.makedirs(os.path.join(ifg_folder, "ASCENDING"), exist_ok=True)
-            self.dual_direction_mode = True
-        else:
-            # Single direction mode: use base folders
-            self.dual_direction_mode = False
+        # Always create direction-specific subfolders for consistency with export stage
+        for d in ["DESCENDING", "ASCENDING"]:
+            os.makedirs(os.path.join(coreg_folder, d), exist_ok=True)
+            os.makedirs(os.path.join(ifg_folder, d), exist_ok=True)
+        self.dual_direction_mode = has_desc and has_asc
         
     def load_cache_files(self):
         """Loads cache files for broken and baseline checks."""
@@ -341,13 +336,9 @@ class CoregIFG:
         """Process coregistration and interferogram formation for a specific direction."""
         print(f"\n-> Processing {direction} direction...")
         
-        # Determine direction-specific output folders
-        if self.dual_direction_mode:
-            coreg_folder = os.path.join(self.config["project_definition"]["coreg_folder"], direction)
-            ifg_folder = os.path.join(self.config["project_definition"]["ifg_folder"], direction)
-        else:
-            coreg_folder = self.config["project_definition"]["coreg_folder"]
-            ifg_folder = self.config["project_definition"]["ifg_folder"]
+        # Always use direction-specific output folders
+        coreg_folder = os.path.join(self.config["project_definition"]["coreg_folder"], direction)
+        ifg_folder = os.path.join(self.config["project_definition"]["ifg_folder"], direction)
         
         # Get master folder for this direction
         data_folder = self.config["project_definition"]["data_folder"]
