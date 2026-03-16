@@ -1,4 +1,5 @@
 import concurrent.futures
+import gc
 import glob
 import json
 import math
@@ -10,8 +11,8 @@ import signal
 import subprocess
 import sys
 import time
-from concurrent.futures import (ProcessPoolExecutor, ThreadPoolExecutor,
-                                as_completed)
+from concurrent.futures import (FIRST_COMPLETED, ProcessPoolExecutor,
+                                ThreadPoolExecutor, as_completed, wait)
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -1513,29 +1514,77 @@ class StaMPSStep:
                             results.append((i, np.zeros(n_ifg, dtype=np.complex64)))
                     return results
 
-                # Parallel execution
+                # --- Memory-aware worker count ---
                 max_workers = self.clap_parallel_workers
                 if not max_workers or max_workers < 1:
                     max_workers = os.cpu_count() or 1
                 max_workers = min(int(max_workers), n_ps)
 
-                if max_workers > 1 and n_ps > 1:
-                    chunk_size = max(1, n_ps // (max_workers * 4)) # Adjusted chunk size
-                    indices = list(range(n_ps))
-                    chunks = [indices[i:i + chunk_size] for i in range(0, len(indices), chunk_size)]
-                    
-                    with ThreadPoolExecutor(max_workers=max_workers) as executor:
-                        # Use map or submit chunks
-                        futures = {executor.submit(_smooth_pixels_batch, chunk): chunk for chunk in chunks}
-                        for future in tqdm(as_completed(futures), total=len(chunks), desc="   -> Smoothing pixels (batches)", unit="batch"):
-                            for i, result in future.result():
-                                ph_patch2[i, :] = result
-                else:
-                    # Serial execution
-                    for i in tqdm(range(n_ps), desc="   -> Smoothing pixels", unit="pixels"):
-                         # Inline logic for single thread avoidance of function call overhead not strictly necessary but keeps structure similar
-                        res = _smooth_pixels_batch([i])[0]
-                        ph_patch2[res[0], :] = res[1]
+                try:
+                    import psutil as _psutil
+                    _avail_gb = _psutil.virtual_memory().available / (1024 ** 3)
+                except Exception:
+                    _avail_gb = None
+
+                if _avail_gb is not None:
+                    # Estimate memory per batch: n_win^2 * n_ifg * 8 bytes (complex64) per pixel
+                    _win_bytes = self.n_win * self.n_win * n_ifg * 8
+                    _batch_pixels = max(10, n_ps // max(1, max_workers * 4))
+                    _batch_gb = (_win_bytes * _batch_pixels) / (1024 ** 3)
+                    if _batch_gb > 0:
+                        _mem_safe_workers = max(1, int((_avail_gb * 0.55) / _batch_gb))
+                        if max_workers > _mem_safe_workers:
+                            print(f'   -> Memory limit ({_avail_gb:.1f} GB avail): reducing workers {max_workers} → {_mem_safe_workers}')
+                            max_workers = _mem_safe_workers
+
+                # --- Bounded parallel executor (prevents memory explosion) ---
+                def _run_batches(fn, n_items, desc, result_handler):
+                    """Submit chunks in a bounded pipeline so at most max_workers*2
+                    futures are in-flight at once, avoiding OOM on large datasets."""
+                    chunk_size = max(10, min(500, n_items // max(1, max_workers * 4)))
+                    all_chunks = [list(range(n_items))[k: k + chunk_size]
+                                  for k in range(0, n_items, chunk_size)]
+                    n_chunks = len(all_chunks)
+
+                    if max_workers > 1 and n_items > 1:
+                        max_in_flight = max_workers * 2
+                        chunk_iter = iter(all_chunks)
+                        pending = set()
+                        with ThreadPoolExecutor(max_workers=max_workers) as executor:
+                            with tqdm(total=n_chunks, desc=desc, unit='batch') as pbar:
+                                # Seed the pipeline
+                                for _ in range(min(max_in_flight, n_chunks)):
+                                    try:
+                                        pending.add(executor.submit(fn, next(chunk_iter)))
+                                    except StopIteration:
+                                        break
+                                while pending:
+                                    done, pending = wait(pending, return_when=FIRST_COMPLETED)
+                                    for fut in done:
+                                        result_handler(fut.result())
+                                        pbar.update(1)
+                                    # Refill pipeline
+                                    try:
+                                        pending.add(executor.submit(fn, next(chunk_iter)))
+                                    except StopIteration:
+                                        pass
+                                    # Periodic GC to release intermediate allocations
+                                    if pbar.n % max(1, max_workers * 8) == 0:
+                                        gc.collect()
+                    else:
+                        for i in tqdm(range(n_items), desc=desc, unit='pixel'):
+                            result_handler(fn([i]))
+
+                def _handle_smooth(batch_results):
+                    for i, result in batch_results:
+                        ph_patch2[i, :] = result
+
+                _run_batches(
+                    _smooth_pixels_batch, n_ps,
+                    '   -> Smoothing pixels (batches)',
+                    _handle_smooth,
+                )
+                gc.collect()
 
                 pm.pop('ph_grid', None)
                 bp = sio.loadmat(bpname)
@@ -1558,30 +1607,22 @@ class StaMPSStep:
                             results.append((i, np.nan, np.nan, np.nan, None))
                     return results
 
-                if max_workers > 1 and n_ps > 1:
-                    chunk_size = max(1, n_ps // (max_workers * 4))
-                    indices = list(range(n_ps))
-                    chunks = [indices[i:i + chunk_size] for i in range(0, len(indices), chunk_size)]
-                    
-                    with ThreadPoolExecutor(max_workers=max_workers) as executor:
-                        futures = {executor.submit(_reestimate_worker_batch, chunk): chunk for chunk in chunks}
-                        for future in tqdm(as_completed(futures), total=len(chunks), desc='   -> Re-estimating PS coherence (batches)', unit='batch'):
-                            batch_results = future.result()
-                            for i, K_opt, C_opt, coh_opt, ph_res_angle in batch_results:
-                                K_ps2[i] = K_opt
-                                C_ps2[i] = C_opt
-                                coh_ps2[i] = coh_opt
-                                if ph_res_angle is not None:
-                                    ph_res2[i, np.array(ifg_index, dtype=int)] = ph_res_angle
-                else:
-                    for i in tqdm(range(n_ps), desc='   -> Re-estimating PS coherence', unit=' pixels'):
-                        res = _reestimate_worker_batch([i])[0]
-                        i, K_opt, C_opt, coh_opt, ph_res_angle = res
+                _ifg_index_arr = np.array(ifg_index, dtype=int)
+
+                def _handle_reestimate(batch_results):
+                    for i, K_opt, C_opt, coh_opt, ph_res_angle in batch_results:
                         K_ps2[i] = K_opt
                         C_ps2[i] = C_opt
                         coh_ps2[i] = coh_opt
                         if ph_res_angle is not None:
-                            ph_res2[i, np.array(ifg_index, dtype=int)] = ph_res_angle
+                            ph_res2[i, _ifg_index_arr] = ph_res_angle
+
+                _run_batches(
+                    _reestimate_worker_batch, n_ps,
+                    '   -> Re-estimating PS coherence (batches)',
+                    _handle_reestimate,
+                )
+                gc.collect()
 
             else:
                 sl = sio.loadmat(selectname)

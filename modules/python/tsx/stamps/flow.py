@@ -1,4 +1,5 @@
 import concurrent.futures
+import gc
 import glob
 import json
 import math
@@ -9,8 +10,8 @@ import shutil
 import subprocess
 import sys
 import time
-from concurrent.futures import (ProcessPoolExecutor, ThreadPoolExecutor,
-                                as_completed)
+from concurrent.futures import (FIRST_COMPLETED, ProcessPoolExecutor,
+                                ThreadPoolExecutor, as_completed, wait)
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -1424,23 +1425,72 @@ class StaMPSStep:
                     else:
                         return i, np.zeros(n_ifg, dtype=np.complex64)
 
-                # Parallel execution
+                # --- Memory-aware worker count ---
                 max_workers = self.clap_parallel_workers
                 if not max_workers or max_workers < 1:
                     max_workers = os.cpu_count() or 1
                 max_workers = min(int(max_workers), n_ps)
 
-                if not os.path.exists(os.path.join(self.current_result, self.patch_dir, 'step3/ph_patch2.mat')):
-                    if max_workers > 1 and n_ps > 1:
+                try:
+                    import psutil as _psutil
+                    _avail_gb = _psutil.virtual_memory().available / (1024 ** 3)
+                except Exception:
+                    _avail_gb = None
+
+                if _avail_gb is not None:
+                    _win_bytes = self.n_win * self.n_win * n_ifg * 8
+                    _batch_pixels = max(10, n_ps // max(1, max_workers * 4))
+                    _batch_gb = (_win_bytes * _batch_pixels) / (1024 ** 3)
+                    if _batch_gb > 0:
+                        _mem_safe_workers = max(1, int((_avail_gb * 0.55) / _batch_gb))
+                        if max_workers > _mem_safe_workers:
+                            print(f'   -> Memory limit ({_avail_gb:.1f} GB avail): reducing workers {max_workers} → {_mem_safe_workers}')
+                            max_workers = _mem_safe_workers
+
+                # Wrap per-pixel function into batches for bounded execution
+                def _smooth_pixel_batch(indices):
+                    return [_smooth_pixel(i) for i in indices]
+
+                def _run_batches(fn, n_items, desc, result_handler):
+                    """Bounded pipeline: at most max_workers*2 futures in-flight."""
+                    chunk_size = max(10, min(500, n_items // max(1, max_workers * 4)))
+                    all_chunks = [list(range(n_items))[k: k + chunk_size]
+                                  for k in range(0, n_items, chunk_size)]
+                    n_chunks = len(all_chunks)
+                    if max_workers > 1 and n_items > 1:
+                        max_in_flight = max_workers * 2
+                        chunk_iter = iter(all_chunks)
+                        pending = set()
                         with ThreadPoolExecutor(max_workers=max_workers) as executor:
-                            futures = {executor.submit(_smooth_pixel, i): i for i in range(n_ps)}
-                            for future in tqdm(as_completed(futures), total=n_ps, desc="   -> Smoothing pixels", unit="pixels"):
-                                i, result = future.result()
-                                ph_patch2[i, :] = result
+                            with tqdm(total=n_chunks, desc=desc, unit='batch') as pbar:
+                                for _ in range(min(max_in_flight, n_chunks)):
+                                    try:
+                                        pending.add(executor.submit(fn, next(chunk_iter)))
+                                    except StopIteration:
+                                        break
+                                while pending:
+                                    done, pending = wait(pending, return_when=FIRST_COMPLETED)
+                                    for fut in done:
+                                        result_handler(fut.result())
+                                        pbar.update(1)
+                                    try:
+                                        pending.add(executor.submit(fn, next(chunk_iter)))
+                                    except StopIteration:
+                                        pass
+                                    if pbar.n % max(1, max_workers * 8) == 0:
+                                        gc.collect()
                     else:
-                        for i in tqdm(range(n_ps), desc="   -> Smoothing pixels", unit="pixels"):
-                            _, result = _smooth_pixel(i)
+                        for i in tqdm(range(n_items), desc=desc, unit='pixel'):
+                            result_handler([fn([i])[0]])
+
+                if not os.path.exists(os.path.join(self.current_result, self.patch_dir, 'step3/ph_patch2.mat')):
+                    def _handle_smooth(batch_results):
+                        for i, result in batch_results:
                             ph_patch2[i, :] = result
+
+                    _run_batches(_smooth_pixel_batch, n_ps,
+                                 '   -> Smoothing pixels (batches)', _handle_smooth)
+                    gc.collect()
                     sio.savemat(os.path.join(self.current_result, self.patch_dir, 'step3/ph_patch2.mat'), {'ph_patch2': ph_patch2})
                 else:
                     ph_patch2 = sio.loadmat(os.path.join(self.current_result, self.patch_dir, 'step3/ph_patch2.mat'))['ph_patch2']
@@ -1450,18 +1500,31 @@ class StaMPSStep:
                 bperp_mat = bp['bperp_mat'][self.ix, :]
                 del bp
 
-                for i in tqdm(range(n_ps), desc='   -> Re-estimating PS coherence', unit=' pixels'):
-                    psdph = ph[i, :] * np.conj(ph_patch2[i, :])
-                    if sum(psdph == 0) == 0:
-                        psdph = np.complex128(psdph) / np.abs(np.complex128(psdph))
-                        Kopt, Copt, cohopt, ph_residual = self._ps_topofit(psdph, bperp_mat[i, :], pm['n_trial_wraps'][0][0], False)
-                        K_ps2[i] = Kopt
-                        C_ps2[i] = Copt
-                        coh_ps2[i] = cohopt
-                        ph_res2[i, :] = np.angle(ph_residual)
-                    else:
-                        K_ps2[i] = np.nan
-                        coh_ps2[i] = np.nan
+                def _reestimate_worker_batch(indices):
+                    results = []
+                    for i in indices:
+                        psdph = ph[i, :] * np.conj(ph_patch2[i, :])
+                        if sum(psdph == 0) == 0:
+                            psdph_n = np.complex128(psdph) / np.abs(np.complex128(psdph))
+                            Kopt, Copt, cohopt, ph_residual = self._ps_topofit(
+                                psdph_n, bperp_mat[i, :], pm['n_trial_wraps'][0][0], False
+                            )
+                            results.append((i, Kopt, Copt, cohopt, np.angle(ph_residual)))
+                        else:
+                            results.append((i, np.nan, np.nan, np.nan, None))
+                    return results
+
+                def _handle_reestimate(batch_results):
+                    for i, K_opt, C_opt, coh_opt, ph_res_angle in batch_results:
+                        K_ps2[i] = K_opt
+                        C_ps2[i] = C_opt
+                        coh_ps2[i] = coh_opt
+                        if ph_res_angle is not None:
+                            ph_res2[i, :] = ph_res_angle
+
+                _run_batches(_reestimate_worker_batch, n_ps,
+                             '   -> Re-estimating PS coherence (batches)', _handle_reestimate)
+                gc.collect()
 
             else:
                 sl = sio.loadmat(selectname)
