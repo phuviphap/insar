@@ -1391,7 +1391,7 @@ class StaMPSStep:
                 gausswin_7 = windows.gaussian(7, std=1.2)
                 from scipy.ndimage import convolve1d as _conv1d
 
-                # --- Adaptive batch size: cap at 500 for fast alloc ---
+                # --- Batch size: large enough for FFT parallelism ---
                 try:
                     import psutil as _psutil
                     _avail_gb = _psutil.virtual_memory().available / (1024 ** 3)
@@ -1399,13 +1399,14 @@ class StaMPSStep:
                     _avail_gb = None
                 _bytes_per_pixel = self.n_win * self.n_win * n_ifg * 8
                 if _avail_gb is not None:
-                    _inner_batch = max(50, min(500, int(_avail_gb * 0.05 * 1024**3 / _bytes_per_pixel)))
+                    _inner_batch = max(200, min(2000, int(_avail_gb * 0.1 * 1024**3 / _bytes_per_pixel)))
                 else:
-                    _inner_batch = 200
+                    _inner_batch = 500
                 _win_range = np.arange(self.n_win)
 
                 if not os.path.exists(os.path.join(self.current_result, self.patch_dir, 'step3/ph_patch2.mat')):
                     print(f'   -> Smoothing {n_ps} pixels (batch={_inner_batch}, vectorized FFT)')
+                    _ph_grid_T = np.ascontiguousarray(pm['ph_grid'].transpose(2, 0, 1))
                     for _bs in tqdm(range(0, n_ps, _inner_batch),
                                     desc='   -> Smoothing pixels', unit='batch'):
                         _be = min(_bs + _inner_batch, n_ps)
@@ -1419,40 +1420,38 @@ class StaMPSStep:
 
                         _i_win = _i_base[:, None] + _win_range
                         _j_win = _j_base[:, None] + _win_range
-                        _oob = (_i_win[:, :, None] >= self.n_i) | (_j_win[:, None, :] >= self.n_j)
+                        _oob = (_i_win[None, :, :, None] >= self.n_i) | (_j_win[None, :, None, :] >= self.n_j)
                         _i_c = np.minimum(_i_win, self.n_i - 1)
                         _j_c = np.minimum(_j_win, self.n_j - 1)
-                        _ph_bits = pm['ph_grid'][_i_c[:, :, None], _j_c[:, None, :], :].astype(np.complex64)
+                        _ph_bits = _ph_grid_T[:, _i_c[:, :, None], _j_c[:, None, :]].astype(np.complex64)
                         _ph_bits[_oob] = 0
 
                         _kb = np.arange(_nb)
                         _bsi_c = np.clip(_bsi, 0, self.n_win - 1)
                         _bsj_c = np.clip(_bsj, 0, self.n_win - 1)
-                        _ph_bits[_kb, _bsi_c, _bsj_c, :] = 0
+                        _ph_bits[:, _kb, _bsi_c, _bsj_c] = 0
                         if self.slc_osf > 1:
                             _osf = self.slc_osf - 1
                             for _di in range(-_osf, _osf + 1):
                                 for _dj in range(-_osf, _osf + 1):
-                                    _ph_bits[_kb, np.clip(_bsi_c + _di, 0, self.n_win - 1),
-                                             np.clip(_bsj_c + _dj, 0, self.n_win - 1), :] = 0
+                                    _ph_bits[:, _kb,
+                                             np.clip(_bsi_c + _di, 0, self.n_win - 1),
+                                             np.clip(_bsj_c + _dj, 0, self.n_win - 1)] = 0
 
-                        _ph_fft = fft2(_ph_bits, axes=(1, 2))
+                        _ph_fft = fft2(_ph_bits, axes=(2, 3))
                         _H = np.abs(_ph_fft)
-                        _H = np.fft.fftshift(_H, axes=(1, 2))
-                        _H = _conv1d(_H, gausswin_7, axis=1, mode='constant', cval=0.0)
+                        _H = np.fft.fftshift(_H, axes=(2, 3))
                         _H = _conv1d(_H, gausswin_7, axis=2, mode='constant', cval=0.0)
-                        _H = np.fft.ifftshift(_H, axes=(1, 2))
-                        _meanH = _H.mean(axis=(1, 2), keepdims=True)
-                        _H = np.divide(_H, _meanH, out=np.zeros_like(_H), where=_meanH != 0)
+                        _H = _conv1d(_H, gausswin_7, axis=3, mode='constant', cval=0.0)
+                        _H = np.fft.ifftshift(_H, axes=(2, 3))
+                        _meanH = _H.mean(axis=(2, 3), keepdims=True)
+                        np.divide(_H, _meanH, out=_H, where=_meanH != 0)
                         _G = np.maximum(_H ** self.clap_alpha - 1, 0) * self.clap_beta + self.low_pass
-                        _ph_out = ifft2(_ph_fft * _G, axes=(1, 2))
+                        _ph_out = ifft2(_ph_fft * _G, axes=(2, 3))
 
                         _vm = _valid & (_bsi_c == _bsi) & (_bsj_c == _bsj)
                         _vi = np.where(_vm)[0]
-                        ph_patch2[_bs + _vi, :] = _ph_out[_vi, _bsi_c[_vi], _bsj_c[_vi], :].astype(np.complex64)
-
-                        del _ph_bits, _ph_fft, _H, _G, _ph_out
-                        gc.collect()
+                        ph_patch2[_bs + _vi, :] = _ph_out[:, _vi, _bsi_c[_vi], _bsj_c[_vi]].T.astype(np.complex64)
 
                     sio.savemat(os.path.join(self.current_result, self.patch_dir, 'step3/ph_patch2.mat'), {'ph_patch2': ph_patch2})
                 else:

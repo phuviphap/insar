@@ -1472,7 +1472,7 @@ class StaMPSStep:
                 gausswin_7 = windows.gaussian(7, std=1.2)
                 from scipy.ndimage import convolve1d as _conv1d
 
-                # --- Adaptive batch size: cap at 500 to keep memory small for fast alloc ---
+                # --- Batch size: large enough for FFT parallelism ---
                 try:
                     import psutil as _psutil
                     _avail_gb = _psutil.virtual_memory().available / (1024 ** 3)
@@ -1480,79 +1480,66 @@ class StaMPSStep:
                     _avail_gb = None
                 _bytes_per_pixel = self.n_win * self.n_win * n_ifg * 8  # complex64
                 if _avail_gb is not None:
-                    _inner_batch = max(50, min(500, int(_avail_gb * 0.05 * 1024**3 / _bytes_per_pixel)))
+                    _inner_batch = max(200, min(2000, int(_avail_gb * 0.1 * 1024**3 / _bytes_per_pixel)))
                 else:
-                    _inner_batch = 200
+                    _inner_batch = 500
                 print(f'   -> Smoothing {n_ps} pixels (batch={_inner_batch}, vectorized FFT)')
 
-                # Pre-compute arange for window indexing
                 _win_range = np.arange(self.n_win)
+                # Transpose ph_grid to (n_ifg, n_i, n_j) once → FFT axes become (2,3) = contiguous
+                _ph_grid_T = np.ascontiguousarray(pm['ph_grid'].transpose(2, 0, 1))  # (n_ifg, n_i, n_j)
 
-                # --- Vectorized batch smoothing ---
-                # Window extraction: single fancy-indexing call per batch (no Python loop).
-                # FFT/filter/IFFT: all batch operations, no per-pixel calls.
-                # Mean (not median) for normalization: O(n) vs O(n log n).
                 for _bs in tqdm(range(0, n_ps, _inner_batch),
                                 desc='   -> Smoothing pixels', unit='batch'):
                     _be = min(_bs + _inner_batch, n_ps)
                     _nb = _be - _bs
 
-                    # Window base indices for this batch
-                    _i_base = i_mins[_bs:_be].astype(int)   # (nb,)
-                    _j_base = j_mins[_bs:_be].astype(int)   # (nb,)
-
-                    # Pixel position within window
-                    _bsi = (ps_ij_all[_bs:_be, 0] - _i_base).astype(int)  # (nb,)
-                    _bsj = (ps_ij_all[_bs:_be, 1] - _j_base).astype(int)  # (nb,)
+                    _i_base = i_mins[_bs:_be].astype(int)
+                    _j_base = j_mins[_bs:_be].astype(int)
+                    _bsi = (ps_ij_all[_bs:_be, 0] - _i_base).astype(int)
+                    _bsj = (ps_ij_all[_bs:_be, 1] - _j_base).astype(int)
                     _valid = (_bsi >= 0) & (_bsi < self.n_win) & (_bsj >= 0) & (_bsj < self.n_win)
 
-                    # Build absolute index grids: (nb, n_win)
                     _i_win = _i_base[:, None] + _win_range   # (nb, n_win)
                     _j_win = _j_base[:, None] + _win_range   # (nb, n_win)
-
-                    # Out-of-bounds mask (upper bound only; lower already >= 0)
-                    _oob = (_i_win[:, :, None] >= self.n_i) | (_j_win[:, None, :] >= self.n_j)
-
-                    # Clamp indices and extract all windows in one call: (nb, n_win, n_win, n_ifg)
+                    _oob = (_i_win[None, :, :, None] >= self.n_i) | (_j_win[None, :, None, :] >= self.n_j)
                     _i_c = np.minimum(_i_win, self.n_i - 1)
                     _j_c = np.minimum(_j_win, self.n_j - 1)
-                    _ph_bits = pm['ph_grid'][_i_c[:, :, None], _j_c[:, None, :], :].astype(np.complex64)
-                    _ph_bits[_oob] = 0  # zero-pad out-of-bounds positions
 
-                    # Zero out center pixels (and osf neighborhood) in one vectorized step
+                    # Extract windows: (n_ifg, nb, n_win, n_win) — FFT-friendly layout
+                    _ph_bits = _ph_grid_T[:, _i_c[:, :, None], _j_c[:, None, :]].astype(np.complex64)
+                    _ph_bits[_oob] = 0  # zero-pad OOB (broadcast over n_ifg dim)
+
+                    # Zero out center pixels and osf neighborhood
                     _kb = np.arange(_nb)
                     _bsi_c = np.clip(_bsi, 0, self.n_win - 1)
                     _bsj_c = np.clip(_bsj, 0, self.n_win - 1)
-                    _ph_bits[_kb, _bsi_c, _bsj_c, :] = 0
+                    _ph_bits[:, _kb, _bsi_c, _bsj_c] = 0
                     if self.slc_osf > 1:
                         _osf = self.slc_osf - 1
                         for _di in range(-_osf, _osf + 1):
                             for _dj in range(-_osf, _osf + 1):
-                                _ni = np.clip(_bsi_c + _di, 0, self.n_win - 1)
-                                _nj = np.clip(_bsj_c + _dj, 0, self.n_win - 1)
-                                _ph_bits[_kb, _ni, _nj, :] = 0
+                                _ph_bits[:, _kb,
+                                         np.clip(_bsi_c + _di, 0, self.n_win - 1),
+                                         np.clip(_bsj_c + _dj, 0, self.n_win - 1)] = 0
 
-                    # Batch FFT2 → Gaussian smooth spectrum → filter G → IFFT2
-                    _ph_fft = fft2(_ph_bits, axes=(1, 2))
+                    # Batch FFT2 on axes (2,3): contiguous in memory → cache-friendly
+                    _ph_fft = fft2(_ph_bits, axes=(2, 3))          # (n_ifg, nb, n_win, n_win)
                     _H = np.abs(_ph_fft)
-                    _H = np.fft.fftshift(_H, axes=(1, 2))
-                    _H = _conv1d(_H, gausswin_7, axis=1, mode='constant', cval=0.0)
+                    _H = np.fft.fftshift(_H, axes=(2, 3))
                     _H = _conv1d(_H, gausswin_7, axis=2, mode='constant', cval=0.0)
-                    _H = np.fft.ifftshift(_H, axes=(1, 2))
-
-                    # mean is O(n) vs median O(n log n) — difference negligible for normalization
-                    _meanH = _H.mean(axis=(1, 2), keepdims=True)  # (nb, 1, 1, n_ifg)
-                    _H = np.divide(_H, _meanH, out=np.zeros_like(_H), where=_meanH != 0)
+                    _H = _conv1d(_H, gausswin_7, axis=3, mode='constant', cval=0.0)
+                    _H = np.fft.ifftshift(_H, axes=(2, 3))
+                    _meanH = _H.mean(axis=(2, 3), keepdims=True)   # (n_ifg, nb, 1, 1)
+                    np.divide(_H, _meanH, out=_H, where=_meanH != 0)
                     _G = np.maximum(_H ** self.clap_alpha - 1, 0) * self.clap_beta + self.low_pass
-                    _ph_out = ifft2(_ph_fft * _G, axes=(1, 2))
+                    _ph_out = ifft2(_ph_fft * _G, axes=(2, 3))     # (n_ifg, nb, n_win, n_win)
 
-                    # Store results: vectorized fancy indexing for valid pixels
-                    _vm = _valid & (_bsi_c == _bsi) & (_bsj_c == _bsj)  # exclude clamped invalids
+                    # Store: _ph_out[:, _vi, _bsi_c[_vi], _bsj_c[_vi]] → (n_ifg, n_vi) → transpose
+                    _vm = _valid & (_bsi_c == _bsi) & (_bsj_c == _bsj)
                     _vi = np.where(_vm)[0]
-                    ph_patch2[_bs + _vi, :] = _ph_out[_vi, _bsi_c[_vi], _bsj_c[_vi], :].astype(np.complex64)
-
-                    del _ph_bits, _ph_fft, _H, _G, _ph_out
-                    gc.collect()
+                    ph_patch2[_bs + _vi, :] = _ph_out[:, _vi, _bsi_c[_vi], _bsj_c[_vi]].T.astype(np.complex64)
+                    # No gc.collect() here — Python reuses freed memory automatically within loop
 
                 pm.pop('ph_grid', None)
                 bp = sio.loadmat(bpname)
