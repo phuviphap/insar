@@ -1375,11 +1375,12 @@ class StaMPSStep:
 
                     _i_win = _i_base[:, None] + _win_range
                     _j_win = _j_base[:, None] + _win_range
-                    _oob = (_i_win[None, :, :, None] >= self.n_i) | (_j_win[None, :, None, :] >= self.n_j)
+                    _oob = (_i_win[:, :, None] >= self.n_i) | (_j_win[:, None, :] >= self.n_j)
                     _i_c = np.minimum(_i_win, self.n_i - 1)
                     _j_c = np.minimum(_j_win, self.n_j - 1)
                     _ph_bits = _ph_grid_T[:, _i_c[:, :, None], _j_c[:, None, :]].astype(np.complex64)
-                    _ph_bits[_oob] = 0
+                    if _oob.any():
+                        _ph_bits[:, _oob] = 0
 
                     _kb = np.arange(_nb)
                     _bsi_c = np.clip(_bsi, 0, self.n_win - 1)

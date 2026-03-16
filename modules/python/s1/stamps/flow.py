@@ -732,6 +732,76 @@ class StaMPSStep:
 
         return K0, C0, coh0, phase_residual
 
+    @staticmethod
+    def _ps_topofit_batch(cpxphase_batch, bperp_batch, n_trial_wraps, mini_batch=200):
+        """Vectorized batch version of _ps_topofit - processes multiple pixels simultaneously.
+
+        Args:
+            cpxphase_batch: (n_ps, n_ifg) complex128 - all values assumed non-zero
+            bperp_batch:    (n_ps, n_ifg) float64 perpendicular baseline
+            n_trial_wraps:  number of trial wraps
+            mini_batch:     pixels per inner batch (memory control)
+        Returns:
+            K0_all:          (n_ps,) range error
+            C0_all:          (n_ps,) constant phase offset
+            coh0_all:        (n_ps,) coherence
+            ph_residual_all: (n_ps, n_ifg) complex phase residual
+        """
+        n_ps, n_ifg = cpxphase_batch.shape
+        trial_mult = np.arange(-int(np.ceil(8 * n_trial_wraps)), int(np.ceil(8 * n_trial_wraps)))
+
+        bperp_range = np.max(bperp_batch, axis=1) - np.min(bperp_batch, axis=1)  # (n_ps,)
+        bperp_range = np.where(bperp_range == 0, 1.0, bperp_range)
+
+        K0_all  = np.zeros(n_ps,  dtype=np.float64)
+        C0_all  = np.zeros(n_ps,  dtype=np.float64)
+        coh0_all = np.zeros(n_ps, dtype=np.float64)
+        ph_residual_all = np.zeros_like(cpxphase_batch)
+
+        for bs in range(0, n_ps, mini_batch):
+            be   = min(bs + mini_batch, n_ps)
+            cpx  = cpxphase_batch[bs:be]           # (nb, n_ifg) complex128
+            bperp = bperp_batch[bs:be]             # (nb, n_ifg)
+            brange = bperp_range[bs:be]            # (nb,)
+
+            # trial_phase: (nb, n_ifg)
+            trial_phase = bperp / brange[:, None] * np.pi / 4
+
+            # tpm: (nb, n_ifg, n_trials) — exp(-1j * tp * trial_mult)
+            tpm = np.exp(-1j * trial_phase[:, :, None] * trial_mult[None, None, :])
+            phaser_sum = np.einsum('bi,bit->bt', cpx, tpm)           # (nb, n_trials)
+
+            abs_cpx_sum = np.sum(np.abs(cpx), axis=1, keepdims=True) # (nb, 1)
+            coh_trial   = np.abs(phaser_sum) / np.where(abs_cpx_sum > 0, abs_cpx_sum, 1.0)
+
+            best_ix = np.argmax(coh_trial, axis=1)                   # (nb,)
+            K0 = np.pi / 4 / brange * trial_mult[best_ix]            # (nb,)
+
+            # Linearize: weighted 1-D lstsq (closed form)
+            resphase       = cpx * np.exp(-1j * K0[:, None] * bperp) # (nb, n_ifg)
+            offset_phase   = np.sum(resphase, axis=1)                 # (nb,)
+            resphase_angle = np.angle(resphase * np.conj(offset_phase[:, None]))
+
+            weighting = np.abs(cpx)                                   # (nb, n_ifg)
+            A     = weighting * bperp
+            b_vec = weighting * resphase_angle
+            denom = np.sum(A * A, axis=1)
+            mopt  = np.where(denom > 0, np.sum(A * b_vec, axis=1) / denom, 0.0)
+            K0    = K0 + mopt
+
+            phase_residual    = cpx * np.exp(-1j * K0[:, None] * bperp)
+            mean_phase_res    = np.sum(phase_residual, axis=1)
+            abs_res_sum       = np.sum(np.abs(phase_residual), axis=1)
+            C0  = np.angle(mean_phase_res)
+            coh0 = np.abs(mean_phase_res) / np.where(abs_res_sum > 0, abs_res_sum, 1.0)
+
+            K0_all[bs:be]           = K0
+            C0_all[bs:be]           = C0
+            coh0_all[bs:be]         = coh0
+            ph_residual_all[bs:be]  = phase_residual
+
+        return K0_all, C0_all, coh0_all, ph_residual_all
+
     def _clap_filt(self, ph_grid, alpha=0.5, beta=0.1, n_win=32, n_pad=0, low_pass=None):
         """Apply CLAP filter to phase grid"""
         n_win = int(n_win)
@@ -1468,11 +1538,18 @@ class StaMPSStep:
                 j_maxs = np.minimum(j_mins + self.n_win - 1, self.n_j - 1)
                 j_mins = np.maximum(j_mins - np.maximum(j_maxs - (self.n_j - 1), 0), 0)
 
-                # Pre-compute 1D Gaussian kernel (separable - B = outer(g,g))
+                # Pre-compute 2D Gaussian filter in rfft2 domain (circular convolution, no fftshift needed)
                 gausswin_7 = windows.gaussian(7, std=1.2)
-                from scipy.ndimage import convolve1d as _conv1d
+                _g7 = (gausswin_7 / gausswin_7.sum()).astype(np.float32)
+                _r7 = len(gausswin_7) // 2  # = 3
+                _gauss_kern_2d = np.zeros((self.n_win, self.n_win), dtype=np.float32)
+                _gauss_kern_2d[:_r7+1, :_r7+1] = np.outer(_g7[_r7:], _g7[_r7:])
+                _gauss_kern_2d[:_r7+1, -_r7:]  = np.outer(_g7[_r7:], _g7[:_r7])
+                _gauss_kern_2d[-_r7:,  :_r7+1] = np.outer(_g7[:_r7], _g7[_r7:])
+                _gauss_kern_2d[-_r7:,  -_r7:]  = np.outer(_g7[:_r7], _g7[:_r7])
+                _gauss_freq_2d = np.fft.rfft2(_gauss_kern_2d)  # (n_win, n_win//2+1)
 
-                # --- Batch size: large enough for FFT parallelism ---
+                # --- Batch size: cap at 500 to avoid cache thrashing (>500 → array >200 MB) ---
                 try:
                     import psutil as _psutil
                     _avail_gb = _psutil.virtual_memory().available / (1024 ** 3)
@@ -1480,9 +1557,9 @@ class StaMPSStep:
                     _avail_gb = None
                 _bytes_per_pixel = self.n_win * self.n_win * n_ifg * 8  # complex64
                 if _avail_gb is not None:
-                    _inner_batch = max(200, min(2000, int(_avail_gb * 0.1 * 1024**3 / _bytes_per_pixel)))
+                    _inner_batch = max(100, min(500, int(_avail_gb * 0.05 * 1024**3 / _bytes_per_pixel)))
                 else:
-                    _inner_batch = 500
+                    _inner_batch = 300
                 print(f'   -> Smoothing {n_ps} pixels (batch={_inner_batch}, vectorized FFT)')
 
                 _win_range = np.arange(self.n_win)
@@ -1502,13 +1579,15 @@ class StaMPSStep:
 
                     _i_win = _i_base[:, None] + _win_range   # (nb, n_win)
                     _j_win = _j_base[:, None] + _win_range   # (nb, n_win)
-                    _oob = (_i_win[None, :, :, None] >= self.n_i) | (_j_win[None, :, None, :] >= self.n_j)
+                    # OOB mask: (nb, n_win, n_win) — used as _ph_bits[:, _oob]
+                    _oob = (_i_win[:, :, None] >= self.n_i) | (_j_win[:, None, :] >= self.n_j)
                     _i_c = np.minimum(_i_win, self.n_i - 1)
                     _j_c = np.minimum(_j_win, self.n_j - 1)
 
                     # Extract windows: (n_ifg, nb, n_win, n_win) — FFT-friendly layout
                     _ph_bits = _ph_grid_T[:, _i_c[:, :, None], _j_c[:, None, :]].astype(np.complex64)
-                    _ph_bits[_oob] = 0  # zero-pad OOB (broadcast over n_ifg dim)
+                    if _oob.any():
+                        _ph_bits[:, _oob] = 0  # zero-pad OOB: indexes (n_ifg, M)
 
                     # Zero out center pixels and osf neighborhood
                     _kb = np.arange(_nb)
@@ -1525,11 +1604,11 @@ class StaMPSStep:
 
                     # Batch FFT2 on axes (2,3): contiguous in memory → cache-friendly
                     _ph_fft = fft2(_ph_bits, axes=(2, 3))          # (n_ifg, nb, n_win, n_win)
-                    _H = np.abs(_ph_fft)
-                    _H = np.fft.fftshift(_H, axes=(2, 3))
-                    _H = _conv1d(_H, gausswin_7, axis=2, mode='constant', cval=0.0)
-                    _H = _conv1d(_H, gausswin_7, axis=3, mode='constant', cval=0.0)
-                    _H = np.fft.ifftshift(_H, axes=(2, 3))
+                    _H = np.abs(_ph_fft).astype(np.float32)
+                    # Smooth spectrum via precomputed circular Gaussian (replaces fftshift+convolve1d×2+ifftshift)
+                    _H_rf = np.fft.rfft2(_H, axes=(2, 3))
+                    _H = np.fft.irfft2(_H_rf * _gauss_freq_2d, s=(self.n_win, self.n_win), axes=(2, 3))
+                    np.maximum(_H, 0.0, out=_H)
                     _meanH = _H.mean(axis=(2, 3), keepdims=True)   # (n_ifg, nb, 1, 1)
                     np.divide(_H, _meanH, out=_H, where=_meanH != 0)
                     _G = np.maximum(_H ** self.clap_alpha - 1, 0) * self.clap_beta + self.low_pass
@@ -1547,22 +1626,39 @@ class StaMPSStep:
                 del bp
 
                 _ifg_index_arr = np.array(ifg_index, dtype=int)
-                for _i in tqdm(range(n_ps), desc='   -> Re-estimating PS coherence', unit='pixel'):
-                    _psdph = ph[_i, :] * np.conj(ph_patch2[_i, :])
-                    if np.all(_psdph != 0):
-                        _psdph_n = np.complex128(_psdph) / np.abs(np.complex128(_psdph))
-                        Kopt, Copt, cohopt, ph_residual = self._ps_topofit(
-                            _psdph_n[_ifg_index_arr], bperp_mat[_i, _ifg_index_arr],
-                            pm['n_trial_wraps'][0][0], False
-                        )
-                        K_ps2[_i] = Kopt
-                        C_ps2[_i] = Copt
-                        coh_ps2[_i] = cohopt
-                        ph_res2[_i, _ifg_index_arr] = np.angle(ph_residual)
-                    else:
-                        K_ps2[_i] = np.nan
-                        C_ps2[_i] = np.nan
-                        coh_ps2[_i] = np.nan
+
+                # --- Vectorized batch topofit (replaces per-pixel loop) ---
+                _psdph_batch = ph * np.conj(ph_patch2)                  # (n_ps, n_ifg)
+                _valid_mask  = np.all(_psdph_batch != 0, axis=1)         # (n_ps,)
+                _invalid_idx = np.where(~_valid_mask)[0]
+                _valid_idx   = np.where(_valid_mask)[0]
+
+                K_ps2[_invalid_idx, 0]   = np.nan
+                C_ps2[_invalid_idx, 0]   = np.nan
+                coh_ps2[_invalid_idx, 0] = np.nan
+
+                if len(_valid_idx) > 0:
+                    _abs_b = np.abs(_psdph_batch[_valid_idx].astype(np.complex128))
+                    _cpx_n = _psdph_batch[_valid_idx].astype(np.complex128) / np.where(_abs_b > 0, _abs_b, 1.0)
+                    _cpx_sel   = _cpx_n[:, _ifg_index_arr]
+                    _bperp_sel = bperp_mat[_valid_idx][:, _ifg_index_arr].astype(np.float64)
+
+                    _n_trials = int(np.ceil(8 * pm['n_trial_wraps'][0][0])) * 2
+                    try:
+                        import psutil as _psu
+                        _avail_gb = _psu.virtual_memory().available / (1024 ** 3)
+                    except Exception:
+                        _avail_gb = 4.0
+                    _topofit_batch = max(50, min(500, int(_avail_gb * 0.15 * 1024**3 / max(len(_ifg_index_arr) * _n_trials * 16, 1))))
+                    print(f'   -> Re-estimating coherence: {len(_valid_idx)} pixels (batch={_topofit_batch})')
+
+                    K0_b, C0_b, coh0_b, phres_b = self._ps_topofit_batch(
+                        _cpx_sel, _bperp_sel, pm['n_trial_wraps'][0][0], mini_batch=_topofit_batch
+                    )
+                    K_ps2[_valid_idx, 0]   = K0_b
+                    C_ps2[_valid_idx, 0]   = C0_b
+                    coh_ps2[_valid_idx, 0] = coh0_b
+                    ph_res2[np.ix_(_valid_idx, _ifg_index_arr)] = np.angle(phres_b)
 
             else:
                 sl = sio.loadmat(selectname)
