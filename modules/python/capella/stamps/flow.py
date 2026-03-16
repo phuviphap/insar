@@ -1343,140 +1343,90 @@ class StaMPSStep:
                 j_maxs = np.minimum(j_mins + self.n_win - 1, self.n_j - 1)
                 j_mins = np.maximum(j_mins - np.maximum(j_maxs - (self.n_j - 1), 0), 0)
 
-                # Parallel processing function
-                def _smooth_pixel(i):
-                    ps_ij = ps_ij_all[i, :]
-                    i_min = int(i_mins[i])
-                    i_max = int(i_maxs[i])
-                    j_min = int(j_mins[i])
-                    j_max = int(j_maxs[i])
+                # Pre-compute 1D Gaussian kernel (separable)
+                gausswin_7 = windows.gaussian(7, std=1.2)
+                from scipy.ndimage import convolve1d as _conv1d
 
-                    ph_bit = pm['ph_grid'][i_min:i_max+1, j_min:j_max+1, :].copy()
-                    ps_bit_i = ps_ij[0] - i_min
-                    ps_bit_j = ps_ij[1] - j_min
-
-                    if 0 <= ps_bit_i < ph_bit.shape[0] and 0 <= ps_bit_j < ph_bit.shape[1]:
-                        ph_bit[int(ps_bit_i), int(ps_bit_j), :] = 0
-
-                        ix_i = np.arange(ps_bit_i - (self.slc_osf - 1), ps_bit_i + (self.slc_osf - 1) + 1)
-                        ix_j = np.arange(ps_bit_j - (self.slc_osf - 1), ps_bit_j + (self.slc_osf - 1) + 1)
-                        ix_i = ix_i[(ix_i >= 0) & (ix_i < ph_bit.shape[0])]
-                        ix_j = ix_j[(ix_j >= 0) & (ix_j < ph_bit.shape[1])]
-
-                        if len(ix_i) > 0 and len(ix_j) > 0:
-                            # Zero out all combinations of ix_i and ix_j (rectangular region)
-                            ix_i_int = ix_i.astype(int)
-                            ix_j_int = ix_j.astype(int)
-                            # Use meshgrid for efficient broadcasting
-                            ii_grid, jj_grid = np.meshgrid(ix_i_int, ix_j_int, indexing='ij')
-                            ph_bit[ii_grid, jj_grid, :] = 0
-
-                        ph_filt = np.zeros((ph_bit.shape[0], ph_bit.shape[1], n_ifg), dtype=complex)
-                        for i_ifg in range(n_ifg):
-                            ph_filt[:, :, i_ifg] = self._clap_filt_patch(
-                                ph_bit[:, :, i_ifg], self.clap_alpha, self.clap_beta, self.low_pass
-                            )
-
-                        return i, ph_filt[int(ps_bit_i), int(ps_bit_j), :]
-                    else:
-                        return i, np.zeros(n_ifg, dtype=np.complex64)
-
-                # --- Memory-aware worker count ---
-                max_workers = self.clap_parallel_workers
-                if not max_workers or max_workers < 1:
-                    max_workers = os.cpu_count() or 1
-                max_workers = min(int(max_workers), n_ps)
-
+                # --- Adaptive batch size based on available RAM ---
                 try:
                     import psutil as _psutil
                     _avail_gb = _psutil.virtual_memory().available / (1024 ** 3)
                 except Exception:
                     _avail_gb = None
-
+                _bytes_per_pixel = self.n_win * self.n_win * n_ifg * 8
                 if _avail_gb is not None:
-                    _win_bytes = self.n_win * self.n_win * n_ifg * 8
-                    _batch_pixels = max(10, n_ps // max(1, max_workers * 4))
-                    _batch_gb = (_win_bytes * _batch_pixels) / (1024 ** 3)
-                    if _batch_gb > 0:
-                        _mem_safe_workers = max(1, int((_avail_gb * 0.55) / _batch_gb))
-                        if max_workers > _mem_safe_workers:
-                            print(f'   -> Memory limit ({_avail_gb:.1f} GB avail): reducing workers {max_workers} → {_mem_safe_workers}')
-                            max_workers = _mem_safe_workers
+                    _inner_batch = max(50, min(2000, int(_avail_gb * 0.4 * 1024**3 / _bytes_per_pixel)))
+                else:
+                    _inner_batch = 200
+                print(f'   -> Smoothing {n_ps} pixels (batch={_inner_batch}, vectorized FFT)')
 
-                # Wrap per-pixel function into batches for bounded execution
-                def _smooth_pixel_batch(indices):
-                    return [_smooth_pixel(i) for i in indices]
+                for _bs in tqdm(range(0, n_ps, _inner_batch),
+                                desc='   -> Smoothing pixels', unit='batch'):
+                    _idx = list(range(_bs, min(_bs + _inner_batch, n_ps)))
+                    _nb = len(_idx)
 
-                def _run_batches(fn, n_items, desc, result_handler):
-                    """Bounded pipeline: at most max_workers*2 futures in-flight."""
-                    chunk_size = max(10, min(500, n_items // max(1, max_workers * 4)))
-                    all_chunks = [list(range(n_items))[k: k + chunk_size]
-                                  for k in range(0, n_items, chunk_size)]
-                    n_chunks = len(all_chunks)
-                    if max_workers > 1 and n_items > 1:
-                        max_in_flight = max_workers * 2
-                        chunk_iter = iter(all_chunks)
-                        pending = set()
-                        with ThreadPoolExecutor(max_workers=max_workers) as executor:
-                            with tqdm(total=n_chunks, desc=desc, unit='batch') as pbar:
-                                for _ in range(min(max_in_flight, n_chunks)):
-                                    try:
-                                        pending.add(executor.submit(fn, next(chunk_iter)))
-                                    except StopIteration:
-                                        break
-                                while pending:
-                                    done, pending = wait(pending, return_when=FIRST_COMPLETED)
-                                    for fut in done:
-                                        result_handler(fut.result())
-                                        pbar.update(1)
-                                    try:
-                                        pending.add(executor.submit(fn, next(chunk_iter)))
-                                    except StopIteration:
-                                        pass
-                                    if pbar.n % max(1, max_workers * 8) == 0:
-                                        gc.collect()
-                    else:
-                        for i in tqdm(range(n_items), desc=desc, unit='pixel'):
-                            result_handler([fn([i])[0]])
+                    _ph_bits = np.zeros((_nb, self.n_win, self.n_win, n_ifg), dtype=np.complex64)
+                    _bsi = np.zeros(_nb, dtype=int)
+                    _bsj = np.zeros(_nb, dtype=int)
+                    _valid = np.ones(_nb, dtype=bool)
 
-                def _handle_smooth(batch_results):
-                    for i, result in batch_results:
-                        ph_patch2[i, :] = result
+                    for _k, _i in enumerate(_idx):
+                        _im = int(i_mins[_i]); _iM = int(i_maxs[_i])
+                        _jm = int(j_mins[_i]); _jM = int(j_maxs[_i])
+                        _ps_ij = ps_ij_all[_i]
+                        _bi = int(_ps_ij[0] - _im); _bj = int(_ps_ij[1] - _jm)
 
-                _run_batches(_smooth_pixel_batch, n_ps,
-                             '   -> Smoothing pixels (batches)', _handle_smooth)
-                gc.collect()
+                        if 0 <= _bi < self.n_win and 0 <= _bj < self.n_win:
+                            _pb = pm['ph_grid'][_im:_iM+1, _jm:_jM+1, :].copy()
+                            _pb[_bi, _bj, :] = 0
+                            if self.slc_osf > 1:
+                                _xi = np.arange(_bi - (self.slc_osf-1), _bi + self.slc_osf)
+                                _xj = np.arange(_bj - (self.slc_osf-1), _bj + self.slc_osf)
+                                _xi = _xi[(_xi >= 0) & (_xi < self.n_win)]
+                                _xj = _xj[(_xj >= 0) & (_xj < self.n_win)]
+                                if len(_xi) > 0 and len(_xj) > 0:
+                                    _ii, _jj = np.meshgrid(_xi.astype(int), _xj.astype(int), indexing='ij')
+                                    _pb[_ii, _jj, :] = 0
+                            _ph_bits[_k] = _pb
+                            _bsi[_k] = _bi; _bsj[_k] = _bj
+                        else:
+                            _valid[_k] = False
+
+                    _ph_fft = fft2(_ph_bits, axes=(1, 2))
+                    _H = np.abs(_ph_fft)
+                    _H = np.fft.fftshift(_H, axes=(1, 2))
+                    _H = _conv1d(_H, gausswin_7, axis=1, mode='constant', cval=0.0)
+                    _H = _conv1d(_H, gausswin_7, axis=2, mode='constant', cval=0.0)
+                    _H = np.fft.ifftshift(_H, axes=(1, 2))
+                    _meanH = np.median(_H, axis=(1, 2), keepdims=True)
+                    _H = np.divide(_H, _meanH, out=np.zeros_like(_H), where=_meanH != 0)
+                    _G = np.maximum(_H ** self.clap_alpha - 1, 0) * self.clap_beta + self.low_pass
+                    _ph_out = ifft2(_ph_fft * _G, axes=(1, 2))
+                    for _k in np.where(_valid)[0]:
+                        ph_patch2[_idx[_k], :] = _ph_out[_k, _bsi[_k], _bsj[_k], :].astype(np.complex64)
+
+                    del _ph_bits, _ph_fft, _H, _G, _ph_out
+                    gc.collect()
 
                 pm.pop('ph_grid', None)
                 bp = sio.loadmat(bpname)
                 bperp_mat = bp['bperp_mat'][self.ix, :]
                 del bp
 
-                def _reestimate_worker_batch(indices):
-                    results = []
-                    for i in indices:
-                        psdph = ph[i, :] * np.conj(ph_patch2[i, :])
-                        if sum(psdph == 0) == 0:
-                            psdph_n = np.complex128(psdph) / np.abs(np.complex128(psdph))
-                            Kopt, Copt, cohopt, ph_residual = self._ps_topofit(
-                                psdph_n, bperp_mat[i, :], pm['n_trial_wraps'][0][0], False
-                            )
-                            results.append((i, Kopt, Copt, cohopt, np.angle(ph_residual)))
-                        else:
-                            results.append((i, np.nan, np.nan, np.nan, None))
-                    return results
-
-                def _handle_reestimate(batch_results):
-                    for i, K_opt, C_opt, coh_opt, ph_res_angle in batch_results:
-                        K_ps2[i] = K_opt
-                        C_ps2[i] = C_opt
-                        coh_ps2[i] = coh_opt
-                        if ph_res_angle is not None:
-                            ph_res2[i, :] = ph_res_angle
-
-                _run_batches(_reestimate_worker_batch, n_ps,
-                             '   -> Re-estimating PS coherence (batches)', _handle_reestimate)
-                gc.collect()
+                for _i in tqdm(range(n_ps), desc='   -> Re-estimating PS coherence', unit='pixel'):
+                    _psdph = ph[_i, :] * np.conj(ph_patch2[_i, :])
+                    if sum(_psdph == 0) == 0:
+                        _psdph_n = np.complex128(_psdph) / np.abs(np.complex128(_psdph))
+                        Kopt, Copt, cohopt, ph_residual = self._ps_topofit(
+                            _psdph_n, bperp_mat[_i, :], pm['n_trial_wraps'][0][0], False
+                        )
+                        K_ps2[_i] = Kopt
+                        C_ps2[_i] = Copt
+                        coh_ps2[_i] = cohopt
+                        ph_res2[_i, :] = np.angle(ph_residual)
+                    else:
+                        K_ps2[_i] = np.nan
+                        coh_ps2[_i] = np.nan
 
             else:
                 sl = sio.loadmat(selectname)
