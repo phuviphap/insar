@@ -1570,8 +1570,11 @@ class StaMPSStep:
                     if _bsi < 0 or _bsi >= _nw or _bsj < 0 or _bsj >= _nw:
                         continue
 
-                    # Contiguous slice (n_win, n_win, n_ifg) — no fancy indexing
-                    _win = _ph_grid[_ib:_ib+_nw, _jb:_jb+_nw, :].astype(np.complex64)
+                    # Contiguous slice with zero-padding for edge pixels (n_win, n_win, n_ifg)
+                    _ie  = min(_ib + _nw, self.n_i)
+                    _je  = min(_jb + _nw, self.n_j)
+                    _win = np.zeros((_nw, _nw, n_ifg), dtype=np.complex64)
+                    _win[:_ie-_ib, :_je-_jb, :] = _ph_grid[_ib:_ie, _jb:_je, :]
 
                     # Zero center pixel (and osf neighborhood)
                     _win[_bsi, _bsj, :] = 0
