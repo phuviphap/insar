@@ -1505,8 +1505,14 @@ class StaMPSStep:
                         _ps_ij = ps_ij_all[_i]
                         _bi = int(_ps_ij[0] - _im); _bj = int(_ps_ij[1] - _jm)
 
-                        if 0 <= _bi < self.n_win and 0 <= _bj < self.n_win:
+                        if 0 <= _bi < (_iM - _im + 1) and 0 <= _bj < (_jM - _jm + 1):
                             _pb = pm['ph_grid'][_im:_iM+1, _jm:_jM+1, :].copy()
+                            # Pad to n_win × n_win when near grid boundary
+                            _ph, _pw = _pb.shape[:2]
+                            if _ph != self.n_win or _pw != self.n_win:
+                                _pb_full = np.zeros((self.n_win, self.n_win, n_ifg), dtype=np.complex64)
+                                _pb_full[:_ph, :_pw, :] = _pb
+                                _pb = _pb_full
                             _pb[_bi, _bj, :] = 0
                             if self.slc_osf > 1:
                                 _xi = np.arange(_bi - (self.slc_osf-1), _bi + self.slc_osf)
