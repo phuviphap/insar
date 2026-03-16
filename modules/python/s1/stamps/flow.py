@@ -1136,9 +1136,9 @@ class StaMPSStep:
             if est_gamma_parm < 2:
                 step_number = 2
                 for i in tqdm(range(n_ps), desc='      -> Estimating topo error', unit=' pixels'):
-                    psdph = ph[i, :] * np.conj(self.ph_patch[i, :])
-                    if np.sum(psdph == 0) == 0:
-                        Kopt, Copt, cohopt, ph_residual = self._ps_topofit(psdph, bp['bperp_mat'][i, :].reshape(-1, 1), n_trial_wraps, False)
+                    ph_patch2 = ph[i, :] * np.conj(self.ph_patch[i, :])
+                    if np.sum(ph_patch2 == 0) == 0:
+                        Kopt, Copt, cohopt, ph_residual = self._ps_topofit(ph_patch2, bp['bperp_mat'][i, :].reshape(-1, 1), n_trial_wraps, False)
                         K_ps[i] = Kopt
                         C_ps[i] = Copt
                         coh_ps[i] = cohopt
@@ -1608,8 +1608,8 @@ class StaMPSStep:
                 _ifg_index_arr = np.array(ifg_index, dtype=int)
 
                 # --- Vectorized batch topofit (replaces per-pixel loop) ---
-                _psdph_batch = ph * np.conj(ph_patch2)                  # (n_ps, n_ifg)
-                _valid_mask  = np.all(_psdph_batch != 0, axis=1)         # (n_ps,)
+                _ph_patch2_batch = ph * np.conj(ph_patch2)                  # (n_ps, n_ifg)
+                _valid_mask  = np.all(_ph_patch2_batch != 0, axis=1)         # (n_ps,)
                 _invalid_idx = np.where(~_valid_mask)[0]
                 _valid_idx   = np.where(_valid_mask)[0]
 
@@ -1618,8 +1618,8 @@ class StaMPSStep:
                 coh_ps2[_invalid_idx, 0] = np.nan
 
                 if len(_valid_idx) > 0:
-                    _abs_b = np.abs(_psdph_batch[_valid_idx].astype(np.complex128))
-                    _cpx_n = _psdph_batch[_valid_idx].astype(np.complex128) / np.where(_abs_b > 0, _abs_b, 1.0)
+                    _abs_b = np.abs(_ph_patch2_batch[_valid_idx].astype(np.complex128))
+                    _cpx_n = _ph_patch2_batch[_valid_idx].astype(np.complex128) / np.where(_abs_b > 0, _abs_b, 1.0)
                     _cpx_sel   = _cpx_n[:, _ifg_index_arr]
                     _bperp_sel = bperp_mat[_valid_idx][:, _ifg_index_arr].astype(np.float64)
 
@@ -1748,10 +1748,10 @@ class StaMPSStep:
                 plt.subplot(n_rows, n_cols, i+1)
                 
                 # Get valid data points (non-zero/non-nan values)
-                valid_idx = ~np.isnan(psdph[:,i]) & (psdph[:,i] != 0)
+                valid_idx = ~np.isnan(ph_patch2[:,i]) & (ph_patch2[:,i] != 0)
                 
                 plt.scatter(lonlat[ix[valid_idx],0], lonlat[ix[valid_idx],1], 
-                        c=np.angle(psdph[valid_idx,i]),
+                        c=np.angle(ph_patch2[valid_idx,i]),
                         cmap='hsv', vmin=-np.pi, vmax=np.pi, s=10)
                 plt.colorbar(label='Phase (rad)')
                 plt.xlabel('Longitude')
@@ -6099,7 +6099,7 @@ class StaMPSStep:
     def _link_components_2d(phase, min_size=100, gap=None, link_size=5, link_count=30, debug=False):
         try:
             from scipy.spatial.distance import cdist
-            from ortools.sat.python import cp_model
+            from ortools.sat.python import cp_model # type: ignore
             from scipy import ndimage
         except ImportError:
             if debug: print("Warning: scipy or ortools not found. Skipping component linking.")
