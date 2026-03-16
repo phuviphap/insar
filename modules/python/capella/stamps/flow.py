@@ -1347,7 +1347,7 @@ class StaMPSStep:
                 gausswin_7 = windows.gaussian(7, std=1.2)
                 from scipy.ndimage import convolve1d as _conv1d
 
-                # --- Adaptive batch size based on available RAM ---
+                # --- Adaptive batch size: cap at 500 for fast alloc ---
                 try:
                     import psutil as _psutil
                     _avail_gb = _psutil.virtual_memory().available / (1024 ** 3)
@@ -1355,48 +1355,41 @@ class StaMPSStep:
                     _avail_gb = None
                 _bytes_per_pixel = self.n_win * self.n_win * n_ifg * 8
                 if _avail_gb is not None:
-                    _inner_batch = max(50, min(2000, int(_avail_gb * 0.4 * 1024**3 / _bytes_per_pixel)))
+                    _inner_batch = max(50, min(500, int(_avail_gb * 0.05 * 1024**3 / _bytes_per_pixel)))
                 else:
                     _inner_batch = 200
+                _win_range = np.arange(self.n_win)
                 print(f'   -> Smoothing {n_ps} pixels (batch={_inner_batch}, vectorized FFT)')
 
                 for _bs in tqdm(range(0, n_ps, _inner_batch),
                                 desc='   -> Smoothing pixels', unit='batch'):
-                    _idx = list(range(_bs, min(_bs + _inner_batch, n_ps)))
-                    _nb = len(_idx)
+                    _be = min(_bs + _inner_batch, n_ps)
+                    _nb = _be - _bs
 
-                    _ph_bits = np.zeros((_nb, self.n_win, self.n_win, n_ifg), dtype=np.complex64)
-                    _bsi = np.zeros(_nb, dtype=int)
-                    _bsj = np.zeros(_nb, dtype=int)
-                    _valid = np.ones(_nb, dtype=bool)
+                    _i_base = i_mins[_bs:_be].astype(int)
+                    _j_base = j_mins[_bs:_be].astype(int)
+                    _bsi = (ps_ij_all[_bs:_be, 0] - _i_base).astype(int)
+                    _bsj = (ps_ij_all[_bs:_be, 1] - _j_base).astype(int)
+                    _valid = (_bsi >= 0) & (_bsi < self.n_win) & (_bsj >= 0) & (_bsj < self.n_win)
 
-                    for _k, _i in enumerate(_idx):
-                        _im = int(i_mins[_i]); _iM = int(i_maxs[_i])
-                        _jm = int(j_mins[_i]); _jM = int(j_maxs[_i])
-                        _ps_ij = ps_ij_all[_i]
-                        _bi = int(_ps_ij[0] - _im); _bj = int(_ps_ij[1] - _jm)
+                    _i_win = _i_base[:, None] + _win_range
+                    _j_win = _j_base[:, None] + _win_range
+                    _oob = (_i_win[:, :, None] >= self.n_i) | (_j_win[:, None, :] >= self.n_j)
+                    _i_c = np.minimum(_i_win, self.n_i - 1)
+                    _j_c = np.minimum(_j_win, self.n_j - 1)
+                    _ph_bits = pm['ph_grid'][_i_c[:, :, None], _j_c[:, None, :], :].astype(np.complex64)
+                    _ph_bits[_oob] = 0
 
-                        if 0 <= _bi < (_iM - _im + 1) and 0 <= _bj < (_jM - _jm + 1):
-                            _pb = pm['ph_grid'][_im:_iM+1, _jm:_jM+1, :].copy()
-                            # Pad to n_win × n_win when near grid boundary
-                            _ph, _pw = _pb.shape[:2]
-                            if _ph != self.n_win or _pw != self.n_win:
-                                _pb_full = np.zeros((self.n_win, self.n_win, n_ifg), dtype=np.complex64)
-                                _pb_full[:_ph, :_pw, :] = _pb
-                                _pb = _pb_full
-                            _pb[_bi, _bj, :] = 0
-                            if self.slc_osf > 1:
-                                _xi = np.arange(_bi - (self.slc_osf-1), _bi + self.slc_osf)
-                                _xj = np.arange(_bj - (self.slc_osf-1), _bj + self.slc_osf)
-                                _xi = _xi[(_xi >= 0) & (_xi < self.n_win)]
-                                _xj = _xj[(_xj >= 0) & (_xj < self.n_win)]
-                                if len(_xi) > 0 and len(_xj) > 0:
-                                    _ii, _jj = np.meshgrid(_xi.astype(int), _xj.astype(int), indexing='ij')
-                                    _pb[_ii, _jj, :] = 0
-                            _ph_bits[_k] = _pb
-                            _bsi[_k] = _bi; _bsj[_k] = _bj
-                        else:
-                            _valid[_k] = False
+                    _kb = np.arange(_nb)
+                    _bsi_c = np.clip(_bsi, 0, self.n_win - 1)
+                    _bsj_c = np.clip(_bsj, 0, self.n_win - 1)
+                    _ph_bits[_kb, _bsi_c, _bsj_c, :] = 0
+                    if self.slc_osf > 1:
+                        _osf = self.slc_osf - 1
+                        for _di in range(-_osf, _osf + 1):
+                            for _dj in range(-_osf, _osf + 1):
+                                _ph_bits[_kb, np.clip(_bsi_c + _di, 0, self.n_win - 1),
+                                         np.clip(_bsj_c + _dj, 0, self.n_win - 1), :] = 0
 
                     _ph_fft = fft2(_ph_bits, axes=(1, 2))
                     _H = np.abs(_ph_fft)
@@ -1404,12 +1397,14 @@ class StaMPSStep:
                     _H = _conv1d(_H, gausswin_7, axis=1, mode='constant', cval=0.0)
                     _H = _conv1d(_H, gausswin_7, axis=2, mode='constant', cval=0.0)
                     _H = np.fft.ifftshift(_H, axes=(1, 2))
-                    _meanH = np.median(_H, axis=(1, 2), keepdims=True)
+                    _meanH = _H.mean(axis=(1, 2), keepdims=True)
                     _H = np.divide(_H, _meanH, out=np.zeros_like(_H), where=_meanH != 0)
                     _G = np.maximum(_H ** self.clap_alpha - 1, 0) * self.clap_beta + self.low_pass
                     _ph_out = ifft2(_ph_fft * _G, axes=(1, 2))
-                    for _k in np.where(_valid)[0]:
-                        ph_patch2[_idx[_k], :] = _ph_out[_k, _bsi[_k], _bsj[_k], :].astype(np.complex64)
+
+                    _vm = _valid & (_bsi_c == _bsi) & (_bsj_c == _bsj)
+                    _vi = np.where(_vm)[0]
+                    ph_patch2[_bs + _vi, :] = _ph_out[_vi, _bsi_c[_vi], _bsj_c[_vi], :].astype(np.complex64)
 
                     del _ph_bits, _ph_fft, _H, _G, _ph_out
                     gc.collect()
