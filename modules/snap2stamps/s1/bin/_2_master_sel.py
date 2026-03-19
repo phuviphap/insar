@@ -1243,8 +1243,9 @@ class MasterSelect:
                     master_in = "r" if selected_master in self.raw_files else "s" if selected_master in self.slave_files else "m"
             else:
                 master_in = "m"
-            old_master = self.master_files[0] if self.master_files else self.config["project_definition"]["master"].split("/")[-1] if "/" in self.config["project_definition"]["master"] else self.config["project_definition"]["master"].split("\\")[-1]
-                
+            _cfg_master = self.config["project_definition"].get("master", "")
+            old_master = self.master_files[0] if self.master_files else (_cfg_master.split("/")[-1] if "/" in _cfg_master else _cfg_master.split("\\")[-1]) if _cfg_master else ""
+
             # Determine master folder - use date if it's a date string, otherwise extract from filename
             if len(selected_master) == 8 and selected_master.isdigit():
                 master_folder = os.path.join(self.config["project_definition"]["master_folder"], selected_master)
@@ -1332,8 +1333,9 @@ class MasterSelect:
                     master_in = "r" if selected_master in self.raw_files else "s" if selected_master in self.slave_files else "m"
             else:
                 master_in = "m"
-            old_master = self.master_files[0] if self.master_files else self.config["project_definition"]["master"].split("/")[-1] if "/" in self.config["project_definition"]["master"] else self.config["project_definition"]["master"].split("\\")[-1]
-            
+            _cfg_master = self.config["project_definition"].get("master", "")
+            old_master = self.master_files[0] if self.master_files else (_cfg_master.split("/")[-1] if "/" in _cfg_master else _cfg_master.split("\\")[-1]) if _cfg_master else ""
+
             # Check current master data completeness if not resetting
             if not self.reset_master and self.master_files:
                 current_master_date = self.master_files[0]
