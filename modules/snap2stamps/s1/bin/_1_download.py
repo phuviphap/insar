@@ -67,19 +67,27 @@ class Download:
         
         # Get base data folder path
         data_folder = self.config["project_definition"]["data_folder"]
-        
+
         # Create direction-specific folders following snap2stamps.py structure:
         # data/master/DESCENDING, data/master/ASCENDING, data/slaves/DESCENDING, data/slaves/ASCENDING
         self.master_desc_folder = os.path.join(data_folder, "master", "DESCENDING")
         self.master_asc_folder = os.path.join(data_folder, "master", "ASCENDING")
         self.slaves_desc_folder = os.path.join(data_folder, "slaves", "DESCENDING")
         self.slaves_asc_folder = os.path.join(data_folder, "slaves", "ASCENDING")
-        
+
         # Create all direction-specific folders
         os.makedirs(self.config["project_definition"]["data_folder"], exist_ok=True)
-        for folder in [self.master_desc_folder, self.master_asc_folder, 
+        for folder in [self.master_desc_folder, self.master_asc_folder,
                        self.slaves_desc_folder, self.slaves_asc_folder]:
             os.makedirs(folder, exist_ok=True)
+
+        # Setup ImageryDB if imagery root_folder is configured in imagery section
+        self.imagery_root = self.config.get('imagery', {}).get('root_folder', '').strip()
+        self.frame = self.config.get('search_parameters', {}).get('frame')
+        self.idb = None
+        if self.imagery_root:
+            from modules.utils.imagery_db import ImageryDB
+            self.idb = ImageryDB(self.imagery_root, project_name=project_name)
         
         # Initialize monthly data from existing processed data (after folders are set up)
         self._initialize_monthly_data()
@@ -120,7 +128,20 @@ class Download:
         else:
             # Default to DESC if direction is unclear
             return self.master_desc_folder, self.slaves_desc_folder
-    
+
+    def _get_download_folder(self, direction: str, date_str: str) -> str:
+        """Return the folder where a product should be downloaded.
+
+        When imagery_root is configured the canonical ImageryDB path is used so
+        that the splitting step can find the raw ZIPs in the archive directly.
+        Falls back to the standard data/slaves/DIRECTION/DATE/ structure.
+        """
+        if self.idb:
+            paths = self.idb.build_paths(self.project_name, direction, self.frame, None, date_str)
+            return paths['base_dir']
+        _, slaves_folder = self._get_direction_folders(direction)
+        return os.path.join(slaves_folder, date_str)
+
     def _initialize_monthly_data(self):
         """Initialize monthly data tracking from existing processed data, organized by direction."""
         # Get list of already processed images from all direction-specific folders
@@ -147,6 +168,19 @@ class Download:
                             self.monthly_data[month_key] = {'processed': [], 'incomplete': []}
                         if date not in self.monthly_data[month_key]['processed']:
                             self.monthly_data[month_key]['processed'].append(date)
+
+        # Also scan imagery_root so already-archived data is not re-downloaded
+        if self.imagery_root and os.path.exists(self.imagery_root):
+            for root, dirs, files in os.walk(self.imagery_root):
+                for f in files:
+                    if f.endswith('.zip') or f.endswith('.dim'):
+                        date = self._extract_date_from_name(f) or self._extract_date_from_name(root)
+                        if date:
+                            month_key = date[0:6]
+                            if month_key not in self.monthly_data:
+                                self.monthly_data[month_key] = {'processed': [], 'incomplete': []}
+                            if date not in self.monthly_data[month_key]['processed']:
+                                self.monthly_data[month_key]['processed'].append(date)
 
     def _extract_date_from_name(self, name):
         """Extract date from folder or file name. Returns None if no valid date found."""
@@ -456,11 +490,8 @@ class Download:
                 # Try to infer from fileID or use default
                 product_direction = "DESCENDING"  # Default fallback
             
-            # Get direction-specific folders
-            _, slaves_folder = self._get_direction_folders(product_direction)
-            
-            # Create slave folder for this date (master will be moved later by _2_master_sel.py)
-            slave_folder = os.path.join(slaves_folder, date_str)
+            # Determine download folder: imagery_root canonical path or data/slaves fallback
+            slave_folder = self._get_download_folder(product_direction, date_str)
             os.makedirs(slave_folder, exist_ok=True)
             
             file_path = os.path.join(slave_folder, file_name)
@@ -842,9 +873,8 @@ class Download:
                 if not product_direction:
                     product_direction = "DESCENDING"  # Default fallback
                 
-                # Get direction-specific slaves folder
-                _, slaves_folder = self._get_direction_folders(product_direction)
-                file_path = os.path.join(slaves_folder, date_str, file_name)
+                # Resolve file path: imagery_root canonical path or data/slaves fallback
+                file_path = os.path.join(self._get_download_folder(product_direction, date_str), file_name)
                 if os.path.exists(file_path):
                     is_complete, verification_msg = self._verify_download_completeness(file_path, expected_size)
                     if is_complete:

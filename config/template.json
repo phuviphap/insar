@@ -27,6 +27,9 @@
     "OOBJ": "normal",
     "NROVERS": 2,
     "ENGINE": "PYTHON",
+    "imagery": {
+        "root_folder": ""
+    },
     "tomo_phase_linking_method": "pta",
     "tomo_shp_test": "ad",
     "gamma_change_convergence": 0.005,
