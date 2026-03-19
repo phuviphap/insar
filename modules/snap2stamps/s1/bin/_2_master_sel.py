@@ -1260,7 +1260,8 @@ class MasterSelect:
                             master_folder + f"/{selected_master[17:25] if master_in=='r' else selected_master}_M.dim"
 
             # Move master file
-            if master_folder == os.path.split(self.config["project_definition"]["master"])[0].split("/")[-1]:
+            _cfg_master = self.config["project_definition"].get("master", "")
+            if _cfg_master and master_folder == os.path.split(_cfg_master)[0].split("/")[-1]:
                 print("-> No MASTER date changes. Skipping reselecting...\n")
                 sys.exit(0)
             # Check if master is already in master folder
@@ -1379,7 +1380,8 @@ class MasterSelect:
                                 master_folder + f"/{selected_master[17:25]}_M.dim"
 
                 # Move master file
-                if master_folder == os.path.split(self.config["project_definition"]["master"])[0].split("/")[-1]:
+                _cfg_master = self.config["project_definition"].get("master", "")
+                if _cfg_master and master_folder == os.path.split(_cfg_master)[0].split("/")[-1]:
                     print("-> No MASTER date changes. Skipping reselecting...\n")
                     sys.exit(0)
                 
