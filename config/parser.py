@@ -153,7 +153,11 @@ class ConfigParser:
                             download_range_from_json = dr
 
                     # Get optional imagery_root (base archive path) from in.json
-                    imagery_root_from_json = in_config.get('imagery_root')
+                    # Support both top-level 'imagery_root' and nested 'imagery.root_folder'
+                    imagery_root_from_json = (
+                        in_config.get('imagery_root')
+                        or in_config.get('imagery', {}).get('root_folder')
+                    )
             except (FileNotFoundError, json.JSONDecodeError, KeyError):
                 pass
         
