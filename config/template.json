@@ -1,4 +1,5 @@
 {
+    "ITYPE": 1,
     "PROJECT_NAME": "london",
     "TOKEN": "eyJ0eXAiOiJKV1QiLCJvcmlnaW4iOiJFYXJ0aGRhdGEgTG9naW4iLCJzaWciOiJlZGxqd3RwdWJrZXlfb3BzIiwiYWxnIjoiUlMyNTYifQ.eyJ0eXBlIjoiVXNlciIsInVpZCI6InRuZHZpcGhhcCIsImV4cCI6MTc3Mjk1OTgyMSwiaWF0IjoxNzY3Nzc1ODIxLCJpc3MiOiJodHRwczovL3Vycy5lYXJ0aGRhdGEubmFzYS5nb3YiLCJpZGVudGl0eV9wcm92aWRlciI6ImVkbF9vcHMiLCJhY3IiOiJlZGwiLCJhc3N1cmFuY2VfbGV2ZWwiOjN9.hvbBI42ePEWh4fzd1zFk17Vj5FtbxDTmoXdJNXSJHbtOcmjYQQkTuMhu-AOgDEzXY4iIKTdoWs-qqJCUrZF4hzrnqdSGNxTQ5eEESRhA-8u4vArSegD8RI4ZqEaKe0NiRDs3_b_B_qlsg0pMMV_jaCfO4I64Rg5iBOKDHl5J2S2z5JeSr_4BqOp-G-Es2JOgUkeLN0dKxWKqWv9Pf043Zaje-likJGKva9tbx20UnPExvSYOKJPj6dXFBSfcQuuGAWuPYd7IpQrYQDy8pIPZ5ee_T-laF4nYkI0T0bnBGYG68lE0rKZWA_tvv12K7FpYM7VG5tgRDfiphipMCLf5xA",
     "BBOX": [
@@ -41,7 +42,7 @@
     "select_method": "PERCENT",
     "percent_rand": 80,
     "quick_est_gamma_flag": "y",
-    "reest_smoothing_flag": "n",
+    "reest_smoothing_flag": "y",
     "reest_gamma_flag": "y",
     "weed_zero_elevation": "n",
     "weed_neighbours": "n",
@@ -59,10 +60,10 @@
     "unwrap_lowfilt_flag": "y",
     "unwrap_grid_size": 10,
     "unwrap_patch_phase": "n",
-    "unwrap_time_win": 24,
+    "unwrap_time_win": 365,
     "unwrap_gold_n_win": 8,
-    "unwrap_strategy": "single",
+    "unwrap_parallel": true,
     "scla_deramp": "y",
     "subtr_tropo": "y",
-    "scn_time_win": 30
+    "scn_time_win": 365
 }
