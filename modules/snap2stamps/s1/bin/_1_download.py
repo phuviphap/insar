@@ -1424,72 +1424,61 @@ class SLC_Search:
 
     def _filter_by_perpendicular_baseline(self, results):
         """
-        Filter products by perpendicular baseline using stack_from_id.
-        Forms SBAS network by checking each product as reference.
-        Returns list of result objects that pass the filter.
+        Filter products by perpendicular baseline using a single stack_from_id API call.
+
+        bperp between any two images A and B can be derived from one stack call:
+            bperp(A, B) = bperp(A, ref) - bperp(B, ref)
+        So one API call is enough to evaluate all pairwise baselines in-memory.
+
+        A product is kept if it has at least one other product within MAX_PERP
+        (i.e., it is connected in the SBAS network).
         """
         if not results:
-            return set()
-        
+            return []
+
         self.logger.info(f"Filtering {len(results)} products by perpendicular baseline (MAX_PERP={self.max_perp})")
-        
-        # Collect all products that pass the filter
-        valid_products = set()
-        failed_products = []
-        
-        for idx, result in enumerate(results):
-            try:
-                file_id = result.properties['fileID']
-                
-                # Get stack for this product
-                try:
-                    stack_data = asf.stack_from_id(file_id).geojson()
-                except Exception as e:
-                    self.logger.warning(f"Failed to get stack for {file_id}: {str(e)}")
-                    failed_products.append(file_id)
-                    continue
-                
-                # Convert to GeoDataFrame
-                try:
-                    gdf = gpd.GeoDataFrame.from_features(stack_data["features"], crs="EPSG:4326")
-                except Exception as e:
-                    self.logger.warning(f"Failed to convert stack to GeoDataFrame for {file_id}: {str(e)}")
-                    failed_products.append(file_id)
-                    continue
-                
-                # Filter by perpendicular baseline
-                if 'perpendicularBaseline' in gdf.columns:
-                    filtered_gdf = gdf.loc[abs(gdf['perpendicularBaseline']) <= self.max_perp]
-                    
-                    # Collect all fileIDs from filtered stack
-                    for _, row in filtered_gdf.iterrows():
-                        if 'fileID' in row and row['fileID']:
-                            valid_products.add(row['fileID'])
-                else:
-                    # If no perpendicularBaseline column, include the reference product itself
-                    self.logger.warning(f"No perpendicularBaseline column found for {file_id}, including reference product")
-                    valid_products.add(file_id)
-                
-                # Log progress periodically
-                if (idx + 1) % 10 == 0:
-                    self.logger.info(f"Processed {idx + 1}/{len(results)} products for baseline filtering")
-                    
-            except Exception as e:
-                self.logger.error(f"Error processing {result.properties.get('fileID', 'unknown')} for baseline filtering: {str(e)}")
-                failed_products.append(result.properties.get('fileID', 'unknown'))
-                continue
-        
-        # Filter results to only include valid products
-        filtered_results = []
-        for result in results:
-            file_id = result.properties['fileID']
-            if file_id in valid_products:
-                filtered_results.append(result)
-        
-        self.logger.info(f"Baseline filtering complete: {len(results)} -> {len(filtered_results)} products (failed: {len(failed_products)})")
-        if failed_products:
-            self.logger.warning(f"Products that failed baseline filtering: {failed_products[:10]}")  # Log first 10
-        
+
+        # Single API call — use the first product as reference
+        ref_id = results[0].properties['fileID']
+        try:
+            stack_data = asf.stack_from_id(ref_id).geojson()
+        except Exception as e:
+            self.logger.warning(f"stack_from_id failed for {ref_id}: {e}. Skipping baseline filter.")
+            return results
+
+        try:
+            gdf = gpd.GeoDataFrame.from_features(stack_data["features"], crs="EPSG:4326")
+        except Exception as e:
+            self.logger.warning(f"Failed to parse stack GeoDataFrame: {e}. Skipping baseline filter.")
+            return results
+
+        if 'perpendicularBaseline' not in gdf.columns or 'fileID' not in gdf.columns:
+            self.logger.warning("Stack data missing required columns. Skipping baseline filter.")
+            return results
+
+        # Map fileID -> bperp relative to reference
+        bperp_map = dict(zip(gdf['fileID'].dropna(), gdf['perpendicularBaseline'].fillna(0)))
+        result_ids = [r.properties['fileID'] for r in results]
+
+        # Keep only IDs present in the stack; others pass through unchanged
+        known_ids = [fid for fid in result_ids if fid in bperp_map]
+        unknown_ids = set(result_ids) - set(known_ids)
+
+        # Compute pairwise baselines in-memory: bperp(A,B) = bperp(A,ref) - bperp(B,ref)
+        # A product is "connected" if at least one other product is within MAX_PERP
+        import numpy as np
+        bperp_vals = [bperp_map[fid] for fid in known_ids]
+        bperp_arr = np.array(bperp_vals)
+        # Pairwise differences matrix
+        diff_matrix = np.abs(bperp_arr[:, None] - bperp_arr[None, :])
+        np.fill_diagonal(diff_matrix, np.inf)  # exclude self-pair
+        connected = np.any(diff_matrix <= self.max_perp, axis=1)
+
+        valid_ids = {fid for fid, ok in zip(known_ids, connected) if ok} | unknown_ids
+
+        filtered_results = [r for r in results if r.properties['fileID'] in valid_ids]
+        removed = len(results) - len(filtered_results)
+        self.logger.info(f"Baseline filtering complete: {len(results)} -> {len(filtered_results)} products ({removed} removed)")
         return filtered_results
 
     def _get_monthly_count(self, month_key):
