@@ -9345,7 +9345,27 @@ def run_normal(project_name=None):
     if parms.work_dir != actual_result:
         parms.work_dir = actual_result
         parms.save()
-    
+
+    # ---------------------------------------------------------------
+    # VSAR step 0: Hybrid PS+DS preprocessing
+    # Runs before StaMPS steps 1-8.  Augments pscands.1.* with DS
+    # candidates carrying phase-linked phases.  Skipped when
+    # VSAR_ENABLED is false (default) – zero behaviour change.
+    # ---------------------------------------------------------------
+    _vsar_cfg = project_config.get("processing_parameters", {}).get("vsar", {})
+    if _vsar_cfg.get("enabled", False):
+        try:
+            from modules.python.s1.vsar.vsar_step import VSARStep
+            _vsar = VSARStep(
+                parms=parms,
+                project_config=project_config,
+                current_result=stamps_step.current_result,
+                gpu_device=stamps_step._gpu_device,
+            )
+            _vsar.run()
+        except Exception as _vsar_err:
+            print(f"-> VSAR step 0 failed: {_vsar_err}. Continuing without DS candidates.")
+
     # Load left-off.txt once at the beginning to determine where to resume
     # Check all patch directories for left-off.txt
     config = stamps_step.config

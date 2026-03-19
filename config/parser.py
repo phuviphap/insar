@@ -276,7 +276,22 @@ class ConfigParser:
         if shp_test_from_json is not None:
             config.setdefault('processing_parameters', {}).setdefault(
                 'psds_optimization', {})['shp_test'] = shp_test_from_json
-        
+
+        # VSAR hybrid PS+DS configuration
+        vsar_cfg = {
+            'enabled': in_config.get('VSAR_ENABLED', False),
+            'phase_linking_method': in_config.get('vsar_phase_linking_method', 'emi'),
+            'shp_test': in_config.get('vsar_shp_test', 'bws'),
+            'calwin': in_config.get('vsar_calwin', [15, 15]),
+            'alpha': in_config.get('vsar_alpha', 0.05),
+            'bronum_min': in_config.get('vsar_bronum_min', 5),
+            'coh_min': in_config.get('vsar_coh_min', 0.4),
+            'tile_size': in_config.get('vsar_tile_size', 512),
+            'reference_idx': in_config.get('vsar_reference_idx', 0),
+            'exclude_ps': in_config.get('vsar_exclude_ps', True),
+        }
+        config.setdefault('processing_parameters', {})['vsar'] = vsar_cfg
+
         # Update snap_gpt path based on platform
         plf = platform.system()
         snap_gpt = config.get('snap_gpt', {})

@@ -65,5 +65,15 @@
     "unwrap_parallel": true,
     "scla_deramp": "y",
     "subtr_tropo": "y",
-    "scn_time_win": 365
+    "scn_time_win": 365,
+    "VSAR_ENABLED": false,
+    "vsar_phase_linking_method": "emi",
+    "vsar_shp_test": "bws",
+    "vsar_calwin": [15, 15],
+    "vsar_alpha": 0.05,
+    "vsar_bronum_min": 5,
+    "vsar_coh_min": 0.4,
+    "vsar_tile_size": 512,
+    "vsar_reference_idx": 0,
+    "vsar_exclude_ps": true
 }
