@@ -179,7 +179,7 @@ class StaMPSStep:
 
             plt.figure(figsize=(10,6))
             with np.errstate(divide='ignore', invalid='ignore'):
-                amp_values = np.log(data[idx[:,1], idx[:,2]])
+                amp_values = np.log(data[idx[:,1]-1, idx[:,2]-1])
             plt.scatter(lonlat[:,0], lonlat[:,1], c=amp_values, 
                     cmap='gray', s=1)
 
@@ -1786,8 +1786,9 @@ class StaMPSStep:
                     min_coh_local[bin_idx] = np.nan
                     continue
 
-                fit_range = np.arange(min_fit_ix * 0.01, max_fit_ix * 0.01, 0.01)
-                coeffs = np.polyfit(percent_rand[min_fit_ix:max_fit_ix], fit_range, 3)
+                pr_slice = percent_rand[min_fit_ix:max_fit_ix]
+                fit_range = np.linspace(min_fit_ix * 0.01, (max_fit_ix - 1) * 0.01, len(pr_slice))
+                coeffs = np.polyfit(pr_slice, fit_range, 3)
                 min_coh_local[bin_idx] = np.polyval(coeffs, self.max_percent_rand)
 
             return min_coh_local
@@ -7860,13 +7861,22 @@ class StaMPSStep:
             
             # Weighted Least Squares
             w = weights[valid_points]
+            w = np.where(np.isfinite(w) & (w > 0), w, 0.0)
             w_sqrt = np.sqrt(w)
-            
+
             A_w = A * w_sqrt[:, None]
             b_w = phuw[valid_points, k] * w_sqrt
-            
+
+            # Remove rows with non-finite values before solving
+            finite_rows = np.isfinite(A_w).all(axis=1) & np.isfinite(b_w)
+            A_w = A_w[finite_rows]
+            b_w = b_w[finite_rows]
+
             # Compute linear relation
-            coeff = np.linalg.lstsq(A_w, b_w, rcond=None)[0]
+            try:
+                coeff = np.linalg.lstsq(A_w, b_w, rcond=None)[0]
+            except np.linalg.LinAlgError:
+                coeff = np.zeros(A_w.shape[1])
             
             # Compute delay for all points
             ph_tropo_linear[:, k] = np.column_stack([hgt.T, np.ones_like(hgt).T]) @ coeff

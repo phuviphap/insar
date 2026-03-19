@@ -364,29 +364,45 @@ class VSARStep:
             if not lon_files or not lat_files:
                 return ll_out, hgt_out
 
-            # Determine dims from a sibling rslc.par
+            lon_file = sorted(lon_files)[0]
+            lat_file = sorted(lat_files)[0]
+
+            # Derive nwidths from rslc.par; infer nlines from actual file size.
+            # This avoids WinError 8 when the geo grid dimensions differ from
+            # the rslc dimensions stored in the .par file.
             try:
                 rslc_par = IFGLoader.find_rslc_par(self.rslc_folder)
-                nlines, nwidths = IFGLoader._read_dims(rslc_par)
+                _, nwidths = IFGLoader._read_dims(rslc_par)
             except Exception:
-                return ll_out, hgt_out
+                # Last resort: treat file as square
+                n_total = os.path.getsize(lon_file) // 4
+                nwidths = int(n_total ** 0.5)
 
-            lon_mm = np.memmap(sorted(lon_files)[0], dtype='>f4', mode='r',
-                               shape=(nlines, nwidths))
-            lat_mm = np.memmap(sorted(lat_files)[0], dtype='>f4', mode='r',
-                               shape=(nlines, nwidths))
+            n_total = os.path.getsize(lon_file) // 4   # float32 = 4 bytes
+            nlines = max(1, n_total // nwidths)
+
+            lon_flat = np.memmap(lon_file, dtype='>f4', mode='r',
+                                 shape=(nlines * nwidths,))
+            lat_flat = np.memmap(lat_file, dtype='>f4', mode='r',
+                                 shape=(nlines * nwidths,))
 
             rows = ds_ij_global[:, 0].clip(0, nlines - 1)
             cols = ds_ij_global[:, 1].clip(0, nwidths - 1)
-            ll_out[:, 0] = lon_mm[rows, cols].astype(np.float64)
-            ll_out[:, 1] = lat_mm[rows, cols].astype(np.float64)
+            flat_idx = (rows * nwidths + cols).astype(np.int64).clip(0, nlines * nwidths - 1)
+            ll_out[:, 0] = lon_flat[flat_idx].astype(np.float64)
+            ll_out[:, 1] = lat_flat[flat_idx].astype(np.float64)
 
             # Height from geo DEM if available
             dem_files = glob.glob(os.path.join(self.raw_dir, "dem", "*.rslc"))
             if dem_files:
-                dem_mm = np.memmap(sorted(dem_files)[0], dtype='>f4', mode='r',
-                                   shape=(nlines, nwidths))
-                hgt_out = dem_mm[rows, cols].astype(np.float32)
+                dem_file = sorted(dem_files)[0]
+                dem_n_total = os.path.getsize(dem_file) // 4
+                dem_nlines = max(1, dem_n_total // nwidths)
+                dem_flat = np.memmap(dem_file, dtype='>f4', mode='r',
+                                     shape=(dem_nlines * nwidths,))
+                dem_rows = ds_ij_global[:, 0].clip(0, dem_nlines - 1)
+                dem_idx = (dem_rows * nwidths + cols).astype(np.int64).clip(0, dem_nlines * nwidths - 1)
+                hgt_out = dem_flat[dem_idx].astype(np.float32)
         except Exception as e:
             print(f"      [VSAR] ll/hgt lookup failed: {e}. Using zeros.")
 

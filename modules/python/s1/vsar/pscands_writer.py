@@ -11,6 +11,15 @@ Protocol
     pscands.1.type   – int8,   0=PS / 1=DS,  length = n_ps + n_ds
     pscands.1.coh_pl – float32, phase-linking coherence, length = n_ps + n_ds
     pscands.1.bronum – float32, SHP count proxy,          length = n_ps + n_ds
+
+pscands.1.ph layout (written by selpsc_patch / flow.py step 1)
+--------------------------------------------------------------
+Column-major: for each IFG i in [0, n_ifg),
+    n_ps complex values stored as big-endian float32 pairs [real0, imag0, real1, imag1, ...].
+Total file size = n_ps * n_ifg * 2 * 4 bytes.
+
+DS phases are real-valued (radians from phase linking).  They are stored as
+unit phasors: cos(phi) + i*sin(phi), matching how StaMPS reads them.
 """
 
 import os
@@ -21,10 +30,12 @@ import numpy as np
 
 # Files that must be backed up / augmented
 _PSCANDS_BINARY = {
-    "da":     np.float32,     # amplitude dispersion
-    "hgt":    np.float32,     # height
+    "hgt":    np.float32,     # height (binary float32, append)
 }
-_PSCANDS_PH = "ph"            # complex phases (float32 per element, real valued)
+_PSCANDS_TEXT = {
+    "da",                     # amplitude dispersion (text, one float per line)
+}
+_PSCANDS_PH = "ph"            # complex phases – column-major big-endian (special rewrite)
 
 
 class PscandsWriter:
@@ -77,6 +88,7 @@ class PscandsWriter:
 
         self._restore_from_backup_if_needed()
 
+        # n_ps must be counted BEFORE _append_ij modifies the .ij file
         n_ps = self._count_ps()
         n_ds = len(ds_ij_global)
         n_ifg = ds_ph.shape[1]
@@ -88,16 +100,17 @@ class PscandsWriter:
         # 1. pscands.1.ij  (text: "ID Y X\n", 1-based)
         self._append_ij(ds_ij_global, n_ps)
 
-        # 2. pscands.1.da  (binary float32)
-        self._append_binary(self._path("da"), ds_da, np.float32)
+        # 2. pscands.1.da  (text, one float per line – matches np.loadtxt in step 1)
+        self._append_da_text(self._path("da"), ds_da)
 
-        # 3. pscands.1.ph  (binary float32, real-valued phases, row-major)
-        self._append_ph(ds_ph, n_ifg)
+        # 3. pscands.1.ph  (big-endian complex float32, column-major IFG-by-IFG)
+        #    MUST rewrite the file because each IFG block must grow from n_ps to n_ps+n_ds
+        self._rewrite_ph(ds_ph, n_ifg, n_ps)
 
         # 4. pscands.1.ll  (lon/lat)
         self._append_ll(ds_ll)
 
-        # 5. pscands.1.hgt (binary float32)
+        # 5. pscands.1.hgt (binary float32, simple append)
         self._append_binary(self._path("hgt"), ds_hgt.astype(np.float32), np.float32)
 
         # 6. pscands.1.type  (int8: 0=PS, 1=DS)
@@ -115,31 +128,19 @@ class PscandsWriter:
     # Backup / restore
     # ------------------------------------------------------------------
 
-    def _restore_from_backup_if_needed(self):
-        """If .ps_orig backups exist, restore them before augmenting."""
-        for ext in list(_PSCANDS_BINARY.keys()) + [_PSCANDS_PH, "ij", "ll", "hgt"]:
-            src = self._path(ext) + ".ps_orig"
-            dst = self._path(ext)
-            if os.path.exists(src):
-                shutil.copy2(src, dst)
-        # Also remove any previously written VSAR-only files
-        for ext in ("type", "coh_pl", "bronum"):
-            p = self._path(ext)
-            if os.path.exists(p):
-                os.remove(p)
-
     def _backup_originals(self):
         """Back up existing pscands files (once only)."""
-        for ext in list(_PSCANDS_BINARY.keys()) + [_PSCANDS_PH, "ij", "ll", "hgt"]:
+        for ext in list(_PSCANDS_BINARY.keys()) + list(_PSCANDS_TEXT) + [_PSCANDS_PH, "ij", "ll"]:
             src = self._path(ext)
             dst = src + ".ps_orig"
             if os.path.exists(src) and not os.path.exists(dst):
                 shutil.copy2(src, dst)
 
     def _restore_from_backup_if_needed(self):
+        """If .ps_orig backups exist, restore them; otherwise create backups."""
         backup_exists = os.path.exists(self._path("ij") + ".ps_orig")
         if backup_exists:
-            for ext in list(_PSCANDS_BINARY.keys()) + [_PSCANDS_PH, "ij", "ll", "hgt"]:
+            for ext in list(_PSCANDS_BINARY.keys()) + list(_PSCANDS_TEXT) + [_PSCANDS_PH, "ij", "ll"]:
                 src = self._path(ext) + ".ps_orig"
                 dst = self._path(ext)
                 if os.path.exists(src):
@@ -165,26 +166,65 @@ class PscandsWriter:
                 col1 = int(c) + 1
                 fh.write(f"{fid} {row1} {col1}\n")
 
+    def _append_da_text(self, path: str, data: np.ndarray):
+        """Append DA values as text (one float per line), matching np.loadtxt format."""
+        with open(path, "a") as fh:
+            for v in data:
+                fh.write(f"{float(v):.6f}\n")
+
     def _append_binary(self, path: str, data: np.ndarray, dtype):
         """Append a 1-D numpy array to a flat binary file."""
         with open(path, "ab") as fh:
             fh.write(data.astype(dtype).tobytes())
 
-    def _append_ph(self, ds_ph: np.ndarray, n_ifg: int):
-        """Append phase rows to pscands.1.ph (float32, n_ds × n_ifg)."""
+    def _rewrite_ph(self, ds_ph: np.ndarray, n_ifg: int, n_ps: int):
+        """Rewrite pscands.1.ph inserting DS complex pairs into each IFG block.
+
+        File layout: big-endian float32, column-major.
+          For IFG i: [re_0, im_0, re_1, im_1, ..., re_{n_ps-1}, im_{n_ps-1}]
+        After rewrite each block has n_ps + n_ds entries.
+
+        DS phases (real radians) are stored as unit phasors cos(phi)+i*sin(phi).
+        """
         path = self._path("ph")
-        # Verify existing n_ifg consistency
-        if os.path.exists(path):
-            ps_count = self._count_ps()
-            fsize = os.path.getsize(path)
-            if ps_count > 0:
-                inferred_ifg = fsize // (ps_count * 4)
-                if inferred_ifg != n_ifg:
-                    raise ValueError(
-                        f"pscands.1.ph has {inferred_ifg} IFGs per pixel "
-                        f"but DS phase has {n_ifg}.  Stack mismatch.")
-        with open(path, "ab") as fh:
-            fh.write(ds_ph.astype(np.float32).tobytes())
+        n_ds = ds_ph.shape[0]
+        dtype = np.dtype(">f4")
+
+        if not os.path.exists(path) or n_ps == 0:
+            # No existing PS data – write DS IFG blocks directly
+            with open(path, "wb") as fh:
+                for i in range(n_ifg):
+                    phi = ds_ph[:, i].astype(np.float32)
+                    block = np.empty(n_ds * 2, dtype=dtype)
+                    block[::2]  = np.cos(phi)
+                    block[1::2] = np.sin(phi)
+                    fh.write(block.tobytes())
+            return
+
+        # Read existing file
+        with open(path, "rb") as fh:
+            existing = np.frombuffer(fh.read(), dtype=dtype)
+
+        expected = n_ps * 2 * n_ifg
+        if len(existing) != expected:
+            raise ValueError(
+                f"pscands.1.ph: expected {expected} float32 values "
+                f"({n_ps} PS × {n_ifg} IFGs × 2 floats/complex), "
+                f"got {len(existing)}.  Stack or count mismatch.")
+
+        # Rewrite: for each IFG, existing block + DS block
+        tmp_path = path + ".vsar_tmp"
+        with open(tmp_path, "wb") as fh:
+            for i in range(n_ifg):
+                ps_block = existing[i * n_ps * 2 : (i + 1) * n_ps * 2]
+                phi = ds_ph[:, i].astype(np.float32)
+                ds_block = np.empty(n_ds * 2, dtype=dtype)
+                ds_block[::2]  = np.cos(phi)
+                ds_block[1::2] = np.sin(phi)
+                fh.write(ps_block.tobytes())
+                fh.write(ds_block.tobytes())
+
+        os.replace(tmp_path, path)
 
     def _append_ll(self, ds_ll: np.ndarray):
         """Append lon/lat to pscands.1.ll, auto-detecting format."""
