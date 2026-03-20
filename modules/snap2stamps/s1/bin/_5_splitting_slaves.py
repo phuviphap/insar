@@ -146,6 +146,7 @@ class SlavesSplitter:
 
         # Also include date folders from imagery_root if configured
         _imagery_root = current_config.get('imagery', {}).get('root_folder', '').strip()
+        _imagery_root_dates = set()  # Track dates whose folder_path is inside imagery_root (HDD)
         if _imagery_root:
             _base_proj = (current_project_name.rsplit('_', 1)[0]
                           if current_project_name.endswith(('_DESC', '_ASC'))
@@ -173,6 +174,7 @@ class SlavesSplitter:
                             if (os.path.isdir(_dp) and len(_date_d) == 8
                                     and _date_d.isdigit() and _date_d not in all_date_folders):
                                 all_date_folders[_date_d] = _dp
+                                _imagery_root_dates.add(_date_d)
 
         with open(self.outlog, 'a') as out_file:
             out_file.write(self.bar_message)
@@ -215,6 +217,17 @@ class SlavesSplitter:
                         if os.path.exists(data_folder) and (os.path.isdir(data_folder) or os.path.isfile(data_folder)):
                             print(f"-> Slave folder {acdatefolder} already has .dim file and .data folder. Skipping...")
                             out_file.write(f"Slave folder {acdatefolder} already processed (has .dim and .data). Skipping.\n")
+                            already_processed = True
+                            break
+                # For imagery_root dates, also check fast slaves_folder (output may be there but not yet copied back)
+                if not already_processed and not zip_files and acdatefolder in _imagery_root_dates:
+                    _fast_dir = os.path.join(slaves_folder, acdatefolder)
+                    for _dim in glob.glob(os.path.join(_fast_dir, '*.dim')):
+                        _dname = os.path.splitext(os.path.basename(_dim))[0]
+                        _ddata = os.path.join(_fast_dir, _dname + '.data')
+                        if os.path.exists(_ddata):
+                            print(f"-> Slave folder {acdatefolder} already processed in slaves_folder. Skipping...")
+                            out_file.write(f"Slave folder {acdatefolder} already processed in slaves_folder. Skipping.\n")
                             already_processed = True
                             break
                 
@@ -347,9 +360,18 @@ class SlavesSplitter:
                     print(f"-> Auto-detected subswath {subswath} from BBOX overlap (bursts {first_burst}-{last_burst})")
                     # Update self.config for use in split_single_slave
                     self.config = current_config
-                    # Use auto-detected subswath for output filename
-                    outputname = head + '/' + tail[17:25] + '_' + subswath + '.dim'
-                
+                    # Determine output location:
+                    # If folder_path is in imagery_root (HDD), redirect SNAP output to
+                    # fast slaves_folder first, then copy back to root_folder after split.
+                    _from_imagery_root = acdatefolder in _imagery_root_dates
+                    if _from_imagery_root:
+                        _fast_output_dir = os.path.join(slaves_folder, acdatefolder)
+                        os.makedirs(_fast_output_dir, exist_ok=True)
+                        outputname = os.path.join(_fast_output_dir, tail[17:25] + '_' + subswath + '.dim')
+                        print(f"-> Redirecting SNAP output to fast storage: {_fast_output_dir}")
+                    else:
+                        outputname = head + '/' + tail[17:25] + '_' + subswath + '.dim'
+
                     if os.path.exists(outputname):
                         print(f"-> Slave image {tail[17:25]} is already processed.")
                         out_file.write(f"Slave image {tail[17:25]} is already processed.\n")
@@ -360,14 +382,42 @@ class SlavesSplitter:
                         percent = (successful_splits / total_folders * 100) if total_folders > 0 else 100
                         print(f"PROGRESS:slaves_split:{successful_splits}/{total_folders}:{percent:.1f}")
                         continue
-                    
+
                     try:
                         self.split_single_slave(folder_path, files[0], outputname)
                         message = f'Split slave {files[0]} successfully completed.\n'
                         print(message)
                         out_file.write(message)
                         successful_splits += 1
-                        
+
+                        # Copy results back to root_folder (HDD) for archival, then
+                        # delete intermediate files from fast storage (data/slaves/).
+                        if _from_imagery_root and os.path.exists(outputname):
+                            try:
+                                _dim_dest = os.path.join(folder_path, os.path.basename(outputname))
+                                shutil.copy2(outputname, _dim_dest)
+                                _data_src = outputname.replace('.dim', '.data')
+                                if os.path.exists(_data_src):
+                                    _data_dest = os.path.join(folder_path, os.path.basename(_data_src))
+                                    if os.path.exists(_data_dest):
+                                        shutil.rmtree(_data_dest)
+                                    shutil.copytree(_data_src, _data_dest)
+                                print(f"-> Copied split results back to root_folder: {folder_path}")
+                            except Exception as _ce:
+                                print(f"-> Warning: Could not copy results back to root_folder: {_ce}")
+                            # Remove intermediate files from fast storage
+                            try:
+                                if os.path.exists(outputname):
+                                    os.remove(outputname)
+                                _data_src = outputname.replace('.dim', '.data')
+                                if os.path.exists(_data_src):
+                                    shutil.rmtree(_data_src)
+                                if os.path.exists(_fast_output_dir) and not os.listdir(_fast_output_dir):
+                                    os.rmdir(_fast_output_dir)
+                                print(f"-> Cleaned up intermediate files from fast storage: {_fast_output_dir}")
+                            except Exception as _de:
+                                print(f"-> Warning: Could not clean up intermediate files: {_de}")
+
                         # Update progress
                         percent = (successful_splits / total_folders * 100) if total_folders > 0 else 100
                         print(f"PROGRESS:slaves_split:{successful_splits}/{total_folders}:{percent:.1f}")
