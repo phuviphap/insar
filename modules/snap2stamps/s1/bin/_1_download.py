@@ -1121,6 +1121,24 @@ class Download:
                             found_in_slaves = True
                     except Exception as e:
                         print(f"-> Warning: Could not check slaves folder {slaves_folder}: {e}")
+
+                # Also check imagery_root canonical path if configured (files may be downloaded there)
+                if not found_in_master and not found_in_slaves and not has_incomplete_file and self.idb:
+                    try:
+                        base_proj = (self.project_name.rsplit('_', 1)[0]
+                                     if self.project_name.endswith(('_DESC', '_ASC'))
+                                     else self.project_name)
+                        imagery_paths = self.idb.build_paths(
+                            base_proj, direction_upper, self.frame, None, date_str
+                        )
+                        imagery_base = imagery_paths['base_dir']
+                        if os.path.exists(imagery_base):
+                            imagery_zips = [f for f in os.listdir(imagery_base) if f.endswith('.zip')]
+                            if imagery_zips:
+                                found_in_slaves = True
+                                print(f"-> Found {date_str} zip file(s) in imagery_root: {imagery_base}")
+                    except Exception:
+                        pass
                 
                 # Check for .tmp files (incomplete downloads)
                 has_tmp = False

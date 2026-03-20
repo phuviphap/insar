@@ -136,25 +136,60 @@ class SlavesSplitter:
             current_config = self.config
             current_project_name = self.project_name
         
+        # Build combined date→folder_path map: standard slaves_folder + imagery_root
+        all_date_folders = {}
+        if os.path.exists(slaves_folder):
+            for _f in os.listdir(slaves_folder):
+                _fp = os.path.join(slaves_folder, _f)
+                if os.path.isdir(_fp):
+                    all_date_folders[_f] = _fp
+
+        # Also include date folders from imagery_root if configured
+        _imagery_root = current_config.get('imagery', {}).get('root_folder', '').strip()
+        if _imagery_root:
+            _base_proj = (current_project_name.rsplit('_', 1)[0]
+                          if current_project_name.endswith(('_DESC', '_ASC'))
+                          else current_project_name)
+            _frame = current_config.get('search_parameters', {}).get('frame')
+            _proj_img_dir = os.path.join(_imagery_root, _base_proj)
+            if os.path.exists(_proj_img_dir):
+                for _year_d in sorted(os.listdir(_proj_img_dir)):
+                    _year_p = os.path.join(_proj_img_dir, _year_d)
+                    if not os.path.isdir(_year_p) or not _year_d.isdigit():
+                        continue
+                    _dir_p = os.path.join(_year_p, direction.upper() if direction else 'DESCENDING')
+                    if not os.path.exists(_dir_p):
+                        continue
+                    _scan_dirs = []
+                    if _frame is not None:
+                        _fp2 = os.path.join(_dir_p, str(int(_frame)))
+                        if os.path.exists(_fp2):
+                            _scan_dirs.append(_fp2)
+                    else:
+                        _scan_dirs.append(_dir_p)
+                    for _sd in _scan_dirs:
+                        for _date_d in sorted(os.listdir(_sd)):
+                            _dp = os.path.join(_sd, _date_d)
+                            if (os.path.isdir(_dp) and len(_date_d) == 8
+                                    and _date_d.isdigit() and _date_d not in all_date_folders):
+                                all_date_folders[_date_d] = _dp
+
         with open(self.outlog, 'a') as out_file:
             out_file.write(self.bar_message)
             out_file.write('## TOPSAR Splitting and Apply Orbit\n')
             out_file.write(self.bar_message)
-            
+
             # Get total number of slave folders to process
-            if not os.path.exists(slaves_folder):
-                print(f"-> Warning: Slaves folder {slaves_folder} does not exist. Skipping...")
+            if not all_date_folders:
+                print(f"-> Warning: No slave date folders found in {slaves_folder} or imagery_root. Skipping...")
                 return
-            slaves_folders = sorted(os.listdir(slaves_folder))
-            total_folders = len([f for f in slaves_folders if os.path.isdir(os.path.join(slaves_folder, f))])
-            
+            total_folders = len(all_date_folders)
+
             k = 0
             successful_splits = 0
-            for acdatefolder in sorted(slaves_folders):
-                folder_path = os.path.join(slaves_folder, acdatefolder)
-                if not os.path.isdir(folder_path):
-                    continue
-                    
+            for acdatefolder in sorted(all_date_folders):
+                folder_path = all_date_folders[acdatefolder]
+
                 k += 1
                 print(f'[{k}] Folder: {acdatefolder}')
                 out_file.write(f'[{k}] Folder: {acdatefolder}\n')
@@ -164,8 +199,6 @@ class SlavesSplitter:
                     percent = ((k - 1) / total_folders * 100) if total_folders > 0 else 0
                     print(f"PROGRESS:slaves_split:{k-1}/{total_folders}:{percent:.1f}")
                     sys.stdout.flush()  # Ensure immediate output
-
-                folder_path = os.path.join(slaves_folder, acdatefolder)
                 
                 # Check for .zip files first - if they exist, we need to process them
                 zip_files = glob.glob(os.path.join(folder_path, '*.zip'))
@@ -194,6 +227,32 @@ class SlavesSplitter:
                 # Use the zip_files we already found (full paths)
                 files = zip_files
                 out_file.write(f"Found {len(files)} zip file(s) in {acdatefolder}: {[os.path.basename(f) for f in files]}\n")
+
+                # If we don't have zip files, first check imagery_root canonical path
+                if len(files) == 0 and _imagery_root:
+                    try:
+                        from modules.utils.imagery_db import ImageryDB
+                        _idb_s = ImageryDB(_imagery_root, project_name=(
+                            current_project_name.rsplit('_', 1)[0]
+                            if current_project_name.endswith(('_DESC', '_ASC'))
+                            else current_project_name
+                        ))
+                        _imagery_paths_s = _idb_s.build_paths(
+                            _idb_s.project_name,
+                            direction if direction else 'DESCENDING',
+                            current_config.get('search_parameters', {}).get('frame'),
+                            None,
+                            acdatefolder,
+                        )
+                        _imagery_base_s = _imagery_paths_s['base_dir']
+                        if os.path.exists(_imagery_base_s):
+                            _imagery_zips_s = glob.glob(os.path.join(_imagery_base_s, '*.zip'))
+                            if _imagery_zips_s:
+                                files = _imagery_zips_s
+                                folder_path = _imagery_base_s
+                                print(f"-> Found {len(files)} zip(s) in imagery_root for {acdatefolder}: {_imagery_base_s}")
+                    except Exception:
+                        pass
 
                 # If we don't have zip files, check if we need to download or if folder needs renewal
                 if len(files) == 0:
