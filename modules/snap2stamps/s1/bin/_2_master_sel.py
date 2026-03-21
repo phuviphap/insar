@@ -1060,6 +1060,29 @@ class MasterSelect:
                         dates.append(date_d)
         return sorted(set(dates))
 
+    def _get_imagery_root_date_path(self, date):
+        """Returns the full path to a date folder in root_folder, or None if not found."""
+        config = self.config
+        imagery_root = config.get('imagery', {}).get('root_folder', '').strip()
+        if not imagery_root:
+            return None
+        project_name = config.get('project_name', self.project_name)
+        base_proj = (project_name.rsplit('_', 1)[0]
+                     if project_name.endswith(('_DESC', '_ASC'))
+                     else project_name)
+        direction = config.get('search_parameters', {}).get('direction', '').upper() or 'DESCENDING'
+        frame = config.get('search_parameters', {}).get('frame')
+        year = date[:4]
+        proj_img_dir = os.path.join(imagery_root, base_proj, year, direction)
+        if frame is not None:
+            candidate = os.path.join(proj_img_dir, str(int(frame)), date)
+            if os.path.isdir(candidate):
+                return candidate
+        candidate = os.path.join(proj_img_dir, date)
+        if os.path.isdir(candidate):
+            return candidate
+        return None
+
     def move_slaves(self, exclude=None):
         # raw_data_folder is no longer used - files are already in slaves_folder
         # No need to move files from raw_data_folder
@@ -1075,7 +1098,34 @@ class MasterSelect:
 
     def move_master(self, src_dir):
         if not os.path.isdir(src_dir):
-            date = os.path.split(src_dir)[1][17:25]
+            basename = os.path.split(src_dir)[1]
+            # If basename is an 8-digit date, data may only exist in root_folder
+            if len(basename) == 8 and basename.isdigit():
+                date = basename
+                dest = os.path.join(self.config["project_definition"]["master_folder"], date)
+                # Check if dest already has content
+                if os.path.exists(dest) and os.listdir(dest):
+                    print(f"-> Master folder {date} already has content. Skipping copy.")
+                    return
+                os.makedirs(dest, exist_ok=True)
+                # Try to find data in root_folder
+                root_dates = self.get_dates_from_imagery_root(self.config)
+                if date in root_dates:
+                    src_from_root = self._get_imagery_root_date_path(date)
+                    if src_from_root and os.path.isdir(src_from_root):
+                        print(f"-> Copying master data from root_folder: {src_from_root}")
+                        for item in os.listdir(src_from_root):
+                            s = os.path.join(src_from_root, item)
+                            d = os.path.join(dest, item)
+                            if not os.path.exists(d):
+                                if os.path.isdir(s):
+                                    shutil.copytree(s, d)
+                                else:
+                                    shutil.copy2(s, d)
+                        return
+                print(f"-> Warning: Source {src_dir} not found and not in root_folder. Skipping move.")
+                return
+            date = basename[17:25]
             dest = os.path.join(self.config["project_definition"]["master_folder"], date)
             if not date in os.listdir(self.config["project_definition"]["master_folder"]):
                 os.makedirs(dest, exist_ok=True)
@@ -1146,7 +1196,12 @@ class MasterSelect:
             print("-> Converting DONE")
         
     def slave_to_master(self, om, cm, master_folder):
-        current_master = os.path.join(self.config["project_definition"]["master_folder"], os.listdir(self.config["project_definition"]["master_folder"])[0])
+        master_dir_entries = [e for e in os.listdir(self.config["project_definition"]["master_folder"])
+                              if os.path.isdir(os.path.join(self.config["project_definition"]["master_folder"], e))]
+        if not master_dir_entries:
+            print("-> No master date folder found. Skipping slave_to_master conversion.")
+            return
+        current_master = os.path.join(self.config["project_definition"]["master_folder"], master_dir_entries[0])
         current_master = [os.path.join(current_master, f) for f in os.listdir(current_master) if '.dim' in f]
         if current_master:
             current_master = current_master[0]
