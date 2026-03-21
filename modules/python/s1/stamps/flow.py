@@ -1105,12 +1105,15 @@ class StaMPSStep:
 
     @staticmethod
     def _ps_select_smooth_gpu(ph_grid, ps_ij_all, i_mins, j_mins, n_win, alpha, beta,
-                               low_pass, gauss_kern_2d, device, osf_r=0, mini_batch=256):
+                               low_pass, gauss_kern_2d, device, osf_r=0, mini_batch=None):
         """GPU-accelerated per-pixel CLAP smoothing for _ps_select (step 3).
 
         Extracts a n_win×n_win window for each PS pixel, applies CLAP filtering,
         and returns the filtered value at the center pixel for all interferograms.
-        Processes pixels in mini-batches to stay within GPU memory.
+        Processes pixels in mini-batches to stay within GPU memory (auto-sized).
+
+        Window assembly and center-pixel extraction are fully vectorised (no Python
+        loops over pixels), keeping the GPU fed continuously.
 
         Args:
             ph_grid:      (n_i, n_j, n_ifg) complex64
@@ -1123,77 +1126,86 @@ class StaMPSStep:
             gauss_kern_2d:(n_win, n_win) float32 circular Gaussian kernel
             device:       torch.device
             osf_r:        oversampling radius (pixels to zero around center)
-            mini_batch:   pixels per GPU mini-batch
+            mini_batch:   pixels per GPU mini-batch (None = auto from free VRAM)
         Returns:
             ph_patch2_out: (n_ps, n_ifg) complex64
         """
         import torch
-        import torch.nn.functional as F
 
         n_ps = len(ps_ij_all)
         n_i, n_j, n_ifg = ph_grid.shape
 
+        # Auto-size mini_batch: target ~60 % of free GPU memory
+        if mini_batch is None:
+            try:
+                free_mem = torch.cuda.mem_get_info(device)[0]
+                bytes_per_ps = n_win * n_win * n_ifg * 8 * 4  # x4 for intermediates
+                mini_batch = max(256, min(n_ps, int(free_mem * 0.6 / bytes_per_ps)))
+            except Exception:
+                mini_batch = 512
+
         ph_out = np.zeros((n_ps, n_ifg), dtype=np.complex64)
 
-        low_pass_t = torch.from_numpy(low_pass.astype(np.float32)).to(device)  # (n_win, n_win)
-        gk = torch.from_numpy(gauss_kern_2d.astype(np.float32)).to(device)
-        gk_rfft = torch.fft.rfft2(gk)  # precomputed Gaussian kernel in freq domain
+        # Pre-compute constant GPU tensors once
+        low_pass_t  = torch.from_numpy(low_pass.astype(np.float32)).to(device)       # (nw, nw)
+        gk_rfft     = torch.fft.rfft2(
+            torch.from_numpy(gauss_kern_2d.astype(np.float32)).to(device))           # (nw, nw//2+1)
+        gk_rfft_b   = gk_rfft.unsqueeze(0).unsqueeze(0)                              # (1, 1, nw, nw//2+1)
+        lp_b        = low_pass_t.unsqueeze(0).unsqueeze(0)                           # (1, 1, nw, nw)
+
+        # Row/col offset grids (CPU, reused each batch)
+        row_off = np.arange(n_win, dtype=np.int64)   # (n_win,)
+        col_off = np.arange(n_win, dtype=np.int64)   # (n_win,)
 
         for bs in range(0, n_ps, mini_batch):
-            be = min(bs + mini_batch, n_ps)
-            nb = be - bs
+            be  = min(bs + mini_batch, n_ps)
+            nb  = be - bs
 
-            # Build batch of windows: (nb, n_ifg, n_win, n_win)
-            wins = np.zeros((nb, n_win, n_win, n_ifg), dtype=np.complex64)
-            bsi_arr = np.zeros(nb, dtype=np.int32)
-            bsj_arr = np.zeros(nb, dtype=np.int32)
-            valid = np.ones(nb, dtype=bool)
+            # --- Vectorised window assembly (no Python loop over pixels) ---
+            ib  = i_mins[bs:be].astype(np.int64)     # (nb,)
+            jb  = j_mins[bs:be].astype(np.int64)     # (nb,)
 
-            for k, gi in enumerate(range(bs, be)):
-                ib = int(i_mins[gi])
-                jb = int(j_mins[gi])
-                bsi = int(ps_ij_all[gi, 0]) - ib
-                bsj = int(ps_ij_all[gi, 1]) - jb
-                if bsi < 0 or bsi >= n_win or bsj < 0 or bsj >= n_win:
-                    valid[k] = False
-                    continue
-                ie = min(ib + n_win, n_i)
-                je = min(jb + n_win, n_j)
-                wins[k, :ie-ib, :je-jb, :] = ph_grid[ib:ie, jb:je, :]
-                # Zero center pixel (and osf neighborhood)
-                for di in range(-osf_r, osf_r + 1):
-                    for dj in range(-osf_r, osf_r + 1):
-                        wins[k, np.clip(bsi+di, 0, n_win-1), np.clip(bsj+dj, 0, n_win-1), :] = 0
-                bsi_arr[k] = bsi
-                bsj_arr[k] = bsj
+            # ri: (nb, n_win, 1)  ci: (nb, 1, n_win)  → broadcast → (nb, n_win, n_win)
+            ri  = ib[:, None, None] + row_off[None, :, None]
+            ci  = jb[:, None, None] + col_off[None, None, :]
+            wins = ph_grid[ri, ci, :]                # (nb, n_win, n_win, n_ifg)
 
-            # Transfer to GPU: (nb, n_win, n_win, n_ifg) → (nb*n_ifg, n_win, n_win) for batch fft
-            wins_t = torch.from_numpy(wins).to(device)                          # (nb, nw, nw, n_ifg)
-            wins_t = wins_t.permute(0, 3, 1, 2).reshape(nb * n_ifg, n_win, n_win)  # (nb*n_ifg, nw, nw)
+            # Center pixel offsets within each window (always valid given i_mins clamping)
+            bsi = (ps_ij_all[bs:be, 0] - ib).clip(0, n_win - 1).astype(np.int32)   # (nb,)
+            bsj = (ps_ij_all[bs:be, 1] - jb).clip(0, n_win - 1).astype(np.int32)   # (nb,)
 
-            fft_t = torch.fft.fft2(wins_t)                                       # (nb*n_ifg, nw, nw)
-            H = torch.abs(fft_t).reshape(nb, n_ifg, n_win, n_win)               # (nb, n_ifg, nw, nw)
+            # Zero center pixels (osf neighborhood) — vectorised over pixels
+            nb_idx = np.arange(nb)
+            for di in range(-osf_r, osf_r + 1):
+                for dj in range(-osf_r, osf_r + 1):
+                    wins[nb_idx,
+                         np.clip(bsi + di, 0, n_win - 1),
+                         np.clip(bsj + dj, 0, n_win - 1), :] = 0
 
-            # Smooth spectrum via circular Gaussian: rfft2 of H per pixel-ifg
-            H_rf = torch.fft.rfft2(H)                                            # (nb, n_ifg, nw, nw//2+1)
-            gk_rfft_b = gk_rfft.unsqueeze(0).unsqueeze(0)                       # (1, 1, nw, nw//2+1)
-            H = torch.fft.irfft2(H_rf * gk_rfft_b, s=(n_win, n_win))            # (nb, n_ifg, nw, nw)
-            H = torch.clamp(H, min=0.0)
+            # Transfer to GPU: transpose to (nb, n_ifg, nw, nw) then flatten IFG axis
+            wins_np = np.ascontiguousarray(wins.transpose(0, 3, 1, 2))             # (nb, n_ifg, nw, nw)
+            wins_t  = torch.from_numpy(wins_np).to(device).reshape(nb * n_ifg, n_win, n_win)
 
-            meanH = H.mean(dim=(-2, -1), keepdim=True)                          # (nb, n_ifg, 1, 1)
-            H = torch.where(meanH != 0, H / (meanH + 1e-10), H)
-            G = (torch.clamp(H ** alpha - 1, min=0.0) * beta
-                 + low_pass_t.unsqueeze(0).unsqueeze(0)).to(torch.complex64)    # (nb, n_ifg, nw, nw)
+            fft_t  = torch.fft.fft2(wins_t)                                        # (nb*n_ifg, nw, nw)
+            H      = torch.abs(fft_t).reshape(nb, n_ifg, n_win, n_win)
 
-            fft_t = fft_t.reshape(nb, n_ifg, n_win, n_win)
-            ph_filt = torch.fft.ifft2(fft_t * G)                                # (nb, n_ifg, nw, nw)
+            H_rf   = torch.fft.rfft2(H)
+            H      = torch.fft.irfft2(H_rf * gk_rfft_b, s=(n_win, n_win))
+            H      = torch.clamp(H, min=0.0)
 
-            # Extract center pixel for each PS in the batch
-            ph_filt_np = ph_filt.cpu().numpy()                                  # (nb, n_ifg, nw, nw)
-            for k in range(nb):
-                if not valid[k]:
-                    continue
-                ph_out[bs + k, :] = ph_filt_np[k, :, bsi_arr[k], bsj_arr[k]].astype(np.complex64)
+            meanH  = H.mean(dim=(-2, -1), keepdim=True)
+            H      = torch.where(meanH != 0, H / (meanH + 1e-10), H)
+            G      = (torch.clamp(H ** alpha - 1, min=0.0) * beta + lp_b).to(torch.complex64)
+
+            ph_filt = torch.fft.ifft2(fft_t.reshape(nb, n_ifg, n_win, n_win) * G)  # (nb, n_ifg, nw, nw)
+
+            # --- Vectorised center-pixel extraction (no Python loop) ---
+            ph_filt_np = ph_filt.cpu().numpy()                                      # (nb, n_ifg, nw, nw)
+            ifg_idx    = np.arange(n_ifg)
+            ph_out[bs:be, :] = ph_filt_np[
+                np.arange(nb)[:, None], ifg_idx[None, :],
+                bsi[:, None], bsj[:, None]
+            ].astype(np.complex64)
 
             del wins_t, fft_t, H, G, ph_filt
 
@@ -1201,12 +1213,12 @@ class StaMPSStep:
 
     @staticmethod
     def _ps_select_smooth_cpu_batch(ph_grid, ps_ij_all, i_mins, j_mins, n_win, alpha, beta,
-                                    low_pass, gauss_kern_2d, osf_r=0, mini_batch=512):
+                                    low_pass, gauss_kern_2d, osf_r=0, mini_batch=1024):
         """CPU batch FFT smoothing for _ps_select (step 3).
 
-        Mirrors _ps_select_smooth_gpu but uses numpy batch FFT instead of torch.
-        Processes pixels in mini-batches to amortise Python/FFT overhead, replacing
-        the slow per-pixel loop (N FFT calls → ceil(N/mini_batch) batch FFT calls).
+        Window assembly and center-pixel extraction are fully vectorised (no Python
+        loops over pixels).  FFTs use scipy.fft with workers=-1 to saturate all
+        CPU cores, replacing the single-threaded numpy.fft path.
 
         Args:
             ph_grid:       (n_i, n_j, n_ifg) complex64
@@ -1218,70 +1230,75 @@ class StaMPSStep:
             low_pass:      (n_win, n_win) float32 low-pass filter
             gauss_kern_2d: (n_win, n_win) float32 circular Gaussian kernel
             osf_r:         oversampling radius (pixels to zero around centre)
-            mini_batch:    pixels per numpy batch
+            mini_batch:    pixels per batch (tune to L3 cache; 1024 is a good default)
         Returns:
             ph_patch2_out: (n_ps, n_ifg) complex64
         """
+        from scipy.fft import fft2 as sfft2, ifft2 as sifft2, rfft2 as srfft2, irfft2 as sirfft2
+
         n_ps = len(ps_ij_all)
         n_i, n_j, n_ifg = ph_grid.shape
 
         ph_out = np.zeros((n_ps, n_ifg), dtype=np.complex64)
 
-        gk_rfft = np.fft.rfft2(gauss_kern_2d)                           # (n_win, n_win//2+1)
-        lp_arr  = np.asarray(low_pass, dtype=np.float32)
-        lp_b    = lp_arr[np.newaxis, np.newaxis, :, :] if lp_arr.ndim >= 2 else lp_arr  # (1,1,nw,nw) or scalar
-        gk_b    = gk_rfft[np.newaxis, np.newaxis, :, :]                 # (1, 1, nw, nw//2+1)
+        # Pre-compute constants
+        gk_rfft = srfft2(gauss_kern_2d, workers=-1)                      # (n_win, n_win//2+1)
+        lp_b    = np.asarray(low_pass, dtype=np.float32)[np.newaxis, np.newaxis, :, :]  # (1,1,nw,nw)
+        gk_b    = gk_rfft[np.newaxis, np.newaxis, :, :]                  # (1, 1, nw, nw//2+1)
+
+        # Row/col offset grids (reused each batch)
+        row_off = np.arange(n_win, dtype=np.int64)
+        col_off = np.arange(n_win, dtype=np.int64)
+        ifg_idx = np.arange(n_ifg)
 
         for bs in range(0, n_ps, mini_batch):
-            be = min(bs + mini_batch, n_ps)
-            nb = be - bs
+            be  = min(bs + mini_batch, n_ps)
+            nb  = be - bs
 
-            wins    = np.zeros((nb, n_win, n_win, n_ifg), dtype=np.complex64)
-            bsi_arr = np.zeros(nb, dtype=np.int32)
-            bsj_arr = np.zeros(nb, dtype=np.int32)
-            valid   = np.ones(nb, dtype=bool)
+            # --- Vectorised window assembly (no Python loop over pixels) ---
+            ib  = i_mins[bs:be].astype(np.int64)     # (nb,)
+            jb  = j_mins[bs:be].astype(np.int64)     # (nb,)
 
-            for k, gi in enumerate(range(bs, be)):
-                ib  = int(i_mins[gi])
-                jb  = int(j_mins[gi])
-                bsi = int(ps_ij_all[gi, 0]) - ib
-                bsj = int(ps_ij_all[gi, 1]) - jb
-                if bsi < 0 or bsi >= n_win or bsj < 0 or bsj >= n_win:
-                    valid[k] = False
-                    continue
-                ie = min(ib + n_win, n_i)
-                je = min(jb + n_win, n_j)
-                wins[k, :ie-ib, :je-jb, :] = ph_grid[ib:ie, jb:je, :]
-                for di in range(-osf_r, osf_r + 1):
-                    for dj in range(-osf_r, osf_r + 1):
-                        wins[k, np.clip(bsi+di, 0, n_win-1),
-                                np.clip(bsj+dj, 0, n_win-1), :] = 0
-                bsi_arr[k] = bsi
-                bsj_arr[k] = bsj
+            # ri: (nb, n_win, 1)  ci: (nb, 1, n_win)  → broadcast → (nb, n_win, n_win)
+            ri   = ib[:, None, None] + row_off[None, :, None]
+            ci   = jb[:, None, None] + col_off[None, None, :]
+            wins = ph_grid[ri, ci, :]                # (nb, n_win, n_win, n_ifg)
 
-            # Reshape to (nb*n_ifg, n_win, n_win) for batch FFT2
-            wins_r  = wins.transpose(0, 3, 1, 2).reshape(nb * n_ifg, n_win, n_win)
-            fft_b   = np.fft.fft2(wins_r)                               # (nb*n_ifg, nw, nw)
+            # Center pixel offsets within each window
+            bsi = (ps_ij_all[bs:be, 0] - ib).clip(0, n_win - 1).astype(np.int32)   # (nb,)
+            bsj = (ps_ij_all[bs:be, 1] - jb).clip(0, n_win - 1).astype(np.int32)   # (nb,)
+
+            # Zero center pixels (osf neighborhood) — vectorised over pixels
+            nb_idx = np.arange(nb)
+            for di in range(-osf_r, osf_r + 1):
+                for dj in range(-osf_r, osf_r + 1):
+                    wins[nb_idx,
+                         np.clip(bsi + di, 0, n_win - 1),
+                         np.clip(bsj + dj, 0, n_win - 1), :] = 0
+
+            # Batch FFT on all (nb * n_ifg) windows in parallel across CPU cores
+            wins_r = np.ascontiguousarray(wins.transpose(0, 3, 1, 2)).reshape(nb * n_ifg, n_win, n_win)
+            fft_b  = sfft2(wins_r, workers=-1)                           # (nb*n_ifg, nw, nw)
 
             H = np.abs(fft_b).reshape(nb, n_ifg, n_win, n_win).astype(np.float32)
 
-            # Smooth spectrum via circular Gaussian (rfft2 convolution)
-            H_rf = np.fft.rfft2(H, axes=(-2, -1))                       # (nb, n_ifg, nw, nw//2+1)
-            H    = np.fft.irfft2(H_rf * gk_b, s=(n_win, n_win), axes=(-2, -1))
+            H_rf = srfft2(H, axes=(-2, -1), workers=-1)
+            H    = sirfft2(H_rf * gk_b, s=(n_win, n_win), axes=(-2, -1), workers=-1)
             np.maximum(H, 0.0, out=H)
 
-            meanH = H.mean(axis=(-2, -1), keepdims=True)                # (nb, n_ifg, 1, 1)
+            meanH = H.mean(axis=(-2, -1), keepdims=True)
             H     = np.where(meanH != 0, H / (meanH + 1e-10), H)
 
             G = (np.maximum(H ** alpha - 1, 0.0) * beta + lp_b).astype(np.complex64)
 
-            fft_b   = fft_b.reshape(nb, n_ifg, n_win, n_win)
-            ph_filt = np.fft.ifft2(fft_b * G, axes=(-2, -1))           # (nb, n_ifg, nw, nw)
+            ph_filt = sifft2(fft_b.reshape(nb, n_ifg, n_win, n_win) * G,
+                             axes=(-2, -1), workers=-1)                  # (nb, n_ifg, nw, nw)
 
-            for k in range(nb):
-                if not valid[k]:
-                    continue
-                ph_out[bs + k, :] = ph_filt[k, :, bsi_arr[k], bsj_arr[k]].astype(np.complex64)
+            # --- Vectorised center-pixel extraction (no Python loop) ---
+            ph_out[bs:be, :] = ph_filt[
+                np.arange(nb)[:, None], ifg_idx[None, :],
+                bsi[:, None], bsj[:, None]
+            ].astype(np.complex64)
 
         return ph_out
 
