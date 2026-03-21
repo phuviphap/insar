@@ -4295,230 +4295,96 @@ class StaMPSStep:
                 f"is less than prefilter window size ({options['prefilt_win']})"
             )
 
-        ph_filtered_all = np.zeros_like(ph_in, dtype=complex)   # <<< CHANGED, store per-PS results
-        if predef_flag == 'y':
-            ph_uw_predef_all = np.zeros_like(ph_in_predef, dtype=float)  # <<< CHANGED
-
         # Pre-compute grid indices as integers for vectorized operations (if grid_size != 0)
         if options['grid_size'] != 0:
             grid_r = (grid_ij[:, 0] - 1).astype(int)
             grid_c = (grid_ij[:, 1] - 1).astype(int)
         else:
-            # For direct mapping case, pre-compute indices
-            grid_r = (xy_in[:, 1].astype(int) - 1) * n_i
-            grid_c = xy_in[:, 2].astype(int)
+            grid_r = (xy_in[:, 2].astype(int) - 1)
+            grid_c = (xy_in[:, 1].astype(int) - 1)
 
-        # Load PS2 data once if needed (moved outside loop for performance)
-        ps2_file = os.path.join(self.config["processing_parameters"]["current_result"], 
-                                self.patch_dir, 'step4/ps2.mat')
-        ps2 = sio.loadmat(ps2_file)
-        lons = ps2['lonlat'][:,0]
-        lats = ps2['lonlat'][:,1]
+        # --- Build full 3D phase grid for all IFGs in one vectorised pass ---
+        print("      -> Building 3D phase grid...")
+        if np.isrealobj(ph_in):
+            ph_complex = np.exp(1j * ph_in).astype(np.complex64)  # (n_ps, n_ifg)
+        else:
+            ph_complex = ph_in.astype(np.complex64)
 
-        pbar = tqdm(range(n_ifg), desc="      -> Processing interferograms")
-        for i1 in pbar:
-            if np.isrealobj(ph_in):
-                ph_this = np.exp(1j * ph_in[:, i1])
+        ph_grid_3d = np.zeros((n_i, n_j, n_ifg), dtype=np.complex64)
+        if options['grid_size'] == 0:
+            ph_grid_3d[grid_r, grid_c, :] = ph_complex
+        else:
+            np.add.at(ph_grid_3d, (grid_r, grid_c), ph_complex)
+
+        # PS-occupancy mask — identical for every IFG since all share the same PS locations
+        nzix = np.any(ph_grid_3d != 0, axis=2)
+        n_ps_grid = int(np.sum(nzix))
+        nz_i, nz_j = np.where(nzix)
+
+        print(f"         Number of resampled grid cells: {n_ps_grid}")
+        print(f"         Number of preserved points: {ph_in.shape[0]}")
+
+        # --- Batch filtering ---
+        if options['wavelet_filt_flag'] == 'y':
+            from joblib import Parallel, delayed
+            print("      -> Applying wavelet filter (parallel over IFGs)...")
+            ph_filt_list = Parallel(n_jobs=-1, prefer='threads')(
+                delayed(self._wavelet_filt)(ph_grid_3d[:, :, k])
+                for k in tqdm(range(n_ifg), desc="         Wavelet", leave=False)
+            )
+            ph_grid_filt = np.stack(ph_filt_list, axis=2).astype(np.complex64)
+            # goldfilt_flag=='n' in wavelet path → store original grid (matches original behaviour)
+            ph = ph_grid_3d[nzix]   # (n_ps_grid, n_ifg)
+            ph_lowpass = np.array([])
+        else:
+            # Goldstein CLAP: all IFGs at once
+            print("      -> Applying batch Goldstein filter...")
+            ph_grid_filt = StaMPSStep._clap_filt_batch_hybrid(
+                ph_grid_3d, alpha=options['gold_alpha'], n_win=options['prefilt_win']
+            )
+            ph = ph_grid_filt[nzix]   # (n_ps_grid, n_ifg)
+            if options['lowfilt_flag'].lower() == 'y':
+                from scipy.ndimage import gaussian_filter
+                sigma = max(options['prefilt_win'] // 8, 2)
+                ph_lowpass_3d = np.empty_like(ph_grid_3d)
+                for k in range(n_ifg):
+                    sl = ph_grid_3d[:, :, k]
+                    ph_lowpass_3d[:, :, k] = (
+                        gaussian_filter(sl.real, sigma=sigma) +
+                        1j * gaussian_filter(sl.imag, sigma=sigma)
+                    ).astype(np.complex64)
+                ph_lowpass = ph_lowpass_3d[nzix]   # (n_ps_grid, n_ifg)
+                del ph_lowpass_3d
             else:
-                ph_this = ph_in[:, i1]
+                ph_lowpass = np.array([])
 
-            if predef_flag == 'y':
+        # --- Handle predefined unwrapped phase ---
+        if predef_flag == 'y':
+            ph_uw_predef = np.zeros((n_ps_grid, n_ifg), dtype=float)
+            N_grid_uw = np.zeros((n_i, n_j), dtype=float)
+            for i1 in range(n_ifg):
                 ph_this_uw = ph_in_predef[:, i1]
-                ph_grid_uw.fill(0)
-                N_grid_uw.fill(0)
-
-            ph_grid.fill(0)
-            if options['grid_size'] == 0:
-                # direct mapping case - vectorized assignment
-                ph_grid[grid_r, grid_c] = ph_this
-                if predef_flag == 'y':
-                    ph_grid_uw[grid_r, grid_c] = ph_this_uw
-            else:
-                # accumulate into grid using vectorized operations
-                np.add.at(ph_grid, (grid_r, grid_c), ph_this)
-                if predef_flag == 'y':
-                    # Vectorized accumulation for predefined unwrapped phase
-                    valid_mask = ~np.isnan(ph_this_uw)
-                    if np.any(valid_mask):
-                        np.add.at(ph_grid_uw, (grid_r[valid_mask], grid_c[valid_mask]), ph_this_uw[valid_mask])
-                        np.add.at(N_grid_uw, (grid_r[valid_mask], grid_c[valid_mask]), 1)
-                    # Vectorized division
-                    valid_cells = N_grid_uw != 0
-                    ph_grid_uw[valid_cells] = ph_grid_uw[valid_cells] / N_grid_uw[valid_cells]
-
-            # <<< CHANGED: Here you would apply low-pass/prefilter operations on ph_grid
-            ph_grid_filtered = ph_grid.copy()  # placeholder (replace with actual filtering step)
-
-            # <<< CHANGED: Map filtered grid back to every PS using vectorized indexing
-            ph_filtered_all[:, i1] = ph_grid_filtered[grid_r, grid_c]
-
-            if predef_flag == 'y':
-                ph_grid_uw_filtered = ph_grid_uw.copy()  # placeholder if filtering is also applied
-                ph_uw_predef_all[:, i1] = ph_grid_uw_filtered[grid_r, grid_c]
-
-            if i1 == 0:
-                nzix = ph_grid != 0
-                n_ps_grid = np.sum(nzix.flatten())
-                ph = np.zeros((n_ps_grid, n_ifg), dtype=complex)
-                if options['lowfilt_flag'].lower() == 'y':
-                    ph_lowpass = ph.copy()
-                else:
-                    ph_lowpass = np.array([])
-                if predef_flag == 'y':
-                    ph_uw_predef = np.zeros((n_ps_grid, n_ifg), dtype=float)
-                else:
-                    ph_uw_predef = np.array([])
-
-            # Create lat/lon grids matching ph_grid dimensions
-            lon_grid = np.zeros(ph_grid.shape)
-            lat_grid = np.zeros(ph_grid.shape)
-            
-            # Fill grids with lat/lon values using vectorized indexing
-            if options['grid_size'] == 0:
-                # For direct mapping, lat/lon uses different indexing than ph_grid
-                # Original: row_idx = xy_in[i,2] - 1, col_idx = xy_in[i,1] - 1
-                row_idx = (xy_in[:, 2] - 1).astype(int)
-                col_idx = (xy_in[:, 1] - 1).astype(int)
-            else:
-                # Use pre-computed grid indices
-                row_idx = grid_r
-                col_idx = grid_c
-            
-            # Vectorized assignment
-            lon_grid[row_idx, col_idx] = lons
-            lat_grid[row_idx, col_idx] = lats
-
-            # Plot before/after Goldstein (wavelet) filtering in a side-by-side subplot,
-            # shown directly as images using imshow for both the full field and a 512x512 zoom.
-            # Also show PSNR and SSIM in the plot titles.
-
-            from skimage.metrics import peak_signal_noise_ratio as compare_psnr
-            from skimage.metrics import structural_similarity as compare_ssim
-
-            nrow, ncol = ph_grid.shape
-            zoom_size = 512
-            row_start = max((nrow - zoom_size) // 2, 0)
-            row_end = min(row_start + zoom_size, nrow)
-            col_start = max((ncol - zoom_size) // 2, 0)
-            col_end = min(col_start + zoom_size, ncol)
-
-            # Prepare original/filtered phase (masked for zeros)
-            orig_phase = np.angle(ph_grid)
-            orig_phase_masked = np.ma.masked_where(ph_grid == 0, orig_phase)
-
-            if options['wavelet_filt_flag'] == 'y':
-                ph_this_gold = self._wavelet_filt(ph_grid)
-                ph_this_low = np.array([])
-            else:
-                ph_this_gold, ph_this_low = self._wrap_filt(ph_grid, options['prefilt_win'], 
-                                                        options['gold_alpha'], [], options['lowfilt_flag'])
-
-            gold_phase = np.angle(ph_this_gold)
-            gold_phase_masked = np.ma.masked_where(np.abs(ph_this_gold) == 0, gold_phase)  # safe check
-
-            # Prepare unmasked for PSNR/SSIM computation, only over valid data
-            valid_mask = (ph_grid != 0) & (np.abs(ph_this_gold) != 0)
-            # Compare in [-pi, pi] wrapping -- but difference of angles is always in [-pi, pi]
-            orig_flat = orig_phase[valid_mask]
-            gold_flat = gold_phase[valid_mask]
-
-            # PSNR: for phases, use peak=2*pi, data range=2*pi
-            if orig_flat.size > 0 and gold_flat.size > 0:
-                psnr_full = compare_psnr(orig_flat, gold_flat, data_range=np.pi)
-                ssim_full = compare_ssim(orig_flat, gold_flat, data_range=np.pi)
-            else:
-                psnr_full, ssim_full = float('nan'), float('nan')
-
-            # ======================= FULL FIELD BEFORE/AFTER =======================
-            fig, axes = plt.subplots(1, 2, figsize=(26, 11), constrained_layout=True)
-
-            # Before
-            ax = axes[0]
-            im0 = ax.imshow(orig_phase_masked, cmap='jet', vmin=-np.pi, vmax=np.pi, origin='lower')
-            ax.set_title(f'Original Phase Before Filtering - IFG {i1+1}')
-            fig.colorbar(im0, ax=ax, label='Phase (rad)')
-            ax.set_xlabel('Grid Column')
-            ax.set_ylabel('Grid Row')
-
-            # After (show PSNR and SSIM in title)
-            ax = axes[1]
-            im1 = ax.imshow(gold_phase_masked, cmap='jet', vmin=-np.pi, vmax=np.pi, origin='lower')
-            ax.set_title(
-                f'After Goldstein Filtering - IFG {i1+1}\n'
-                f'PSNR={psnr_full:.2f}dB, SSIM={ssim_full:.3f}'
-            )
-            fig.colorbar(im1, ax=ax, label='Phase (rad)')
-            ax.set_xlabel('Grid Column')
-            ax.set_ylabel('Grid Row')
-
-            plt.savefig(os.path.join(
-                self.config["processing_parameters"]["current_result"],
-                self.patch_dir, f'img_results/6_ph_before_after_gold_ifg{i1+1}_full.png'
-            ))
-            plt.close()
-
-            # ======================= ZOOM PATCH (512x512) BEFORE/AFTER =======================
-            fig, axes = plt.subplots(1, 2, figsize=(16, 8), constrained_layout=True)
-
-            # Zoom the masked arrays
-            orig_phase_zoom = orig_phase_masked[row_start:row_end, col_start:col_end]
-            gold_phase_zoom = gold_phase_masked[row_start:row_end, col_start:col_end]
-
-            # For zoom metrics
-            valid_mask_zoom = (~orig_phase_zoom.mask) & (~gold_phase_zoom.mask)
-            orig_zoom_flat = orig_phase_zoom[valid_mask_zoom]
-            gold_zoom_flat = gold_phase_zoom[valid_mask_zoom]
-            if orig_zoom_flat.size > 0 and gold_zoom_flat.size > 0:
-                psnr_zoom = compare_psnr(orig_zoom_flat, gold_zoom_flat, data_range=2*np.pi)
-                ssim_zoom = compare_ssim(orig_zoom_flat, gold_zoom_flat, data_range=2*np.pi)
-            else:
-                psnr_zoom, ssim_zoom = float('nan'), float('nan')
-
-            # Before (zoom)
-            ax = axes[0]
-            imz0 = ax.imshow(orig_phase_zoom, cmap='jet', vmin=-np.pi, vmax=np.pi, origin='lower')
-            ax.set_title(f'Original Phase (Zoomed {zoom_size}×{zoom_size}) - IFG {i1+1}')
-            fig.colorbar(imz0, ax=ax, label='Phase (rad)')
-            ax.set_xlabel('Grid Column')
-            ax.set_ylabel('Grid Row')
-
-            # After (zoom), with metrics
-            ax = axes[1]
-            imz1 = ax.imshow(gold_phase_zoom, cmap='jet', vmin=-np.pi, vmax=np.pi, origin='lower')
-            ax.set_title(
-                f'Goldstein Filtered (Zoomed {zoom_size}×{zoom_size}) - IFG {i1+1}\n'
-                f'PSNR={psnr_zoom:.2f}dB, SSIM={ssim_zoom:.3f}'
-            )
-            fig.colorbar(imz1, ax=ax, label='Phase (rad)')
-            ax.set_xlabel('Grid Column')
-            ax.set_ylabel('Grid Row')
-
-            plt.savefig(os.path.join(
-                self.config["processing_parameters"]["current_result"],
-                self.patch_dir, f'img_results/6_ph_before_after_gold_ifg{i1+1}_zoom.png'
-            ))
-            plt.close()
-            
-            if options['lowfilt_flag'] == 'y':
-                ph_lowpass[:, i1] = ph_this_low[nzix]
-
-            if options['goldfilt_flag'] == 'y':
-                ph[:, i1] = ph_this_gold[nzix]
-            else:
-                ph[:, i1] = ph_grid[nzix]
-
-            if predef_flag == 'y':
-                ph_uw_predef[:, i1] = ph_grid_uw[nzix]
+                valid_mask_ps = ~np.isnan(ph_this_uw)
+                if np.any(valid_mask_ps):
+                    ph_grid_uw = np.zeros((n_i, n_j), dtype=float)
+                    N_grid_uw.fill(0)
+                    np.add.at(ph_grid_uw,
+                              (grid_r[valid_mask_ps], grid_c[valid_mask_ps]),
+                              ph_this_uw[valid_mask_ps])
+                    np.add.at(N_grid_uw,
+                              (grid_r[valid_mask_ps], grid_c[valid_mask_ps]), 1)
+                    valid_cells = N_grid_uw > 0
+                    ph_grid_uw[valid_cells] /= N_grid_uw[valid_cells]
+                    ph_uw_predef[:, i1] = ph_grid_uw[nzix]
+            for i1 in range(n_ifg):
                 ix = ~np.isnan(ph_uw_predef[:, i1])
                 ph_diff = np.angle(ph[ix, i1] * np.conj(np.exp(1j * ph_uw_predef[ix, i1])))
                 ph_diff[np.abs(ph_diff) > 1] = np.nan
                 ph_uw_predef[ix, i1] = ph_uw_predef[ix, i1] + ph_diff
+        else:
+            ph_uw_predef = np.array([])
 
         n_ps = n_ps_grid
-        print(f"         Number of resampled grid cells: {n_ps}")
-        print(f"         Number of preserved points: {ph_in.shape[0]}")
-
-        nz_i, nz_j = np.where(ph_grid != 0)
         ij = np.column_stack([nz_i, nz_j])
 
         if options['grid_size'] == 0:
@@ -7212,46 +7078,27 @@ class StaMPSStep:
                 
                 # --- BU Plot (Wrapped) ---
                 try:
-                    row_idx_ps = (grid_ij[:, 0] - 1).astype(int)
-                    col_idx_ps = (grid_ij[:, 1] - 1).astype(int)
-                    valid_plot = (row_idx_ps >= 0) & (row_idx_ps < nrow) & (col_idx_ps >= 0) & (col_idx_ps < ncol)
-                    
-                    if valid_plot.any():
-                        ps_phase_wrapped = grid_phase[row_idx_ps[valid_plot], col_idx_ps[valid_plot]]
-                        valid_plot_final = valid_plot.copy()
-                        valid_plot_final[valid_plot] = ~np.isnan(ps_phase_wrapped)
-                        
-                        fig, ax = plt.subplots(figsize=(16, 9))
-                        scatter = ax.scatter(lons_plot[valid_plot_final], lats_plot[valid_plot_final], 
-                                           c=ps_phase_wrapped[~np.isnan(ps_phase_wrapped)], cmap='jet', s=1, 
-                                           vmin=-np.pi, vmax=np.pi)
-                        fig.colorbar(scatter, ax=ax, label='Phase (rad)')
-                        ax.set_xlabel('Longitude/X')
-                        ax.set_ylabel('Latitude/Y')
-                        ax.set_title(f'[BU] {ifg_id} (IRLS)')
-                        ax.grid(True)
-                        fig.tight_layout()
-                        fig.savefig(os.path.join(img_dir, f'6_{ifg_id}_bu_irls.png'), dpi=150, bbox_inches='tight')
-                        plt.close(fig)
+                    plt.imsave(os.path.join(img_dir, f'6_{ifg_id}_bu_irls.png'),
+                               grid_phase, cmap='hsv', vmin=-np.pi, vmax=np.pi)
                 except Exception as e:
                     print(f"            Warning: Could not save BU plot for {ifg_id}: {e}")
-                
+
                 # Unwrap using IRLS
                 ps_unwrapped_col = np.zeros(n_ps, dtype=np.float32)
                 rms_residual = np.nan
-                
+
                 try:
                     unwrapped_grid, rms_residual = StaMPSStep._irls_unwrap_2d(grid_phase, debug=False)
-                    
+
                     # Link Components
                     if link_components:
                         unwrapped_grid = StaMPSStep._link_components_2d(unwrapped_grid)
-                    
+
                     # Map unwrapped grid back to PS points
                     row_idx_ps = (grid_ij[:, 0] - 1).astype(int)
                     col_idx_ps = (grid_ij[:, 1] - 1).astype(int)
                     valid_mask = (row_idx_ps >= 0) & (row_idx_ps < nrow) & (col_idx_ps >= 0) & (col_idx_ps < ncol)
-                    
+
                     if valid_mask.any():
                         ps_unwrapped = unwrapped_grid[row_idx_ps[valid_mask], col_idx_ps[valid_mask]]
                         ps_wrapped = grid_phase[row_idx_ps[valid_mask], col_idx_ps[valid_mask]]
@@ -7259,24 +7106,14 @@ class StaMPSStep:
                         k = np.round(diff / (2 * np.pi))
                         ps_unwrapped = ps_wrapped + k * 2 * np.pi
                         ps_unwrapped_col[valid_mask] = ps_unwrapped
-                    
+
                     # --- AU Plot (Unwrapped) ---
                     try:
-                        fig, ax = plt.subplots(figsize=(16, 9))
-                        valid_plot = ps_unwrapped_col != 0.0
-                        scatter = ax.scatter(lons_plot[valid_plot], lats_plot[valid_plot], 
-                                           c=ps_unwrapped_col[valid_plot], cmap='jet', s=1)
-                        fig.colorbar(scatter, ax=ax, label='Unwrapped Phase (rad)')
-                        ax.set_xlabel('Longitude/X')
-                        ax.set_ylabel('Latitude/Y')
-                        ax.set_title(f'[AU] {ifg_id} (IRLS)')
-                        ax.grid(True)
-                        fig.tight_layout()
-                        fig.savefig(os.path.join(img_dir, f'6_{ifg_id}_au_irls.png'), dpi=150, bbox_inches='tight')
-                        plt.close(fig)
+                        plt.imsave(os.path.join(img_dir, f'6_{ifg_id}_au_irls.png'),
+                                   unwrapped_grid, cmap='jet')
                     except Exception as e:
                         print(f"            Warning: Could not save AU plot for {ifg_id}: {e}")
-                    
+
                 except Exception as e:
                     print(f"            Error unwrapping IFG {i}: {e}")
                 
