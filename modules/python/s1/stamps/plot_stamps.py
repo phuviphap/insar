@@ -147,6 +147,32 @@ def plot_step1(work_dir, patch_dirs):
         print(f"   [{patch_dir}] Saved: {out_file}")
 
 
+# ── Step 1b: all-IFG phase (optional, heavy) ─────────────────────────────────
+
+def plot_step1_ifgs(work_dir, patch_dirs):
+    """Step 1: phase of ALL interferograms at PS candidates (optional, slow for many IFGs)."""
+    for patch_dir in patch_dirs:
+        psver = _get_psver(work_dir, patch_dir, default=1)
+        ps_file = os.path.join(work_dir, patch_dir, f'step1/ps{psver}.mat')
+        ph_file = os.path.join(work_dir, patch_dir, f'step1/ph{psver}.mat')
+        out_file = os.path.join(work_dir, patch_dir, 'img_results', '1_phase_all_ifgs.png')
+
+        if not os.path.exists(ps_file) or not os.path.exists(ph_file):
+            print(f"   [{patch_dir}] step1 mat files not found, skipping")
+            continue
+
+        lonlat = sio.loadmat(ps_file)['lonlat']
+        ph = sio.loadmat(ph_file)['ph']
+        n_ifg = ph.shape[1]
+
+        phases = [np.angle(ph[:, i]) for i in range(n_ifg)]
+        lonlats = [lonlat] * n_ifg
+        titles = [f'Interferogram {i + 1}' for i in range(n_ifg)]
+
+        _phase_subplots(phases, lonlats, titles, out_file, s=1)
+        print(f"   [{patch_dir}] Saved: {out_file}")
+
+
 # ── Step 3 ────────────────────────────────────────────────────────────────────
 
 def plot_step3(work_dir, patch_dirs):
@@ -315,12 +341,13 @@ def plot_step7(work_dir, patch_dirs):
 # ── Dispatch ──────────────────────────────────────────────────────────────────
 
 PLOT_FUNCS = {
-    1: plot_step1,
-    3: plot_step3,
-    4: plot_step4,
-    5: plot_step5,
-    6: plot_step6,
-    7: plot_step7,
+    1:  plot_step1,        # mean amplitude (fast)
+    11: plot_step1_ifgs,   # all-IFG phase (slow, use when needed)
+    3:  plot_step3,
+    4:  plot_step4,
+    5:  plot_step5,
+    6:  plot_step6,
+    7:  plot_step7,
 }
 
 
@@ -334,8 +361,9 @@ if __name__ == '__main__':
     )
     parser.add_argument('action', choices=['plot'], help='Action (currently only "plot")')
     parser.add_argument(
-        'step', type=int, choices=[1, 3, 4, 5, 6, 7],
-        help='Step to plot: 1=initial, 3=ps_select, 4=ps_weed, 5=correct_phase, 6=unwrap, 7=velocity',
+        'step', type=int, choices=[1, 11, 3, 4, 5, 6, 7],
+        help='Step to plot: 1=mean_amp, 11=all-IFG phase (slow), 3=ps_select, '
+             '4=ps_weed, 5=correct_phase, 6=unwrap, 7=velocity',
     )
     parser.add_argument('project_name', help='Project name as defined in config.json')
     parser.add_argument(

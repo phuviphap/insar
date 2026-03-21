@@ -332,13 +332,13 @@ class StaMPSStep:
     def _ps_load_initial_gamma(self):
         """Load initial gamma data"""
         self.parms.load()
-        phname = os.path.join(self.current_result, self.patch_dir, 'pscands.1.ph')
-        ijname = os.path.join(self.current_result, self.patch_dir, 'pscands.1.ij')
-        llname = os.path.join(self.current_result, self.patch_dir, 'pscands.1.ll')
-        hgtname = os.path.join(self.current_result, self.patch_dir, 'pscands.1.hgt')
-        daname = os.path.join(self.current_result, self.patch_dir, 'pscands.1.da')
+        phname   = os.path.join(self.current_result, self.patch_dir, 'pscands.1.ph')
+        ijname   = os.path.join(self.current_result, self.patch_dir, 'pscands.1.ij')
+        llname   = os.path.join(self.current_result, self.patch_dir, 'pscands.1.ll')
+        hgtname  = os.path.join(self.current_result, self.patch_dir, 'pscands.1.hgt')
+        daname   = os.path.join(self.current_result, self.patch_dir, 'pscands.1.da')
         forcedname = os.path.join(self.current_result, self.patch_dir, 'pscands.1.forced')
-        pscname = os.path.join(self.current_result.replace("process", "input"), 'pscphase.in')
+        pscname  = os.path.join(self.current_result.replace("process", "input"), 'pscphase.in')
 
         self._update_psver(1, self.patch_dir)
 
@@ -348,206 +348,153 @@ class StaMPSStep:
                 ifgs = [line.strip() for line in f.readlines()]
         except FileNotFoundError:
             raise FileNotFoundError(f"{pscname} does not exist")
-        
+
         # Process IFGs
-        ifgs = ifgs[1:]  # Skip first line
+        ifgs = ifgs[1:]  # Skip first line (width)
         nb = len(ifgs[0])
         master_day = int(ifgs[0][nb-22:nb-14])
         n_ifg = len(ifgs)
         n_image = n_ifg
-        
-        # Process days
-        day = np.zeros(n_ifg)
-        for i in range(n_ifg):
-            day[i] = int(ifgs[i][nb-13:nb-5])
 
-        # Convert dates
-        year = np.floor(day/10000).astype(int)
-        month = np.floor((day - year*10000)/100).astype(int)
-        monthday = (day - year*10000 - month*100).astype(int)
-        day = np.array([pd.Timestamp(f"{y}-{m:02d}-{d:02d}").toordinal() for y, m, d in zip(year, month, monthday)])
-        
+        # Process days (vectorized)
+        day_raw = np.array([int(ifgs[i][nb-13:nb-5]) for i in range(n_ifg)])
+        year      = (day_raw // 10000).astype(int)
+        month     = ((day_raw - year * 10000) // 100).astype(int)
+        monthday  = (day_raw - year * 10000 - month * 100).astype(int)
+        day = np.array([pd.Timestamp(f"{y}-{m:02d}-{d:02d}").toordinal()
+                        for y, m, d in zip(year, month, monthday)])
+
         # Process master day
-        # master_day_yyyymmdd = master_day
-        year = int(np.floor(master_day/10000))
-        month = int(np.floor((master_day - year*10000)/100))
-        monthday = int(master_day - year*10000 - month*100)
-        master_day = pd.Timestamp(f"{year}-{month:02d}-{monthday:02d}").toordinal()
+        my = int(master_day // 10000)
+        mm = int((master_day - my * 10000) // 100)
+        md = int(master_day - my * 10000 - mm * 100)
+        master_day = pd.Timestamp(f"{my}-{mm:02d}-{md:02d}").toordinal()
 
         # Find master index
-        master_ix = np.sum(day < master_day)
+        master_ix = int(np.sum(day < master_day))
         if master_ix >= len(day) or day[master_ix] != master_day:
-            master_master_flag = False  # no null master-master ifg provided
+            master_master_flag = False
             day = np.concatenate([day[:master_ix], [master_day], day[master_ix:]])
         else:
-            master_master_flag = True  # yes, null master-master ifg provided
+            master_master_flag = True
 
-        ij = np.loadtxt(ijname)
+        # ── Fast text-file loading (pd.read_csv is 10-20× faster than np.loadtxt) ──
+        ij = pd.read_csv(ijname, sep=r'\s+', header=None, dtype=int,
+                         engine='c').values          # (n_ps, 3)
         n_ps = ij.shape[0]
 
-        rps = self.parms.get('range_pixel_spacing')
-        rgn = self.parms.get('near_range_slc')
-        se = self.parms.get('sar_to_earth_center')
-        re = self.parms.get('earth_radius_below_sensor')
-        rgc = self.parms.get('center_range_slc')
-        naz = self.parms.get('azimuth_lines')
-        prf = self.parms.get('prf')
+        rps  = self.parms.get('range_pixel_spacing')
+        rgn  = self.parms.get('near_range_slc')
+        se   = self.parms.get('sar_to_earth_center')
+        re   = self.parms.get('earth_radius_below_sensor')
+        rgc  = self.parms.get('center_range_slc')
+        naz  = self.parms.get('azimuth_lines')
+        prf  = self.parms.get('prf')
 
-        mean_az = naz/2-0.5
-        rg = rgn+ij[:, 2]*rps
-        look = np.arccos((se**2+rg**2-re**2)/(2*se*rg))
+        mean_az = naz / 2 - 0.5
+        rg   = rgn + ij[:, 2] * rps
+        look = np.arccos((se**2 + rg**2 - re**2) / (2 * se * rg))
 
         bperp_mat = np.zeros((n_ps, n_image), dtype=np.float32)
         for i in range(n_ifg):
-            basename = ifgs[i][:nb-5]+'.base'
-            B_TCN = [float(x) for x in self._fetch_baseline(basename)[0]]
+            basename = ifgs[i][:nb-5] + '.base'
+            B_TCN  = [float(x) for x in self._fetch_baseline(basename)[0]]
             BR_TCN = [float(x) for x in self._fetch_baseline(basename)[1]]
-            bc = B_TCN[1]+BR_TCN[1]*(ij[:, 2]-mean_az)/prf
-            bn = B_TCN[2]+BR_TCN[2]*(ij[:, 2]-mean_az)/prf
-            bperp_mat[:, i] = bc*np.cos(look)-bn*np.sin(look)
+            bc = B_TCN[1]  + BR_TCN[1]  * (ij[:, 2] - mean_az) / prf
+            bn = B_TCN[2]  + BR_TCN[2]  * (ij[:, 2] - mean_az) / prf
+            bperp_mat[:, i] = bc * np.cos(look) - bn * np.sin(look)
 
         bperp = np.mean(bperp_mat, axis=0)
-        if master_master_flag:
-            # Master-master ifg is already included, no change needed
-            pass
-        else:
+        if not master_master_flag:
             bperp = np.concatenate([bperp[:master_ix], [0], bperp[master_ix:]])
 
-        inci = np.arccos((se**2-re**2-rg**2)/(2*re*rg))
-        mean_incidence = np.mean(inci)
+        inci = np.arccos((se**2 - re**2 - rg**2) / (2 * re * rg))
+        mean_incidence = float(np.mean(inci))
         mean_range = rgc
 
-        # Read phase data
-        dtype = np.dtype('>f4')  # or '<f4' depending on `endian`
-        ph = np.zeros((n_ps, n_ifg), dtype=np.complex64)
-        with open(phname, 'rb') as fid:
-            for i in range(n_ifg):
-                ph_bit = np.fromfile(fid, dtype=dtype, count=n_ps * 2)
-                ph[:, i] = ph_bit[::2] + 1j * ph_bit[1::2]
-        
+        # ── Read phase: single bulk read instead of per-IFG loop ──────────────
+        ph_raw = np.fromfile(phname, dtype=np.dtype('>f4')).reshape(n_ifg, n_ps, 2)
+        ph = (ph_raw[:, :, 0] + 1j * ph_raw[:, :, 1]).astype(np.complex64).T  # (n_ps, n_ifg)
+
         # Handle master-master IFG
         if master_master_flag:
             ph[:, master_ix] = 1
         else:
-            ph = np.concatenate([ph[:, :master_ix], np.ones((n_ps, 1), dtype=ph.dtype), ph[:, master_ix:]], axis=1)
-            n_ifg += 1
+            ph = np.concatenate(
+                [ph[:, :master_ix], np.ones((n_ps, 1), dtype=np.complex64), ph[:, master_ix:]], axis=1)
+            n_ifg  += 1
             n_image += 1
 
-        # Read lonlat data
-        with open(llname, 'r') as f:
-            lonlat = np.loadtxt(f, dtype=np.float32).reshape(-1, 2)
+        # ── Fast text-file loading for lonlat ─────────────────────────────────
+        lonlat = pd.read_csv(llname, sep=r'\s+', header=None, dtype=np.float32,
+                             engine='c').values.reshape(-1, 2)  # (n_ps, 2)
 
-        # Read forced tag data
+        # Read forced tag
         if os.path.exists(forcedname):
-            forced_tag = np.loadtxt(forcedname, dtype=np.uint8).reshape(-1, 1)
+            forced_tag = pd.read_csv(forcedname, header=None, engine='c')[0].values.astype(
+                np.uint8).reshape(-1, 1)
         else:
-            forced_tag = np.zeros((ij.shape[0], 1), dtype=np.uint8)
+            forced_tag = np.zeros((n_ps, 1), dtype=np.uint8)
 
-        # Remove rows where lonlat has any NaNs
-        ix_nan = np.isnan(lonlat).sum(axis=1) >= 1
-        lonlat = lonlat[~ix_nan, :]
-        ij = ij[~ix_nan, :]
-        ph = np.delete(ph, ix_nan, axis=0)
-        bperp_mat = np.delete(bperp_mat, ix_nan, axis=0)
-        forced_tag = np.delete(forced_tag, ix_nan, axis=0)
+        # ── Filter 1: lonlat NaN (boolean indexing — no array copy overhead) ──
+        valid_ll = ~np.isnan(lonlat).any(axis=1)
+        if not valid_ll.all():
+            lonlat     = lonlat[valid_ll]
+            ij         = ij[valid_ll]
+            ph         = ph[valid_ll]
+            bperp_mat  = bperp_mat[valid_ll]
+            forced_tag = forced_tag[valid_ll]
+            inci_sub   = inci[valid_ll]
+        else:
+            inci_sub = inci.copy()
+
         n_ps = lonlat.shape[0]
 
-        # Calculate center coordinates
+        # Calculate center coordinates and sort
         ll0 = (np.amax(lonlat, axis=0) + np.amin(lonlat, axis=0)) / 2
-        xy = self._llh2local(lonlat.T, ll0).T * 1000
+        xy  = self._llh2local(lonlat.T, ll0).T * 1000
 
         # Rotate coordinates
         heading = float(self.parms.get('heading'))
         theta = (180 - heading) * np.pi / 180
         if theta > np.pi:
             theta -= 2 * np.pi
-
-        rotm = np.array([[np.cos(theta), np.sin(theta)], 
-                        [-np.sin(theta), np.cos(theta)]])
-        xy_T = xy.T  # Transpose for matrix multiplication: (2, n_ps)
-        xynew_T = rotm @ xy_T  # Result: (2, n_ps)
-        xynew = xynew_T.T  # Transpose back: (n_ps, 2)
-
-        # Check if rotation improves alignment
-        # Compare ranges: rotated should have smaller range in both x and y
-        # xy is (n_ps, 2), xynew is (n_ps, 2)
-        xy_range_x = np.max(xy[:, 0]) - np.min(xy[:, 0])
-        xy_range_y = np.max(xy[:, 1]) - np.min(xy[:, 1])
-        xynew_range_x = np.max(xynew[:, 0]) - np.min(xynew[:, 0])
-        xynew_range_y = np.max(xynew[:, 1]) - np.min(xynew[:, 1])
-        
-        if xynew_range_x < xy_range_x and xynew_range_y < xy_range_y:
+        rotm = np.array([[np.cos(theta), np.sin(theta)],
+                         [-np.sin(theta), np.cos(theta)]])
+        xynew = (rotm @ xy.T).T
+        if (np.ptp(xynew[:, 0]) < np.ptp(xy[:, 0]) and
+                np.ptp(xynew[:, 1]) < np.ptp(xy[:, 1])):
             xy = xynew
-            print(f"   -> Rotating by {theta * 180 / np.pi} degrees")
-            
+            print(f"   -> Rotating by {theta * 180 / np.pi:.2f} degrees")
 
-        # Convert to single precision and transpose
         xy = np.array(xy, dtype=np.float32)
-        # Sort by y then x (MATLAB: sortrows(xy,[2,1]))
         sort_ix = np.lexsort((xy[:, 0], xy[:, 1]))
-        xy = xy[sort_ix, :]
-        # Add PS numbers (1-based indexing like MATLAB)
+        xy = xy[sort_ix]
         xy = np.column_stack([np.arange(n_ps), xy])
-        # Round to mm (MATLAB: round(xy(:,2:3)*1000)/1000)
         xy[:, 1:3] = np.round(xy[:, 1:] * 1000) / 1000
 
-        # Update arrays with sorted indices
-        ph = ph[sort_ix, :]
-        ij = ij[sort_ix, :]
-        ij[:, 0] = np.arange(n_ps)
-        lonlat = lonlat[sort_ix, :]
-        bperp_mat = bperp_mat[sort_ix, :]
-        forced_tag = forced_tag[sort_ix, :]
+        # ── Apply sort to ALL arrays at once (single indexing per array) ──────
+        ph         = ph[sort_ix]
+        ij         = ij[sort_ix]
+        lonlat     = lonlat[sort_ix]
+        bperp_mat  = bperp_mat[sort_ix]
+        forced_tag = forced_tag[sort_ix]
+        inci_sub   = inci_sub[sort_ix]
 
-        # Remove rows where ph has any NaNs
-        ix_nan = np.isnan(ph).sum(axis=1) >= 1
-        lonlat = lonlat[~ix_nan, :]
-        ij = ij[~ix_nan, :]
-        xy = xy[~ix_nan, :]
-        ph = np.delete(ph, ix_nan, axis=0)
-        bperp_mat = np.delete(bperp_mat, ix_nan, axis=0)
-        forced_tag = np.delete(forced_tag, ix_nan, axis=0)
-        n_ps = lonlat.shape[0]
-
-        # Update the first column of ij and xy
-        ij[:, 0] = np.arange(n_ps)
-        xy[:, 0] = np.arange(n_ps)
-
-        # Remove rows where lonlat has a 0 in the first column (i.e., lon = 0)
-        ix_0 = np.where(lonlat[:, 0] == 0)[0]
-        lonlat = np.delete(lonlat, ix_0, axis=0)
-        ph = np.delete(ph, ix_0, axis=0)
-        bperp_mat = np.delete(bperp_mat, ix_0, axis=0)
-        ij = np.delete(ij, ix_0, axis=0)
-        xy = np.delete(xy, ix_0, axis=0)
-        forced_tag = np.delete(forced_tag, ix_0, axis=0)
+        # ── Filter 2: combined (ph NaN + lon==0) in a single boolean pass ─────
+        valid_final = ~np.isnan(ph).any(axis=1) & (lonlat[:, 0] != 0)
+        if not valid_final.all():
+            ph         = ph[valid_final]
+            lonlat     = lonlat[valid_final]
+            ij         = ij[valid_final]
+            xy         = xy[valid_final]
+            bperp_mat  = bperp_mat[valid_final]
+            forced_tag = forced_tag[valid_final]
+            inci_sub   = inci_sub[valid_final]
 
         n_ps = lonlat.shape[0]
-
-        # Update the first column again
         ij[:, 0] = np.arange(n_ps)
         xy[:, 0] = np.arange(n_ps)
-
-        # Plot phase data for all interferograms with lon/lat coordinates
-        if not os.path.exists(os.path.join(self.current_result, self.patch_dir, 'img_results', f'1_phase_all_ifgs.png')):
-            n_rows = int(np.ceil(np.sqrt(n_ifg)))
-            n_cols = int(np.ceil(n_ifg / n_rows))
-            plt.figure(figsize=(8*n_cols, 4*n_rows))
-            
-            for i in range(n_ifg):
-                plt.subplot(n_rows, n_cols, i+1)
-                sc = plt.scatter(lonlat[:, 0], lonlat[:, 1], c=np.angle(ph[:, i]), 
-                            cmap='jet', s=1)
-                plt.colorbar(sc, label='Phase (rad)')
-                plt.title(f'Interferogram {i+1}')
-                plt.xlabel('Longitude')
-                plt.ylabel('Latitude')
-            
-            plt.tight_layout()
-            plt.savefig(os.path.join(self.current_result, 
-                                    self.patch_dir, 'img_results', f'1_phase_all_ifgs.png'))
-            plt.clf()
-            plt.close()
 
         ifgday = np.zeros((n_ifg, 2))
         for i in range(n_ifg):
@@ -582,28 +529,20 @@ class StaMPSStep:
         # Save baseline data
         sio.savemat(os.path.join(self.current_result, self.patch_dir, f'step1/bp{self.psver}.mat'), {'bperp_mat': bperp_mat})
 
-        # Save look angle data
-        la = inci[sort_ix]
-        la = np.delete(la, ix_nan, axis=0)
-        la = np.delete(la, ix_0, axis=0)
-        sio.savemat(os.path.join(self.current_result, self.patch_dir, f'step1/la{self.psver}.mat'), {'la': la})
+        # Save look angle (inci_sub already sorted and filtered in-line above)
+        sio.savemat(os.path.join(self.current_result, self.patch_dir, f'step1/la{self.psver}.mat'), {'la': inci_sub})
 
         # Handle DA file if it exists
         if os.path.exists(daname):
-            D_A = np.loadtxt(daname)
-            D_A = D_A[sort_ix]
-            D_A = np.delete(D_A, ix_nan, axis=0)
-            D_A = np.delete(D_A, ix_0, axis=0)
+            D_A = pd.read_csv(daname, header=None, engine='c')[0].values.astype(np.float64)
+            D_A = D_A[valid_ll][sort_ix][valid_final]
             sio.savemat(os.path.join(self.current_result, self.patch_dir, f'step1/da{self.psver}.mat'), {'D_A': D_A})
 
         # Handle height file if it exists
         if os.path.exists(hgtname):
-            with open(hgtname, 'rb') as f:
-                hgt = np.fromfile(f, dtype='>f4').reshape(-1, 1)
-                hgt = hgt[sort_ix]
-                hgt = np.delete(hgt, ix_nan, axis=0)
-                hgt = np.delete(hgt, ix_0, axis=0)
-                sio.savemat(os.path.join(self.current_result, self.patch_dir, f'step1/hgt{self.psver}.mat'), {'hgt': hgt})
+            hgt = np.fromfile(hgtname, dtype='>f4').reshape(-1, 1)
+            hgt = hgt[valid_ll][sort_ix][valid_final]
+            sio.savemat(os.path.join(self.current_result, self.patch_dir, f'step1/hgt{self.psver}.mat'), {'hgt': hgt})
 
     ########## Estimate PS coherence, phase, and range error ##########
     
