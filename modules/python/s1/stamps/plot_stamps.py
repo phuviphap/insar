@@ -233,11 +233,25 @@ def plot_step4(work_dir, patch_dirs):
 # ── Step 5 ────────────────────────────────────────────────────────────────────
 
 def plot_step5(work_dir, patch_dirs):
-    """Step 5: range-corrected and re-referenced phase."""
+    """Step 5: phase merge (step4 output) + range-corrected and re-referenced phase."""
     for patch_dir in patch_dirs:
         psver = _get_psver(work_dir, patch_dir, default=2)
-        rc_file = os.path.join(work_dir, patch_dir, f'step5/rc{psver}.mat')
+
+        # --- 5_ps_ph_merge: wrapped phase from step4 output (input to step5) ---
+        ph_file = os.path.join(work_dir, patch_dir, f'step4/ph{psver}.mat')
         ps_file = os.path.join(work_dir, patch_dir, f'step4/ps{psver}.mat')
+        if os.path.exists(ph_file) and os.path.exists(ps_file):
+            ph = sio.loadmat(ph_file)['ph']
+            lonlat = sio.loadmat(ps_file)['lonlat']
+            n_ifg = ph.shape[1]
+            phases = [np.angle(ph[:, i]) for i in range(n_ifg)]
+            lonlats = [lonlat] * n_ifg
+            titles = [f'Interferogram {i + 1}' for i in range(n_ifg)]
+            out_file = os.path.join(work_dir, patch_dir, f'img_results/5_ps_ph_merge_{psver}.png')
+            _phase_subplots(phases, lonlats, titles, out_file)
+            print(f"   [{patch_dir}] Saved: {out_file}")
+
+        rc_file = os.path.join(work_dir, patch_dir, f'step5/rc{psver}.mat')
 
         if not os.path.exists(rc_file):
             print(f"   [{patch_dir}] {rc_file} not found, skipping")

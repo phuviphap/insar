@@ -3727,41 +3727,7 @@ class StaMPSStep:
                 print(f"      {i+1:3d} {date.strftime('%Y-%b-%d')} {ifg_std[i]/180*np.pi*self.parms['lambda']/4/np.pi*1000:3.6f} mm")
 
         sio.savemat(os.path.join(self.config['processing_parameters']['current_result'], self.patch_dir, ifgstdname), {'ifg_std': ifg_std})
-        
-        # Plot phase patch for each interferogram
-        # Load data
-        ph = sio.loadmat(f"{self.config['processing_parameters']['current_result']}/{self.patch_dir}/step4/ph{self.psver}.mat")['ph']
-        ps = sio.loadmat(f"{self.config['processing_parameters']['current_result']}/{self.patch_dir}/step4/ps{self.psver}.mat")
-        lonlat = ps['lonlat']
 
-        # Get number of interferograms
-        n_ifg = ph.shape[1]
-
-        # Create subplot grid
-        n_rows = int(np.ceil(np.sqrt(n_ifg)))
-        n_cols = int(np.ceil(n_ifg / n_rows))
-
-        plt.figure(figsize=(10*n_cols, 6*n_rows))
-
-        # Plot phase for each interferogram
-        for i in range(n_ifg):
-            plt.subplot(n_rows, n_cols, i+1)
-            
-            # Get valid data points (non-zero/non-nan values)
-            valid_idx = ~np.isnan(ph[:,i]) & (ph[:,i] != 0)
-            
-            plt.scatter(lonlat[:,0], lonlat[:,1], 
-                    c=np.angle(ph[:, i]),
-                    cmap='hsv', vmin=-np.pi, vmax=np.pi, s=1)
-            plt.colorbar(label='Phase (rad)')
-            plt.xlabel('Longitude')
-            plt.ylabel('Latitude')
-            plt.title(f'Interferogram {i+1}')
-
-        plt.tight_layout()
-        plt.savefig(f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/img_results/5_ps_ph_merge_{self.psver}.png')
-        plt.close()
-        
     ########## Unwraping phase ##########
     def _ps_plot_tca(self, aps, aps_flag):
         """Process and return the selected APS correction and a string describing the correction.
