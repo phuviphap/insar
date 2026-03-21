@@ -1108,12 +1108,13 @@ class StaMPSStep:
                                low_pass, gauss_kern_2d, device, osf_r=0, mini_batch=None):
         """GPU-accelerated per-pixel CLAP smoothing for _ps_select (step 3).
 
-        Extracts a n_win×n_win window for each PS pixel, applies CLAP filtering,
-        and returns the filtered value at the center pixel for all interferograms.
-        Processes pixels in mini-batches to stay within GPU memory (auto-sized).
+        Primary path: ph_pad is uploaded to GPU once; every window extraction,
+        FFT and center-pixel read happens entirely on GPU — no large H2D transfer
+        per mini-batch, keeping the GPU fully saturated.
 
-        Window assembly and center-pixel extraction are fully vectorised (no Python
-        loops over pixels), keeping the GPU fed continuously.
+        Fallback (OOM): CPU numpy fancy-index per batch + H2D transfer, with a
+        background thread building the next batch while the GPU processes the
+        current one (double-buffered pipeline).
 
         Args:
             ph_grid:      (n_i, n_j, n_ifg) complex64
@@ -1131,87 +1132,160 @@ class StaMPSStep:
             ph_patch2_out: (n_ps, n_ifg) complex64
         """
         import torch
+        from concurrent.futures import ThreadPoolExecutor
 
         n_ps = len(ps_ij_all)
         n_i, n_j, n_ifg = ph_grid.shape
 
-        # Auto-size mini_batch: target ~60 % of free GPU memory
+        # Pad for boundary windows once (CPU side; may also be uploaded to GPU)
+        ph_pad_np = np.pad(ph_grid, ((0, n_win), (0, n_win), (0, 0)), mode='constant')
+
+        # --- Try to keep entire padded grid on GPU (eliminates per-batch H2D) ---
+        try:
+            ph_pad_t = torch.from_numpy(ph_pad_np).to(device)
+            gpu_grid = True
+        except Exception:
+            ph_pad_t = None
+            gpu_grid = False
+
+        # Auto-size mini_batch from remaining free VRAM
         if mini_batch is None:
             try:
                 free_mem = torch.cuda.mem_get_info(device)[0]
-                bytes_per_ps = n_win * n_win * n_ifg * 8 * 4  # x4 for intermediates
-                mini_batch = max(256, min(n_ps, int(free_mem * 0.6 / bytes_per_ps)))
+                # working set per pixel: n_win²·n_ifg·8 bytes × ~4 intermediates
+                wpp = n_win * n_win * n_ifg * 8 * 4
+                mini_batch = max(512, min(n_ps, int(free_mem * 0.7 / wpp)))
             except Exception:
                 mini_batch = 512
 
         ph_out = np.zeros((n_ps, n_ifg), dtype=np.complex64)
 
-        # Pad ph_grid so boundary windows (where jb+n_win > n_j) are zero-filled
-        # instead of raising IndexError.  Padding by n_win is always sufficient.
-        ph_pad = np.pad(ph_grid, ((0, n_win), (0, n_win), (0, 0)), mode='constant')
+        # Pre-compute constant GPU tensors
+        low_pass_t = torch.from_numpy(low_pass.astype(np.float32)).to(device)
+        gk_rfft    = torch.fft.rfft2(
+            torch.from_numpy(gauss_kern_2d.astype(np.float32)).to(device))
+        gk_rfft_b  = gk_rfft[None, None]           # (1, 1, nw, nw//2+1)
+        lp_b       = low_pass_t[None, None]         # (1, 1, nw, nw)
 
-        # Pre-compute constant GPU tensors once
-        low_pass_t  = torch.from_numpy(low_pass.astype(np.float32)).to(device)       # (nw, nw)
-        gk_rfft     = torch.fft.rfft2(
-            torch.from_numpy(gauss_kern_2d.astype(np.float32)).to(device))           # (nw, nw//2+1)
-        gk_rfft_b   = gk_rfft.unsqueeze(0).unsqueeze(0)                              # (1, 1, nw, nw//2+1)
-        lp_b        = low_pass_t.unsqueeze(0).unsqueeze(0)                           # (1, 1, nw, nw)
+        # GPU index offsets (used in primary path)
+        row_off_t  = torch.arange(n_win, device=device, dtype=torch.long)
+        col_off_t  = torch.arange(n_win, device=device, dtype=torch.long)
+        ifg_arange = torch.arange(n_ifg, device=device)
 
-        # Row/col offset grids (CPU, reused each batch)
-        row_off = np.arange(n_win, dtype=np.int64)   # (n_win,)
-        col_off = np.arange(n_win, dtype=np.int64)   # (n_win,)
+        # CPU index offsets (used in fallback path)
+        row_off_np = np.arange(n_win, dtype=np.int64)
+        col_off_np = np.arange(n_win, dtype=np.int64)
+        ifg_np     = np.arange(n_ifg)
 
-        for bs in range(0, n_ps, mini_batch):
-            be  = min(bs + mini_batch, n_ps)
-            nb  = be - bs
-
-            # --- Vectorised window assembly (no Python loop over pixels) ---
-            ib  = i_mins[bs:be].astype(np.int64)     # (nb,)
-            jb  = j_mins[bs:be].astype(np.int64)     # (nb,)
-
-            # ri: (nb, n_win, 1)  ci: (nb, 1, n_win)  → broadcast → (nb, n_win, n_win)
-            ri  = ib[:, None, None] + row_off[None, :, None]
-            ci  = jb[:, None, None] + col_off[None, None, :]
-            wins = ph_pad[ri, ci, :]                 # (nb, n_win, n_win, n_ifg)
-
-            # Center pixel offsets within each window (always valid given i_mins clamping)
-            bsi = (ps_ij_all[bs:be, 0] - ib).clip(0, n_win - 1).astype(np.int32)   # (nb,)
-            bsj = (ps_ij_all[bs:be, 1] - jb).clip(0, n_win - 1).astype(np.int32)   # (nb,)
-
-            # Zero center pixels (osf neighborhood) — vectorised over pixels
-            nb_idx = np.arange(nb)
+        # ------------------------------------------------------------------ #
+        #  Helper: build one CPU batch (used only in the fallback path)       #
+        # ------------------------------------------------------------------ #
+        def _build_cpu_batch(bs, be):
+            nb_ = be - bs
+            ib_ = i_mins[bs:be].astype(np.int64)
+            jb_ = j_mins[bs:be].astype(np.int64)
+            ri_ = ib_[:, None, None] + row_off_np[None, :, None]
+            ci_ = jb_[:, None, None] + col_off_np[None, None, :]
+            w_  = ph_pad_np[ri_, ci_, :]                          # (nb, nw, nw, n_ifg)
+            bs_ = (ps_ij_all[bs:be, 0] - ib_).clip(0, n_win - 1).astype(np.int32)
+            bsj_= (ps_ij_all[bs:be, 1] - jb_).clip(0, n_win - 1).astype(np.int32)
+            idx_ = np.arange(nb_)
             for di in range(-osf_r, osf_r + 1):
                 for dj in range(-osf_r, osf_r + 1):
-                    wins[nb_idx,
-                         np.clip(bsi + di, 0, n_win - 1),
-                         np.clip(bsj + dj, 0, n_win - 1), :] = 0
+                    w_[idx_, np.clip(bs_+di, 0, n_win-1),
+                             np.clip(bsj_+dj, 0, n_win-1), :] = 0
+            return np.ascontiguousarray(w_.transpose(0, 3, 1, 2)), bs_, bsj_
 
-            # Transfer to GPU: transpose to (nb, n_ifg, nw, nw) then flatten IFG axis
-            wins_np = np.ascontiguousarray(wins.transpose(0, 3, 1, 2))             # (nb, n_ifg, nw, nw)
-            wins_t  = torch.from_numpy(wins_np).to(device).reshape(nb * n_ifg, n_win, n_win)
+        # ------------------------------------------------------------------ #
+        #  Shared GPU compute kernel (wins_t already on GPU as flat tensor)   #
+        # ------------------------------------------------------------------ #
+        def _gpu_compute(wins_t, nb):
+            fft_t   = torch.fft.fft2(wins_t)                        # (nb*n_ifg, nw, nw)
+            H       = torch.abs(fft_t).reshape(nb, n_ifg, n_win, n_win)
+            H       = torch.fft.irfft2(torch.fft.rfft2(H) * gk_rfft_b, s=(n_win, n_win))
+            H       = torch.clamp(H, min=0.0)
+            meanH   = H.mean(dim=(-2, -1), keepdim=True)
+            H       = torch.where(meanH != 0, H / (meanH + 1e-10), H)
+            G       = (torch.clamp(H ** alpha - 1, min=0.0) * beta + lp_b).to(torch.complex64)
+            ph_filt = torch.fft.ifft2(fft_t.reshape(nb, n_ifg, n_win, n_win) * G)
+            del fft_t, H, G
+            return ph_filt                                           # (nb, n_ifg, nw, nw)
 
-            fft_t  = torch.fft.fft2(wins_t)                                        # (nb*n_ifg, nw, nw)
-            H      = torch.abs(fft_t).reshape(nb, n_ifg, n_win, n_win)
+        # ================================================================== #
+        #  PRIMARY PATH: ph_pad lives on GPU — zero CPU↔GPU traffic per batch #
+        # ================================================================== #
+        if gpu_grid:
+            nb_t_cache = {}  # cache arange tensors by size
 
-            H_rf   = torch.fft.rfft2(H)
-            H      = torch.fft.irfft2(H_rf * gk_rfft_b, s=(n_win, n_win))
-            H      = torch.clamp(H, min=0.0)
+            for bs in range(0, n_ps, mini_batch):
+                be  = min(bs + mini_batch, n_ps)
+                nb  = be - bs
 
-            meanH  = H.mean(dim=(-2, -1), keepdim=True)
-            H      = torch.where(meanH != 0, H / (meanH + 1e-10), H)
-            G      = (torch.clamp(H ** alpha - 1, min=0.0) * beta + lp_b).to(torch.complex64)
+                ib_t  = torch.from_numpy(i_mins[bs:be].astype(np.int64)).to(device)
+                jb_t  = torch.from_numpy(j_mins[bs:be].astype(np.int64)).to(device)
 
-            ph_filt = torch.fft.ifft2(fft_t.reshape(nb, n_ifg, n_win, n_win) * G)  # (nb, n_ifg, nw, nw)
+                # Window extraction on GPU: (nb, nw, nw, n_ifg)
+                ri_t  = (ib_t[:, None, None] + row_off_t[None, :, None]).expand(-1, n_win, n_win)
+                ci_t  = (jb_t[:, None, None] + col_off_t[None, None, :]).expand(-1, n_win, n_win)
+                wins_t = ph_pad_t[ri_t, ci_t, :]
 
-            # --- Vectorised center-pixel extraction (no Python loop) ---
-            ph_filt_np = ph_filt.cpu().numpy()                                      # (nb, n_ifg, nw, nw)
-            ifg_idx    = np.arange(n_ifg)
-            ph_out[bs:be, :] = ph_filt_np[
-                np.arange(nb)[:, None], ifg_idx[None, :],
-                bsi[:, None], bsj[:, None]
-            ].astype(np.complex64)
+                bsi_t = (torch.from_numpy(ps_ij_all[bs:be, 0].astype(np.int64)).to(device)
+                         - ib_t).clamp(0, n_win - 1)
+                bsj_t = (torch.from_numpy(ps_ij_all[bs:be, 1].astype(np.int64)).to(device)
+                         - jb_t).clamp(0, n_win - 1)
 
-            del wins_t, fft_t, H, G, ph_filt
+                # Zero center pixels on GPU
+                if nb not in nb_t_cache:
+                    nb_t_cache[nb] = torch.arange(nb, device=device)
+                nb_t = nb_t_cache[nb]
+                for di in range(-osf_r, osf_r + 1):
+                    for dj in range(-osf_r, osf_r + 1):
+                        wins_t[nb_t,
+                               (bsi_t + di).clamp(0, n_win - 1),
+                               (bsj_t + dj).clamp(0, n_win - 1), :] = 0
+
+                wins_t = wins_t.permute(0, 3, 1, 2).contiguous().reshape(nb * n_ifg, n_win, n_win)
+                ph_filt = _gpu_compute(wins_t, nb)
+
+                # Center-pixel extraction on GPU, then single small D2H copy
+                ph_batch = ph_filt[
+                    torch.arange(nb, device=device)[:, None],
+                    ifg_arange[None, :],
+                    bsi_t[:, None], bsj_t[:, None]
+                ]
+                ph_out[bs:be, :] = ph_batch.cpu().numpy().astype(np.complex64)
+                del wins_t, ph_filt, ph_batch
+
+            return ph_out
+
+        # ================================================================== #
+        #  FALLBACK PATH: CPU extraction + H2D, double-buffered pipeline      #
+        # ================================================================== #
+        batches = [(bs, min(bs + mini_batch, n_ps))
+                   for bs in range(0, n_ps, mini_batch)]
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            # Pre-fetch first batch on background thread
+            fut = pool.submit(_build_cpu_batch, *batches[0])
+
+            for idx, (bs, be) in enumerate(batches):
+                nb = be - bs
+                wins_np, bsi, bsj = fut.result()
+
+                # Start next batch on background thread while GPU works
+                if idx + 1 < len(batches):
+                    fut = pool.submit(_build_cpu_batch, *batches[idx + 1])
+
+                wins_t  = torch.from_numpy(wins_np).to(device, non_blocking=True).reshape(
+                    nb * n_ifg, n_win, n_win)
+                ph_filt = _gpu_compute(wins_t, nb)
+
+                ph_filt_np = ph_filt.cpu().numpy()
+                ph_out[bs:be, :] = ph_filt_np[
+                    np.arange(nb)[:, None], ifg_np[None, :],
+                    bsi[:, None], bsj[:, None]
+                ].astype(np.complex64)
+                del wins_t, ph_filt
 
         return ph_out
 
@@ -1220,9 +1294,10 @@ class StaMPSStep:
                                     low_pass, gauss_kern_2d, osf_r=0, mini_batch=1024):
         """CPU batch FFT smoothing for _ps_select (step 3).
 
-        Window assembly and center-pixel extraction are fully vectorised (no Python
-        loops over pixels).  FFTs use scipy.fft with workers=-1 to saturate all
-        CPU cores, replacing the single-threaded numpy.fft path.
+        Uses a double-buffered pipeline so that window assembly (numpy fancy-
+        index, single thread) overlaps with scipy.fft multi-core FFT computation:
+        while batch k is being processed by all CPU cores, a background thread
+        builds batch k+1.  This keeps all cores busy continuously.
 
         Args:
             ph_grid:       (n_i, n_j, n_ifg) complex64
@@ -1234,78 +1309,81 @@ class StaMPSStep:
             low_pass:      (n_win, n_win) float32 low-pass filter
             gauss_kern_2d: (n_win, n_win) float32 circular Gaussian kernel
             osf_r:         oversampling radius (pixels to zero around centre)
-            mini_batch:    pixels per batch (tune to L3 cache; 1024 is a good default)
+            mini_batch:    pixels per batch
         Returns:
             ph_patch2_out: (n_ps, n_ifg) complex64
         """
         from scipy.fft import fft2 as sfft2, ifft2 as sifft2, rfft2 as srfft2, irfft2 as sirfft2
+        from concurrent.futures import ThreadPoolExecutor
 
         n_ps = len(ps_ij_all)
         n_i, n_j, n_ifg = ph_grid.shape
 
         ph_out = np.zeros((n_ps, n_ifg), dtype=np.complex64)
 
-        # Pre-compute constants
-        gk_rfft = srfft2(gauss_kern_2d, workers=-1)                      # (n_win, n_win//2+1)
-        lp_b    = np.asarray(low_pass, dtype=np.float32)[np.newaxis, np.newaxis, :, :]  # (1,1,nw,nw)
-        gk_b    = gk_rfft[np.newaxis, np.newaxis, :, :]                  # (1, 1, nw, nw//2+1)
+        gk_rfft = srfft2(gauss_kern_2d, workers=-1)
+        lp_b    = np.asarray(low_pass, dtype=np.float32)[None, None, :, :]   # (1,1,nw,nw)
+        gk_b    = gk_rfft[None, None, :, :]                                   # (1,1,nw,nw//2+1)
 
-        # Pad ph_grid so boundary windows are zero-filled rather than out-of-bounds
-        ph_pad = np.pad(ph_grid, ((0, n_win), (0, n_win), (0, 0)), mode='constant')
+        ph_pad  = np.pad(ph_grid, ((0, n_win), (0, n_win), (0, 0)), mode='constant')
 
-        # Row/col offset grids (reused each batch)
         row_off = np.arange(n_win, dtype=np.int64)
         col_off = np.arange(n_win, dtype=np.int64)
         ifg_idx = np.arange(n_ifg)
 
-        for bs in range(0, n_ps, mini_batch):
-            be  = min(bs + mini_batch, n_ps)
-            nb  = be - bs
-
-            # --- Vectorised window assembly (no Python loop over pixels) ---
-            ib  = i_mins[bs:be].astype(np.int64)     # (nb,)
-            jb  = j_mins[bs:be].astype(np.int64)     # (nb,)
-
-            # ri: (nb, n_win, 1)  ci: (nb, 1, n_win)  → broadcast → (nb, n_win, n_win)
-            ri   = ib[:, None, None] + row_off[None, :, None]
-            ci   = jb[:, None, None] + col_off[None, None, :]
-            wins = ph_pad[ri, ci, :]                 # (nb, n_win, n_win, n_ifg)
-
-            # Center pixel offsets within each window
-            bsi = (ps_ij_all[bs:be, 0] - ib).clip(0, n_win - 1).astype(np.int32)   # (nb,)
-            bsj = (ps_ij_all[bs:be, 1] - jb).clip(0, n_win - 1).astype(np.int32)   # (nb,)
-
-            # Zero center pixels (osf neighborhood) — vectorised over pixels
-            nb_idx = np.arange(nb)
+        def _build_batch(bs, be):
+            """Assemble window array for pixel slice [bs:be] — runs in background."""
+            nb_ = be - bs
+            ib_ = i_mins[bs:be].astype(np.int64)
+            jb_ = j_mins[bs:be].astype(np.int64)
+            ri_ = ib_[:, None, None] + row_off[None, :, None]
+            ci_ = jb_[:, None, None] + col_off[None, None, :]
+            w_  = ph_pad[ri_, ci_, :]                              # (nb, nw, nw, n_ifg)
+            bs_ = (ps_ij_all[bs:be, 0] - ib_).clip(0, n_win - 1).astype(np.int32)
+            bj_ = (ps_ij_all[bs:be, 1] - jb_).clip(0, n_win - 1).astype(np.int32)
+            idx_ = np.arange(nb_)
             for di in range(-osf_r, osf_r + 1):
                 for dj in range(-osf_r, osf_r + 1):
-                    wins[nb_idx,
-                         np.clip(bsi + di, 0, n_win - 1),
-                         np.clip(bsj + dj, 0, n_win - 1), :] = 0
+                    w_[idx_, np.clip(bs_+di, 0, n_win-1),
+                             np.clip(bj_+dj, 0, n_win-1), :] = 0
+            # Transpose to (nb, n_ifg, nw, nw) and flatten IFG axis for FFT
+            return np.ascontiguousarray(w_.transpose(0, 3, 1, 2)), bs_, bj_
 
-            # Batch FFT on all (nb * n_ifg) windows in parallel across CPU cores
-            wins_r = np.ascontiguousarray(wins.transpose(0, 3, 1, 2)).reshape(nb * n_ifg, n_win, n_win)
-            fft_b  = sfft2(wins_r, workers=-1)                           # (nb*n_ifg, nw, nw)
+        batches = [(bs, min(bs + mini_batch, n_ps))
+                   for bs in range(0, n_ps, mini_batch)]
 
-            H = np.abs(fft_b).reshape(nb, n_ifg, n_win, n_win).astype(np.float32)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            # Pre-fetch first batch while setup finishes
+            fut = pool.submit(_build_batch, *batches[0])
 
-            H_rf = srfft2(H, axes=(-2, -1), workers=-1)
-            H    = sirfft2(H_rf * gk_b, s=(n_win, n_win), axes=(-2, -1), workers=-1)
-            np.maximum(H, 0.0, out=H)
+            for idx, (bs, be) in enumerate(batches):
+                nb = be - bs
+                wins_np, bsi, bsj = fut.result()          # (nb, n_ifg, nw, nw)
 
-            meanH = H.mean(axis=(-2, -1), keepdims=True)
-            H     = np.where(meanH != 0, H / (meanH + 1e-10), H)
+                # Launch next batch assembly in background
+                if idx + 1 < len(batches):
+                    fut = pool.submit(_build_batch, *batches[idx + 1])
 
-            G = (np.maximum(H ** alpha - 1, 0.0) * beta + lp_b).astype(np.complex64)
+                # All FFTs use every available core (scipy.fft workers=-1)
+                wins_r = wins_np.reshape(nb * n_ifg, n_win, n_win)
+                fft_b  = sfft2(wins_r, workers=-1)                  # (nb*n_ifg, nw, nw)
 
-            ph_filt = sifft2(fft_b.reshape(nb, n_ifg, n_win, n_win) * G,
-                             axes=(-2, -1), workers=-1)                  # (nb, n_ifg, nw, nw)
+                H = np.abs(fft_b).reshape(nb, n_ifg, n_win, n_win).astype(np.float32)
+                H = sirfft2(srfft2(H, axes=(-2,-1), workers=-1) * gk_b,
+                            s=(n_win, n_win), axes=(-2,-1), workers=-1)
+                np.maximum(H, 0.0, out=H)
 
-            # --- Vectorised center-pixel extraction (no Python loop) ---
-            ph_out[bs:be, :] = ph_filt[
-                np.arange(nb)[:, None], ifg_idx[None, :],
-                bsi[:, None], bsj[:, None]
-            ].astype(np.complex64)
+                meanH = H.mean(axis=(-2,-1), keepdims=True)
+                H     = np.where(meanH != 0, H / (meanH + 1e-10), H)
+                G     = (np.maximum(H**alpha - 1, 0.0) * beta + lp_b).astype(np.complex64)
+
+                ph_filt = sifft2(fft_b.reshape(nb, n_ifg, n_win, n_win) * G,
+                                 axes=(-2,-1), workers=-1)
+
+                ph_out[bs:be, :] = ph_filt[
+                    np.arange(nb)[:, None], ifg_idx[None, :],
+                    bsi[:, None], bsj[:, None]
+                ].astype(np.complex64)
 
         return ph_out
 
