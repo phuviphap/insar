@@ -61,6 +61,21 @@ def _clap_strip_worker(args):
     return row_start, row_end, ph_filtered[pad_top:trim_end, :, :]
 
 
+def _matlab_polyfit_polyval_deg3(x, y, x_eval):
+    """Match MATLAB [p,S,mu]=polyfit(x,y,3); polyval(p,x_eval,[],mu) (StaMPS ps_select.m)."""
+    x = np.asarray(x, dtype=np.float64).ravel()
+    y = np.asarray(y, dtype=np.float64).ravel()
+    if x.shape[0] != y.shape[0]:
+        raise ValueError("polyfit x,y length mismatch")
+    mu1 = np.mean(x)
+    mu2 = np.std(x, ddof=1)
+    if mu2 == 0:
+        mu2 = 1.0
+    xhat = (x - mu1) / mu2
+    p = np.polyfit(xhat, y, 3)
+    x_eval_hat = (np.asarray(x_eval, dtype=np.float64) - mu1) / mu2
+    return np.polyval(p, x_eval_hat)
+
 
 class StaMPSStep:
     def __init__(self, parms: Parms = None, est_gamma_flag=None, patch_list_file=None, stamps_PART_limitation=None):
@@ -1204,8 +1219,10 @@ class StaMPSStep:
             H       = torch.abs(fft_t).reshape(nb, n_ifg, n_win, n_win)
             H       = torch.fft.irfft2(torch.fft.rfft2(H) * gk_rfft_b, s=(n_win, n_win))
             H       = torch.clamp(H, min=0.0)
-            meanH   = H.mean(dim=(-2, -1), keepdim=True)
-            H       = torch.where(meanH != 0, H / (meanH + 1e-10), H)
+            # Median over spatial dims per (batch, ifg) — matches clap_filt_patch.m (median(H(:)))
+            H_flat  = H.reshape(nb, n_ifg, -1)
+            medianH = torch.median(H_flat, dim=-1, keepdim=False).values[..., None, None]
+            H       = torch.where(medianH != 0, H / (medianH + 1e-10), H)
             G       = (torch.clamp(H ** alpha - 1, min=0.0) * beta + lp_b).to(torch.complex64)
             ph_filt = torch.fft.ifft2(fft_t.reshape(nb, n_ifg, n_win, n_win) * G)
             del fft_t, H, G
@@ -1373,9 +1390,12 @@ class StaMPSStep:
                             s=(n_win, n_win), axes=(-2,-1), workers=-1)
                 np.maximum(H, 0.0, out=H)
 
-                meanH = H.mean(axis=(-2,-1), keepdims=True)
-                H     = np.where(meanH != 0, H / (meanH + 1e-10), H)
-                G     = (np.maximum(H**alpha - 1, 0.0) * beta + lp_b).astype(np.complex64)
+                # Median over spatial dims per (batch, ifg) — matches clap_filt_patch.m (median(H(:)))
+                medianH = np.median(H.reshape(nb, n_ifg, -1), axis=-1, keepdims=True)[
+                    ..., np.newaxis
+                ]  # (nb, n_ifg, 1, 1)
+                H       = np.where(medianH != 0, H / (medianH + 1e-10), H)
+                G       = (np.maximum(H**alpha - 1, 0.0) * beta + lp_b).astype(np.complex64)
 
                 ph_filt = sifft2(fft_b.reshape(nb, n_ifg, n_win, n_win) * G,
                                  axes=(-2,-1), workers=-1)
@@ -2031,10 +2051,15 @@ class StaMPSStep:
                     min_coh_local[bin_idx] = np.nan
                     continue
 
-                pr_slice = percent_rand[min_fit_ix:max_fit_ix]
-                fit_range = np.linspace(min_fit_ix * 0.01, (max_fit_ix - 1) * 0.01, len(pr_slice))
-                coeffs = np.polyfit(pr_slice, fit_range, 3)
-                min_coh_local[bin_idx] = np.polyval(coeffs, self.max_percent_rand)
+                # Inclusive end like MATLAB percent_rand(min_fit_ix:max_fit_ix); y = [m*0.01:0.01:M*0.01]
+                pr_slice = percent_rand[min_fit_ix:max_fit_ix + 1]
+                n_pts = len(pr_slice)
+                fit_range = np.linspace(
+                    (min_fit_ix + 1) * 0.01, (max_fit_ix + 1) * 0.01, n_pts
+                )
+                min_coh_local[bin_idx] = _matlab_polyfit_polyval_deg3(
+                    pr_slice, fit_range, self.max_percent_rand
+                )
 
             return min_coh_local
 
@@ -2102,6 +2127,8 @@ class StaMPSStep:
             print(f'      -> {n_ps} PS left after pps rejection (protected points exempt)')
 
         if reselect != 1:
+            _n_invalid_smooth = 0
+            _n_nan_topofit = 0
             if reselect != 2:
                 for i in range(len(drop_ifg_index)):
                     ifg_day = self._datenum_to_datetime(ps['day'].flatten()[drop_ifg_index[i] - 1])
@@ -2109,73 +2136,85 @@ class StaMPSStep:
                         print(f'   -> {ifg_day.strftime("%Y-%m-%d")}-{ifg_day.strftime("%Y-%m-%d")} is dropped from noise re-estimation')
                     else:
                         print(f'   -> {ifg_day.strftime("%Y-%m-%d")} is dropped from noise re-estimation')
-                
-                pm.pop('ph_res', None)
-                pm.pop('ph_patch', None)
-                ph_patch2 = np.zeros((n_ps, n_ifg), dtype=np.complex64)
+
+                reest_smoothing_flag = self.parms.get('reest_smoothing_flag', 'y')
+
                 ph_res2 = np.zeros((n_ps, n_ifg), dtype=np.complex64)
                 ph = ph[self.ix, :]
 
                 if len(coh_thresh) > 1:
                     coh_thresh = coh_thresh[self.ix]
 
-                self.n_i = int(np.amax(pm['grid_ij'][:, 0]))
-                self.n_j = int(np.amax(pm['grid_ij'][:, 1]))
                 K_ps2 = np.zeros((n_ps, 1))
                 C_ps2 = np.zeros((n_ps, 1))
                 coh_ps2 = np.zeros((n_ps, 1))
 
-                ph_filt = np.zeros((self.n_win, self.n_win, n_ifg), dtype=np.complex64)
-                self.low_pass = np.atleast_2d(pm['low_pass'])
-                hw = self.n_win // 2  # half window size
-
-                # Pre-compute all window bounds for all PS pixels
-                ps_ij_all = pm['grid_ij'][self.ix, :]
-                i_mins = np.maximum(ps_ij_all[:, 0] - hw, 0)
-                i_maxs = np.minimum(i_mins + self.n_win - 1, self.n_i - 1)
-                i_mins = np.maximum(i_mins - np.maximum(i_maxs - (self.n_i - 1), 0), 0)
-                
-                j_mins = np.maximum(ps_ij_all[:, 1] - hw, 0)
-                j_maxs = np.minimum(j_mins + self.n_win - 1, self.n_j - 1)
-                j_mins = np.maximum(j_mins - np.maximum(j_maxs - (self.n_j - 1), 0), 0)
-
-                # Pre-compute 2D Gaussian filter in rfft2 domain (circular convolution, no fftshift needed)
-                gausswin_7 = windows.gaussian(7, std=1.2)
-                _g7 = (gausswin_7 / gausswin_7.sum()).astype(np.float32)
-                _r7 = len(gausswin_7) // 2  # = 3
-                _gauss_kern_2d = np.zeros((self.n_win, self.n_win), dtype=np.float32)
-                _gauss_kern_2d[:_r7+1, :_r7+1] = np.outer(_g7[_r7:], _g7[_r7:])
-                _gauss_kern_2d[:_r7+1, -_r7:]  = np.outer(_g7[_r7:], _g7[:_r7])
-                _gauss_kern_2d[-_r7:,  :_r7+1] = np.outer(_g7[:_r7], _g7[_r7:])
-                _gauss_kern_2d[-_r7:,  -_r7:]  = np.outer(_g7[:_r7], _g7[:_r7])
-                _gauss_freq_2d = np.fft.rfft2(_gauss_kern_2d)  # (n_win, n_win//2+1)
-
-                _ph_grid = pm['ph_grid']   # (n_i, n_j, n_ifg) — contiguous along n_ifg axis
-                _nw      = self.n_win
-                _alpha   = self.clap_alpha
-                _beta    = self.clap_beta
-                _lp      = self.low_pass
-                _osf_flag = self.slc_osf > 1
-                _osf_r   = self.slc_osf - 1 if _osf_flag else 0
-                _gf      = _gauss_freq_2d[:, :, None]  # (n_win, n_win//2+1, 1) for ifg broadcast
-
-                if self._gpu_device is not None:
-                    # GPU path: batch all pixels on GPU (mini-batches for memory control)
-                    print(f'   -> Smoothing {n_ps} pixels (GPU batch FFT, device={self._gpu_device})')
-                    ph_patch2 = self._ps_select_smooth_gpu(
-                        _ph_grid, ps_ij_all, i_mins, j_mins,
-                        _nw, _alpha, _beta, _lp, _gauss_kern_2d,
-                        device=self._gpu_device,
-                        osf_r=_osf_r,
-                    )
+                if reest_smoothing_flag == 'n':
+                    # Skip CLAP re-smoothing: reuse ph_patch from step 1 directly
+                    print(f'   -> Skipping CLAP smoothing (reest_smoothing_flag=n): reusing ph_patch')
+                    ph_patch2 = pm['ph_patch'][self.ix, :].astype(np.complex64)
+                    pm.pop('ph_res', None)
+                    pm.pop('ph_patch', None)
                 else:
-                    # CPU batch path: numpy batch FFT (much faster than per-pixel loop)
-                    print(f'   -> Smoothing {n_ps} pixels (CPU batch FFT)')
-                    ph_patch2 = self._ps_select_smooth_cpu_batch(
-                        _ph_grid, ps_ij_all, i_mins, j_mins,
-                        _nw, _alpha, _beta, _lp, _gauss_kern_2d,
-                        osf_r=_osf_r,
-                    )
+                    pm.pop('ph_res', None)
+                    pm.pop('ph_patch', None)
+                    ph_patch2 = np.zeros((n_ps, n_ifg), dtype=np.complex64)
+
+                    ph_filt = np.zeros((self.n_win, self.n_win, n_ifg), dtype=np.complex64)
+                    self.low_pass = np.atleast_2d(pm['low_pass'])
+                    hw = self.n_win // 2  # half window size
+
+                self.n_i = int(np.amax(pm['grid_ij'][:, 0]))
+                self.n_j = int(np.amax(pm['grid_ij'][:, 1]))
+
+                if reest_smoothing_flag != 'n':
+                    # Pre-compute all window bounds for all PS pixels
+                    # grid_ij is stored 1-based (same as MATLAB); ph_grid is indexed 0-based
+                    # (see ps_est_gamma_quick: grid_idx = grid_ij - 1). Using grid_ij directly
+                    # here shifted every CLAP window by one row/col → near-zero ph_patch2.
+                    ps_ij_all = pm['grid_ij'][self.ix, :].astype(np.int64) - 1
+                    ps_ij_all[:, 0] = np.clip(ps_ij_all[:, 0], 0, self.n_i - 1)
+                    ps_ij_all[:, 1] = np.clip(ps_ij_all[:, 1], 0, self.n_j - 1)
+                    i_mins = np.maximum(ps_ij_all[:, 0] - hw, 0)
+                    i_maxs = np.minimum(i_mins + self.n_win - 1, self.n_i - 1)
+                    i_mins = np.maximum(i_mins - np.maximum(i_maxs - (self.n_i - 1), 0), 0)
+
+                    j_mins = np.maximum(ps_ij_all[:, 1] - hw, 0)
+                    j_maxs = np.minimum(j_mins + self.n_win - 1, self.n_j - 1)
+                    j_mins = np.maximum(j_mins - np.maximum(j_maxs - (self.n_j - 1), 0), 0)
+
+                    # Pre-compute 2D Gaussian kernel
+                    gausswin_7 = windows.gaussian(7, std=1.2)
+                    _g7 = (gausswin_7 / gausswin_7.sum()).astype(np.float32)
+                    _r7 = len(gausswin_7) // 2
+                    _gauss_kern_2d = np.zeros((self.n_win, self.n_win), dtype=np.float32)
+                    _gauss_kern_2d[:_r7+1, :_r7+1] = np.outer(_g7[_r7:], _g7[_r7:])
+                    _gauss_kern_2d[:_r7+1, -_r7:]  = np.outer(_g7[_r7:], _g7[:_r7])
+                    _gauss_kern_2d[-_r7:,  :_r7+1] = np.outer(_g7[:_r7], _g7[_r7:])
+                    _gauss_kern_2d[-_r7:,  -_r7:]  = np.outer(_g7[:_r7], _g7[:_r7])
+
+                    _ph_grid = pm['ph_grid']
+                    _nw      = self.n_win
+                    _alpha   = self.clap_alpha
+                    _beta    = self.clap_beta
+                    _lp      = self.low_pass
+                    _osf_r   = self.slc_osf - 1 if self.slc_osf > 1 else 0
+
+                    if self._gpu_device is not None:
+                        print(f'   -> Smoothing {n_ps} pixels (GPU batch FFT, device={self._gpu_device})')
+                        ph_patch2 = self._ps_select_smooth_gpu(
+                            _ph_grid, ps_ij_all, i_mins, j_mins,
+                            _nw, _alpha, _beta, _lp, _gauss_kern_2d,
+                            device=self._gpu_device,
+                            osf_r=_osf_r,
+                        )
+                    else:
+                        print(f'   -> Smoothing {n_ps} pixels (CPU batch FFT)')
+                        ph_patch2 = self._ps_select_smooth_cpu_batch(
+                            _ph_grid, ps_ij_all, i_mins, j_mins,
+                            _nw, _alpha, _beta, _lp, _gauss_kern_2d,
+                            osf_r=_osf_r,
+                        )
 
                 pm.pop('ph_grid', None)
                 bp = sio.loadmat(bpname)
@@ -2183,12 +2222,59 @@ class StaMPSStep:
                 del bp
 
                 _ifg_index_arr = np.array(ifg_index, dtype=int)
+                if _ifg_index_arr.size == 0:
+                    raise RuntimeError(
+                        "ifg_index is empty after drop_ifg_index — check parms / ps.n_ifg"
+                    )
 
                 # --- Vectorized batch topofit (replaces per-pixel loop) ---
                 _ph_patch2_batch = ph * np.conj(ph_patch2)                  # (n_ps, n_ifg)
-                _valid_mask  = np.all(_ph_patch2_batch != 0, axis=1)         # (n_ps,)
+                # MATLAB ps_select: sum(psdph==0)==0 on full psdph before topofit(psdph(ifg_index)).
+                # Here we only require non-zero |psdph| on IFGs in ifg_index: columns listed in
+                # drop_ifg_index are still present in ph/ph_grid but are excluded from topofit and
+                # are often zero — requiring them would reject ~all pixels (see StaMPS drop_ifg).
+                # Floor: float32 products of two ~unit phasors can sit ~1e-7–1e-5; 1e-10 is too tight.
+                _sm_eps = np.float32(1e-6)
+                _p2_ifg = _ph_patch2_batch[:, _ifg_index_arr]
+                _valid_mask = np.all(np.isfinite(_p2_ifg) & (np.abs(_p2_ifg) > _sm_eps), axis=1)
+                if len(_ifg_index_arr) != ph.shape[1]:
+                    print(f'      [DEBUG] validity uses {len(_ifg_index_arr)}/{ph.shape[1]} IFGs (excludes drop_ifg_index)')
+                else:
+                    print(f'      [DEBUG] validity uses all {ph.shape[1]} IFGs (drop_ifg_index empty — subset rule unchanged)')
                 _invalid_idx = np.where(~_valid_mask)[0]
-                _valid_idx   = np.where(_valid_mask)[0]
+                _valid_idx = np.where(_valid_mask)[0]
+                _n_invalid_smooth = int(len(_invalid_idx))
+                _row_any_nan_p2 = np.any(~np.isfinite(_p2_ifg), axis=1)
+                _n_rows_any_nan = int(np.sum(_row_any_nan_p2))
+                if _n_invalid_smooth > 0 and n_ps > 0:
+                    _vr = float(np.mean(_valid_mask))
+                    if _vr < 0.2:
+                        print(
+                            f'      [DEBUG] rows with any NaN/Inf in psdph (ifg_index): '
+                            f'{_n_rows_any_nan}/{n_ps}'
+                        )
+                        _n_ph_bad = int(np.sum(np.any(~np.isfinite(ph), axis=1)))
+                        _n_p2_bad = int(np.sum(np.any(~np.isfinite(ph_patch2), axis=1)))
+                        print(
+                            f'      [DEBUG] rows with any NaN/Inf in ph: {_n_ph_bad}, '
+                            f'in ph_patch2: {_n_p2_bad}'
+                        )
+                        _abs_inv = np.abs(_p2_ifg[~_valid_mask]).ravel()
+                        _s_fin = _abs_inv[np.isfinite(_abs_inv)]
+                        if _s_fin.size > 0:
+                            _take = min(_s_fin.size, 2_000_000)
+                            _t = _s_fin[:_take]
+                            print(
+                                '      [DEBUG] invalid |psdph| (finite values only): '
+                                f'min={np.min(_t):.2e} p50={np.percentile(_t, 50):.2e} '
+                                f'p90={np.percentile(_t, 90):.2e} '
+                                f'(eps={_sm_eps:.1e}; valid_frac={_vr:.1%})'
+                            )
+                        else:
+                            print(
+                                '      [DEBUG] invalid |psdph|: no finite values in invalid '
+                                f'(likely all-NaN/Inf rows; eps={_sm_eps:.1e}; valid_frac={_vr:.1%})'
+                            )
 
                 K_ps2[_invalid_idx, 0]   = np.nan
                 C_ps2[_invalid_idx, 0]   = np.nan
@@ -2223,6 +2309,9 @@ class StaMPSStep:
                     C_ps2[_valid_idx, 0]   = C0_b
                     coh_ps2[_valid_idx, 0] = coh0_b
                     ph_res2[np.ix_(_valid_idx, _ifg_index_arr)] = np.angle(phres_b)
+                    _n_nan_topofit = int(np.sum(np.isnan(coh0_b)))
+                else:
+                    _n_nan_topofit = 0
 
             else:
                 sl = sio.loadmat(selectname)
@@ -2258,7 +2347,7 @@ class StaMPSStep:
             coh_thresh = np.array(coh_thresh, ndmin=1)
             coh_thresh[coh_thresh < 0] = 0
             print(f'   -> Reestimation gamma threshold: {np.amin(coh_thresh)} at D_A={np.amin(D_A_mean)} to {np.amax(coh_thresh)} at D_A={np.amax(D_A_mean)}')
-            
+
             # Calculate final selection, protecting forced points
             bperp_range = np.amax(bperp) - np.amin(bperp)
             forced_tag_subset = ps['forced_tag'].flatten()[self.ix]
@@ -2267,10 +2356,30 @@ class StaMPSStep:
             coh_thresh_flat = coh_thresh.flatten()
             K_ps_subset = pm['K_ps'][self.ix].flatten()
             K_ps2_flat = K_ps2.flatten()
-            
+
+            # --- Diagnostics ---
+            _n_nan_coh    = int(np.sum(np.isnan(coh_ps2_flat)))
+            _n_low_coh    = int(np.sum(~np.isnan(coh_ps2_flat) & (coh_ps2_flat <= coh_thresh_flat)))
+            _k_tol        = 2 * np.pi / bperp_range
+            _k_diff       = np.abs(K_ps_subset - K_ps2_flat)
+            _n_k_fail     = int(np.sum(~np.isnan(_k_diff) & (_k_diff >= _k_tol)))
+            _n_both_fail  = int(np.sum(~np.isnan(coh_ps2_flat) & (coh_ps2_flat <= coh_thresh_flat)
+                                       & ~np.isnan(_k_diff) & (_k_diff >= _k_tol)))
+            print(f'      [DEBUG] bperp_range={bperp_range:.2f} m  K_tol={_k_tol:.4f} rad/m')
+            print(f'      [DEBUG] rows with |ph*conj(ph_patch2)|<=eps or non-finite: {_n_invalid_smooth}')
+            print(f'      [DEBUG] coh_ps2 NaN after topofit (among valid rows): {_n_nan_topofit}')
+            print(f'      [DEBUG] coh_ps2 NaN (total):                     {_n_nan_coh}')
+            print(f'      [DEBUG] coh_ps2 <= coh_thresh:           {_n_low_coh}')
+            print(f'      [DEBUG] |K - K2| >= K_tol:               {_n_k_fail}')
+            print(f'      [DEBUG] both low-coh AND K-fail:         {_n_both_fail}')
+            if not np.isnan(coh_ps2_flat).all():
+                _valid_coh = coh_ps2_flat[~np.isnan(coh_ps2_flat)]
+                print(f'      [DEBUG] coh_ps2 (valid) min={_valid_coh.min():.3f} mean={_valid_coh.mean():.3f} max={_valid_coh.max():.3f}')
+            # --- End diagnostics ---
+
             keep_ix = (coh_ps2_flat > coh_thresh_flat) & (np.abs(K_ps_subset - K_ps2_flat) < 2 * np.pi / bperp_range)
             keep_ix = keep_ix | (forced_tag_subset == 1)
-            
+
             del pm
             print(f'      -> {np.sum(keep_ix)} PS selected after re-estimation (protected points exempt)')
         else:
@@ -2471,7 +2580,7 @@ class StaMPSStep:
 
             for i in tqdm(range(n_ps), desc='         -> Generating neighbour matrix', unit=' ps'):
                 neigh_this = neigh_ix[int(ij_shift[i, 0]-1):int(ij_shift[i, 0] + 2), int(ij_shift[i, 1]-1):int(ij_shift[i, 1] + 2)]
-                neigh_this[neigh_this == 0 & miss_middle] = i
+                neigh_this[(neigh_this == 0) & miss_middle] = i
                 neigh_ix[int(ij_shift[i, 0]-1):int(ij_shift[i, 0] + 2), int(ij_shift[i, 1]-1):int(ij_shift[i, 1] + 2)] = neigh_this
             
             neigh_ps = [[] for _ in range(n_ps)]
@@ -2491,7 +2600,6 @@ class StaMPSStep:
                         neigh_ps[ps_i] = []
                         i2 += 1
                     
-                    same_ps = np.unique(same_ps)
                     same_ps = np.unique(same_ps)
                     # Protect forced points: if any in group is forced, prioritize it
                     forced_in_group = forced_tag2[same_ps] == 1
@@ -2519,34 +2627,30 @@ class StaMPSStep:
         
         # Find unique coordinates and their indices
         ix_weed_num = np.where(ix_weed)[0]
-        unique_vals, unique_indices = np.unique(xy_weed[:, 1:3], axis=0, return_index=True)
-        all_indices = np.arange(xy_weed.shape[0])
-        dups = np.setdiff1d(all_indices, unique_indices)
-
-        # Process each unique coordinate
-        for i in tqdm(range(len(dups)), total=len(dups), desc='      -> Removing duplicate PS', unit=' groups'):
-            lon_val = xy_weed[dups[i], 1]
-            lat_val = xy_weed[dups[i], 2]
-            matching_group = np.where((xy_weed[:, 1] == lon_val) & (xy_weed[:, 2] == lat_val))[0]
-            global_indices = ix_weed_num[matching_group]
-            group_coh = coh_ps2[matching_group]
-            group_forced = forced_tag2[global_indices] == 1
-            
-            if np.any(group_forced):
-                # If there are forced points, keep the one with highest coherence among forced ones
-                forced_indices = global_indices[group_forced]
-                forced_coh = group_coh[group_forced]
-                keep_index = forced_indices[np.argmax(forced_coh)]
-            else:
-                max_idx_relative = np.argmax(group_coh)
-                keep_index = global_indices[max_idx_relative]
-            
-            mask = (global_indices != keep_index)
-            ix_weed[global_indices[mask]] = False
+        _, group_labels, group_sizes_all = np.unique(
+            xy_weed[:, 1:3], axis=0, return_inverse=True, return_counts=True)
+        unique_indices = np.flatnonzero(group_sizes_all[group_labels] == 1)  # single-member groups
+        dups = np.flatnonzero(group_sizes_all[group_labels] > 1)
 
         if dups.size > 0:
+            # Vectorized duplicate removal: sort-based groupby-argmax, no Python loop
+            # Forced PS get a +2 bonus so they are always preferred over non-forced (coh ∈ [0,1])
+            forced_local = forced_tag2[ix_weed_num] == 1
+            eff_coh = coh_ps2[ix_weed_num].astype(np.float32) + forced_local.astype(np.float32) * 2.0
+
+            # Sort by (group ASC, eff_coh DESC) → keeper is first element of each group
+            sort_order = np.lexsort((-eff_coh, group_labels))
+            ranks = np.empty(len(sort_order), dtype=np.int64)
+            ranks[sort_order] = np.arange(len(sort_order), dtype=np.int64)
+
+            group_sizes = np.bincount(group_labels)
+            group_starts = np.concatenate([[0], np.cumsum(group_sizes[:-1])])
+            is_keeper = ranks == group_starts[group_labels]
+
+            removed_global = ix_weed_num[~is_keeper]
+            ix_weed[removed_global] = False
             xy_weed = xy2[ix_weed.flatten(), :]
-            print(f'         -> {len(dups)} PS with duplicate coordinates removed')
+            print(f'         -> {(~is_keeper).sum()} PS with duplicate coordinates removed')
 
         n_ps = len(xy_weed)
         ix_weed2 = np.ones((n_ps, 1), dtype=bool)
@@ -2634,72 +2738,63 @@ class StaMPSStep:
             if small_baseline_flag != 'y':
                 print("      -> Estimating noise for all arcs...")
                 dph_smooth = np.zeros((n_edge, n_use), dtype=np.complex64)
-                dph_smooth2 = np.zeros_like(dph_smooth)
+
+                # ------------------------------------------------------------------
+                # Vectorized noise estimation — precompute all per-epoch quantities
+                # outside the Python loop to avoid redundant work each iteration.
+                # ------------------------------------------------------------------
+
+                # (n_use, n_use) Gaussian weight matrix, normalized per row
+                days_use = day[ifg_index].astype(np.float64)               # (n_use,)
+                time_diff_mat = days_use[:, None] - days_use[None, :]      # (n_use, n_use)
+                W_mat = np.exp(-(time_diff_mat**2) / (2.0 * time_win**2))  # (n_use, n_use)
+                W_mat /= W_mat.sum(axis=1, keepdims=True)
+
+                # All weighted-mean phasors in one matmul  (n_edge, n_use)
+                dph_mean_all = dph_space @ W_mat.T
+
+                # Precompute G, W_sqrt, G_w, GwTGw, GwT for every target epoch
+                ones_col = np.ones(n_use, dtype=np.float64)
+                G_all = np.stack(
+                    [np.column_stack((ones_col, time_diff_mat[i1])) for i1 in range(n_use)]
+                )                                                           # (n_use, n_use, 2)
+                W_sqrt_all = np.sqrt(W_mat)                                 # (n_use, n_use)
+                G_w_all = G_all * W_sqrt_all[:, :, None]                   # (n_use, n_use, 2)
+                GwTGw_all = np.einsum('ijk,ijl->ikl', G_w_all, G_w_all)    # (n_use, 2, 2)
+                GwT_all = G_w_all.transpose(0, 2, 1)                       # (n_use, 2, n_use)
+
+                # Leave-one-out smoothed phase — computed entirely outside the loop
+                W_loo = W_mat.copy()
+                np.fill_diagonal(W_loo, 0.0)
+                row_sums_loo = W_loo.sum(axis=1, keepdims=True)
+                nz = row_sums_loo.flatten() > 0
+                W_loo[nz] /= row_sums_loo[nz]
+                W_loo[~nz] = W_mat[~nz]                                    # fallback: use full weights
+                dph_smooth2 = (dph_space @ W_loo.T).astype(np.complex64)   # (n_edge, n_use)
 
                 for i1 in range(n_use):
-                    # time differences
-                    time_diff = (day[ifg_index[i1]] - day[ifg_index]).astype(np.float64)  # (n_use,)
-
-                    # Gaussian weights
-                    weight_factor = np.exp(-(time_diff**2) / (2.0 * time_win**2))
-                    weight_factor /= np.sum(weight_factor)
-
-                    # weighted mean (complex)
-                    dph_mean = np.sum(
-                        dph_space * weight_factor[None, :],
-                        axis=1
-                    )  # (n_edge,)
-
-                    # subtract weighted mean (wrapped)
+                    dph_mean = dph_mean_all[:, i1]                          # (n_edge,)
                     dph_mean_adj = np.angle(
                         dph_space * np.conj(dph_mean)[:, None]
-                    )  # (n_edge, n_use)
+                    )                                                       # (n_edge, n_use)
 
-                    # design matrix
-                    G = np.column_stack((
-                        np.ones(n_use, dtype=np.float64),
-                        time_diff
-                    ))  # (n_use, 2)
+                    GwTGw = GwTGw_all[i1]                                   # (2, 2)
+                    GwT   = GwT_all[i1]                                     # (2, n_use)
+                    W_sqrt = W_sqrt_all[i1]                                 # (n_use,)
 
-                    # ---------- first weighted LS ----------
-                    W_sqrt = np.sqrt(weight_factor)
+                    # First weighted LS
+                    b_w = dph_mean_adj.T * W_sqrt[:, None]                  # (n_use, n_edge)
+                    m = np.linalg.solve(GwTGw, GwT @ b_w)                  # (2, n_edge)
 
-                    G_w = G * W_sqrt[:, None]                    # (n_use, 2)
-                    b_w = dph_mean_adj.T * W_sqrt[:, None]       # (n_use, n_edge)
+                    # Subtract first estimate and rewrap
+                    fit1 = (G_all[i1] @ m).T                                # (n_edge, n_use)
+                    dph_mean_adj = np.angle(np.exp(1j * (dph_mean_adj - fit1)))
 
-                    m = np.linalg.solve(
-                        G_w.T @ G_w,
-                        G_w.T @ b_w
-                    )                                            # (2, n_edge)
-
-                    # subtract first estimate and rewrap
-                    fit1 = (G @ m).T                             # (n_edge, n_use)
-
-                    dph_mean_adj = np.angle(
-                        np.exp(1j * (dph_mean_adj - fit1))
-                    )
-
-                    # ---------- second weighted LS ----------
+                    # Second weighted LS
                     b_w2 = dph_mean_adj.T * W_sqrt[:, None]
+                    m2 = np.linalg.solve(GwTGw, GwT @ b_w2)                # (2, n_edge)
 
-                    m2 = np.linalg.solve(
-                        G_w.T @ G_w,
-                        G_w.T @ b_w2
-                    )                                            # (2, n_edge)
-
-                    # ---------- final smoothed phase ----------
-                    dph_smooth[:, i1] = dph_mean * np.exp(
-                        1j * (m[0, :] + m2[0, :])
-                    )
-                    
-                    # Leave-one-out smoothing for variance estimation
-                    wf_loo = weight_factor.copy()
-                    wf_loo[i1] = 0
-                    if np.sum(wf_loo) > 0:
-                        wf_loo /= np.sum(wf_loo)
-                        dph_smooth2[:, i1] = np.sum(dph_space * wf_loo[None, :], axis=1)
-                    else:
-                        dph_smooth2[:, i1] = dph_mean # fallback
+                    dph_smooth[:, i1] = dph_mean * np.exp(1j * (m[0, :] + m2[0, :]))
                 dph_noise = np.angle(dph_space * np.conj(dph_smooth))
                 dph_noise2 = np.angle(dph_space * np.conj(dph_smooth2))
                 ifg_var = np.var(dph_noise2, axis=0, ddof=0)
@@ -3346,20 +3441,27 @@ class StaMPSStep:
         coh_ps_weed = coh_ps[keep_ix]
         lonlat = lonlat[keep_ix, :]
 
-        I = np.unique(lonlat, axis=0)
-        dups = np.setxor1d(I, np.arange(len(lonlat)).reshape(-1, 1)).astype(int)
+        _, group_labels_ll = np.unique(lonlat, axis=0, return_inverse=True)
+        group_sizes_ll = np.bincount(group_labels_ll)
         keep_ix_num = np.where(keep_ix)[0]
+        dups_exist = np.any(group_sizes_ll > 1)
 
-        for i in tqdm(range(len(dups)), desc="   -> Removing duplicate PS on merging", unit=" pixel"):
-            dups_ix_weed = np.where((lonlat[:, 0] == lonlat[int(dups[i]), 0]) & (lonlat[:, 1] == lonlat[int(dups[i]), 1]))[0]
-            dups_ix = keep_ix_num[dups_ix_weed]
-            I = np.argmax(coh_ps_weed[dups_ix_weed])
-            keep_ix[dups_ix[np.arange(len(dups_ix)) != I]] = False
+        if dups_exist:
+            # Vectorized: sort by (group ASC, coh DESC), keeper = first per group
+            sort_order_ll = np.lexsort((-coh_ps_weed, group_labels_ll))
+            ranks_ll = np.empty(len(sort_order_ll), dtype=np.int64)
+            ranks_ll[sort_order_ll] = np.arange(len(sort_order_ll), dtype=np.int64)
 
-        if len(dups) > 0:
+            group_starts_ll = np.concatenate([[0], np.cumsum(group_sizes_ll[:-1])])
+            is_keeper_ll = ranks_ll == group_starts_ll[group_labels_ll]
+
+            removed_global_ll = keep_ix_num[~is_keeper_ll]
+            keep_ix[removed_global_ll] = False
+
             lonlat = lonlat_save[keep_ix, :]
-            if np.sum(keep_ix==False) > 0:
-                print(f"      -> {np.sum(keep_ix==False)} pixel with duplicate lon/lat dropped")
+            n_removed_ll = int((~is_keeper_ll).sum())
+            if n_removed_ll > 0:
+                print(f"      -> {n_removed_ll} pixel with duplicate lon/lat dropped")
 
         del lonlat_save
         ll0 = (np.amax(lonlat, axis=0) + np.amin(lonlat, axis=0)) / 2
