@@ -1810,7 +1810,7 @@ class StaMPSStep:
                 min_coh = min_coh[nonnanix.flatten()]
                 D_A_mean = D_A_mean[nonnanix.flatten()]
                 if min_coh.shape[0] > 1:
-                    coh_thresh_coeffs = np.polyfit(D_A_mean, min_coh, 1)
+                    coh_thresh_coeffs = np.polyfit(D_A_mean.flatten(), min_coh.flatten(), 1)
                     if coh_thresh_coeffs[0] > 0:
                         coh_thresh = np.polyval(coh_thresh_coeffs, D_A)
                     else:
@@ -2033,7 +2033,7 @@ class StaMPSStep:
                 min_coh = min_coh[nonnanix]
                 D_A_mean = D_A_mean[nonnanix]
                 if min_coh.shape[0] > 1:
-                    coh_thresh_coeffs = np.polyfit(D_A_mean, min_coh, 1)
+                    coh_thresh_coeffs = np.polyfit(D_A_mean.flatten(), min_coh.flatten(), 1)
                     if coh_thresh_coeffs[0] > 0:
                         coh_thresh = np.polyval(coh_thresh_coeffs, D_A[self.ix])
                     else:
