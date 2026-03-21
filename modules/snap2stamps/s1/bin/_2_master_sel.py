@@ -1060,6 +1060,16 @@ class MasterSelect:
                         dates.append(date_d)
         return sorted(set(dates))
 
+    def _find_dim_in_root_folder(self, date):
+        """Returns the first .dim file path for a date in root_folder, or None."""
+        date_path = self._get_imagery_root_date_path(date)
+        if not date_path:
+            return None
+        for f in os.listdir(date_path):
+            if f.endswith('.dim'):
+                return os.path.join(date_path, f)
+        return None
+
     def _get_imagery_root_date_path(self, date):
         """Returns the full path to a date folder in root_folder, or None if not found."""
         config = self.config
@@ -1099,32 +1109,6 @@ class MasterSelect:
     def move_master(self, src_dir):
         if not os.path.isdir(src_dir):
             basename = os.path.split(src_dir)[1]
-            # If basename is an 8-digit date, data may only exist in root_folder
-            if len(basename) == 8 and basename.isdigit():
-                date = basename
-                dest = os.path.join(self.config["project_definition"]["master_folder"], date)
-                # Check if dest already has content
-                if os.path.exists(dest) and os.listdir(dest):
-                    print(f"-> Master folder {date} already has content. Skipping copy.")
-                    return
-                os.makedirs(dest, exist_ok=True)
-                # Try to find data in root_folder
-                root_dates = self.get_dates_from_imagery_root(self.config)
-                if date in root_dates:
-                    src_from_root = self._get_imagery_root_date_path(date)
-                    if src_from_root and os.path.isdir(src_from_root):
-                        print(f"-> Copying master data from root_folder: {src_from_root}")
-                        for item in os.listdir(src_from_root):
-                            s = os.path.join(src_from_root, item)
-                            d = os.path.join(dest, item)
-                            if not os.path.exists(d):
-                                if os.path.isdir(s):
-                                    shutil.copytree(s, d)
-                                else:
-                                    shutil.copy2(s, d)
-                        return
-                print(f"-> Warning: Source {src_dir} not found and not in root_folder. Skipping move.")
-                return
             date = basename[17:25]
             dest = os.path.join(self.config["project_definition"]["master_folder"], date)
             if not date in os.listdir(self.config["project_definition"]["master_folder"]):
@@ -1346,64 +1330,64 @@ class MasterSelect:
             _cfg_master = self.config["project_definition"].get("master", "")
             old_master = self.master_files[0] if self.master_files else (_cfg_master.split("/")[-1] if "/" in _cfg_master else _cfg_master.split("\\")[-1]) if _cfg_master else ""
 
-            # Determine master folder - use date if it's a date string, otherwise extract from filename
-            if len(selected_master) == 8 and selected_master.isdigit():
-                master_folder = os.path.join(self.config["project_definition"]["master_folder"], selected_master)
-            else:
-                master_folder = os.path.join(self.config["project_definition"]["master_folder"], selected_master[17:25] if master_in=="r" else selected_master)
-            # Determine output name based on whether selected_master is a date string or filename
-            if len(selected_master) == 8 and selected_master.isdigit():
-                # It's a date string, look for existing .dim file or construct path
-                output_name = os.path.join(master_folder, f"{selected_master}_M.dim")
-            else:
-                output_name = f"{master_folder}/{selected_master}_M.dim" if not '.zip' in selected_master else \
-                            master_folder + f"/{selected_master[17:25] if master_in=='r' else selected_master}_M.dim"
-
-            # Move master file
-            _cfg_master = self.config["project_definition"].get("master", "")
-            if _cfg_master and master_folder == os.path.split(_cfg_master)[0].split("/")[-1]:
-                print("-> No MASTER date changes. Skipping reselecting...\n")
-                sys.exit(0)
-            # Check if master is already in master folder
-            if master_in == "m":
-                print("-> Selected MASTER is already in /master/ folder. No move needed.")
-            elif master_in == "s":
-                print("-> New MASTER found in /slaves/")
-                if len(selected_master) == 8 and selected_master.isdigit():
-                    # Check if already exists in master folder before moving
-                    master_dest = os.path.join(self.config["project_definition"]["master_folder"], selected_master)
-                    if not os.path.exists(master_dest):
-                        self.move_master(os.path.join(self.config["project_definition"]["slaves_folder"], selected_master))
-                    else:
-                        print(f"-> Master folder {selected_master} already exists. Skipping move.")
+            # --- root_folder shortcut ---
+            if (len(selected_master) == 8 and selected_master.isdigit()
+                    and self.config.get('imagery', {}).get('root_folder', '').strip()):
+                dim_in_root = self._find_dim_in_root_folder(selected_master)
+                if dim_in_root:
+                    print(f"-> root_folder mode: master stays in root_folder at {dim_in_root}")
+                    self.modify_master([dim_in_root, old_master])
+                    print("New MASTER updated to configuration\n")
                 else:
-                    self.move_master(os.path.join(self.config["project_definition"]["slaves_folder"], selected_master))
-            elif master_in == "r":
-                # raw_data_folder is no longer used - masters should be in slaves_folder
-                print("-> New MASTER found in slaves folder")
-                self.move_master(os.path.join(self.config["project_definition"]["slaves_folder"], selected_master))
-            time.sleep(1)
-            
-            # Move slaves
-            self.move_slaves(selected_master)
-
-            print(f"Moved {selected_master} to {master_folder}")
-            self.modify_master([output_name, old_master])
-            print("New MASTER updated to configuration\n")
-            
-            # Convert master-slave
-            cm = self.config["project_definition"]["master"]
-            om = self.config["processing_parameters"]["old_master"]
-                        
-            print("Converting old-new MASTER...")
-            if '.zip' in selected_master:
-                print("Raw data detected. Skipping reformatting MASTER file...") 
+                    print(f"-> Warning: No .dim found in root_folder for {selected_master}")
             else:
-                self.slave_to_master(om, cm, self.config["project_definition"]["master_folder"])
+                # --- original local-data flow ---
+                if len(selected_master) == 8 and selected_master.isdigit():
+                    master_folder = os.path.join(self.config["project_definition"]["master_folder"], selected_master)
+                    output_name = os.path.join(master_folder, f"{selected_master}_M.dim")
+                else:
+                    master_folder = os.path.join(self.config["project_definition"]["master_folder"], selected_master[17:25] if master_in=="r" else selected_master)
+                    output_name = f"{master_folder}/{selected_master}_M.dim" if '.zip' not in selected_master else \
+                                master_folder + f"/{selected_master[17:25] if master_in=='r' else selected_master}_M.dim"
+
+                _cfg_master = self.config["project_definition"].get("master", "")
+                if _cfg_master and master_folder == os.path.split(_cfg_master)[0].split("/")[-1]:
+                    print("-> No MASTER date changes. Skipping reselecting...\n")
+                    sys.exit(0)
+                if master_in == "m":
+                    print("-> Selected MASTER is already in /master/ folder. No move needed.")
+                elif master_in == "s":
+                    print("-> New MASTER found in /slaves/")
+                    if len(selected_master) == 8 and selected_master.isdigit():
+                        master_dest = os.path.join(self.config["project_definition"]["master_folder"], selected_master)
+                        if not os.path.exists(master_dest):
+                            self.move_master(os.path.join(self.config["project_definition"]["slaves_folder"], selected_master))
+                        else:
+                            print(f"-> Master folder {selected_master} already exists. Skipping move.")
+                    else:
+                        self.move_master(os.path.join(self.config["project_definition"]["slaves_folder"], selected_master))
+                elif master_in == "r":
+                    print("-> New MASTER found in slaves folder")
+                    self.move_master(os.path.join(self.config["project_definition"]["slaves_folder"], selected_master))
                 time.sleep(1)
-                self.master_to_slave(om, cm)
-                time.sleep(1)
-            print("\n")
+
+                self.move_slaves(selected_master)
+                print(f"Moved {selected_master} to {master_folder}")
+                self.modify_master([output_name, old_master])
+                print("New MASTER updated to configuration\n")
+
+                if not self.no_initial_master:
+                    cm = self.config["project_definition"]["master"]
+                    om = self.config["processing_parameters"]["old_master"]
+                    print("Converting old-new MASTER...")
+                    if '.zip' in selected_master:
+                        print("Raw data detected. Skipping reformatting MASTER file...")
+                    else:
+                        self.slave_to_master(om, cm, self.config["project_definition"]["master_folder"])
+                        time.sleep(1)
+                        self.master_to_slave(om, cm)
+                        time.sleep(1)
+                    print("\n")
         else:
             # If S1 data are present, use optimal-reference selection
             selected_master_date = None
@@ -1467,67 +1451,75 @@ class MasterSelect:
                 self.reset_master = True
 
             if self.reset_master:
-                print("Reselecting MASTER...") 
-                
-                # Determine master folder - use date if it's a date string, otherwise extract from filename
-                if len(selected_master) == 8 and selected_master.isdigit():
-                    master_folder = os.path.join(self.config["project_definition"]["master_folder"], selected_master)
-                else:
-                    master_folder = os.path.join(self.config["project_definition"]["master_folder"], selected_master[17:25] if master_in=="r" else selected_master)
-                
-                # Determine output name based on whether selected_master is a date string or filename
-                if len(selected_master) == 8 and selected_master.isdigit():
-                    output_name = os.path.join(master_folder, f"{selected_master}_M.dim")
-                else:
-                    output_name = f"{master_folder}/{selected_master}_M.dim" if not ".zip" in selected_master else \
-                                master_folder + f"/{selected_master[17:25]}_M.dim"
+                print("Reselecting MASTER...")
 
-                # Move master file
-                _cfg_master = self.config["project_definition"].get("master", "")
-                if _cfg_master and master_folder == os.path.split(_cfg_master)[0].split("/")[-1]:
-                    print("-> No MASTER date changes. Skipping reselecting...\n")
-                    sys.exit(0)
-                
-                # Check if master is already in master folder
-                if master_in == "m":
-                    print("-> Selected MASTER is already in /master/ folder. No move needed.")
-                elif master_in == "s":
-                    print("-> New MASTER found in /slaves/")
-                    if len(selected_master) == 8 and selected_master.isdigit():
-                        # Check if already exists in master folder before moving
-                        master_dest = os.path.join(self.config["project_definition"]["master_folder"], selected_master)
-                        if not os.path.exists(master_dest):
-                            self.move_master(os.path.join(self.config["project_definition"]["slaves_folder"], selected_master))
-                        else:
-                            print(f"-> Master folder {selected_master} already exists. Skipping move.")
+                # --- root_folder shortcut ---
+                # When imagery.root_folder is configured, data stays in root_folder.
+                # Just record the master .dim path in config; no file moving or conversion needed.
+                if (len(selected_master) == 8 and selected_master.isdigit()
+                        and self.config.get('imagery', {}).get('root_folder', '').strip()):
+                    dim_in_root = self._find_dim_in_root_folder(selected_master)
+                    if dim_in_root:
+                        print(f"-> root_folder mode: master stays in root_folder at {dim_in_root}")
+                        self.modify_master([dim_in_root, old_master])
+                        print("New MASTER updated to configuration\n")
+                        # (no moving, no slave_to_master / master_to_slave conversion)
                     else:
-                        self.move_master(os.path.join(self.config["project_definition"]["slaves_folder"], selected_master))
-                elif master_in == "r":
-                    # raw_data_folder is no longer used - masters should be in slaves_folder
-                    print("-> New MASTER found in slaves folder")
-                    self.move_master(os.path.join(self.config["project_definition"]["slaves_folder"], selected_master))
-                time.sleep(1)
-                
-                # Move slaves
-                self.move_slaves(selected_master)
-
-                print(f"Moved {selected_master} to {master_folder}")
-                self.modify_master([output_name, old_master])
-                print("New MASTER updated to configuration\n")
-                
-                # Convert master-slave
-                cm = self.config["project_definition"]["master"]
-                om = self.config["processing_parameters"]["old_master"]
-                            
-                print("Converting old-new MASTER...")
-                if '.zip' in selected_master:
-                    print("Raw data detected. Skipping reformatting MASTER file...") 
+                        print(f"-> Warning: No .dim found in root_folder for {selected_master}")
                 else:
-                    self.slave_to_master(om, cm, master_folder)
+                    # --- original local-data flow ---
+                    # Determine master folder
+                    if len(selected_master) == 8 and selected_master.isdigit():
+                        master_folder = os.path.join(self.config["project_definition"]["master_folder"], selected_master)
+                    else:
+                        master_folder = os.path.join(self.config["project_definition"]["master_folder"], selected_master[17:25] if master_in=="r" else selected_master)
+
+                    # Determine output name
+                    if len(selected_master) == 8 and selected_master.isdigit():
+                        output_name = os.path.join(master_folder, f"{selected_master}_M.dim")
+                    else:
+                        output_name = f"{master_folder}/{selected_master}_M.dim" if ".zip" not in selected_master else \
+                                    master_folder + f"/{selected_master[17:25]}_M.dim"
+
+                    _cfg_master = self.config["project_definition"].get("master", "")
+                    if _cfg_master and master_folder == os.path.split(_cfg_master)[0].split("/")[-1]:
+                        print("-> No MASTER date changes. Skipping reselecting...\n")
+                        sys.exit(0)
+
+                    if master_in == "m":
+                        print("-> Selected MASTER is already in /master/ folder. No move needed.")
+                    elif master_in == "s":
+                        print("-> New MASTER found in /slaves/")
+                        if len(selected_master) == 8 and selected_master.isdigit():
+                            master_dest = os.path.join(self.config["project_definition"]["master_folder"], selected_master)
+                            if not os.path.exists(master_dest):
+                                self.move_master(os.path.join(self.config["project_definition"]["slaves_folder"], selected_master))
+                            else:
+                                print(f"-> Master folder {selected_master} already exists. Skipping move.")
+                        else:
+                            self.move_master(os.path.join(self.config["project_definition"]["slaves_folder"], selected_master))
+                    elif master_in == "r":
+                        print("-> New MASTER found in slaves folder")
+                        self.move_master(os.path.join(self.config["project_definition"]["slaves_folder"], selected_master))
                     time.sleep(1)
-                    self.master_to_slave(om, cm)
-                    time.sleep(1)
-                print("\n")
+
+                    self.move_slaves(selected_master)
+                    print(f"Moved {selected_master} to {master_folder}")
+                    self.modify_master([output_name, old_master])
+                    print("New MASTER updated to configuration\n")
+
+                    if not self.no_initial_master:
+                        cm = self.config["project_definition"]["master"]
+                        om = self.config["processing_parameters"]["old_master"]
+                        print("Converting old-new MASTER...")
+                        if '.zip' in selected_master:
+                            print("Raw data detected. Skipping reformatting MASTER file...")
+                        else:
+                            self.slave_to_master(om, cm, master_folder)
+                            time.sleep(1)
+                            self.master_to_slave(om, cm)
+                            time.sleep(1)
+                        print("\n")
 
             else:
                 master_subfolders = [folder for folder in os.listdir(self.config["project_definition"]["master_folder"]) if os.path.isdir(os.path.join(self.config["project_definition"]["master_folder"], folder))]

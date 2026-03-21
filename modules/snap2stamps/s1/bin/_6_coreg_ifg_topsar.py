@@ -109,6 +109,11 @@ class CoregIFG:
         slaves_asc_folder = os.path.join(data_folder, "slaves", "ASCENDING")
         has_desc = os.path.exists(slaves_desc_folder) and os.listdir(slaves_desc_folder)
         has_asc = os.path.exists(slaves_asc_folder) and os.listdir(slaves_asc_folder)
+        # When slaves_folder is empty (root_folder workflow), fall back to config direction
+        if not has_desc and not has_asc:
+            _dir = self.config.get('search_parameters', {}).get('direction', '').upper()
+            has_desc = _dir == 'DESCENDING'
+            has_asc = _dir == 'ASCENDING'
         
         # Always create direction-specific subfolders for consistency with export stage
         for d in ["DESCENDING", "ASCENDING"]:
@@ -312,7 +317,14 @@ class CoregIFG:
         slaves_asc_folder = os.path.join(data_folder, "slaves", "ASCENDING")
         has_desc = os.path.exists(slaves_desc_folder) and any(os.listdir(slaves_desc_folder))
         has_asc = os.path.exists(slaves_asc_folder) and any(os.listdir(slaves_asc_folder))
-        
+
+        # If slaves_folder is empty, check imagery root_folder for available dates
+        imagery_root = self.config.get('imagery', {}).get('root_folder', '').strip()
+        if not has_desc and not has_asc and imagery_root:
+            direction_from_config = self.config.get('search_parameters', {}).get('direction', 'DESCENDING').upper()
+            has_desc = direction_from_config == 'DESCENDING'
+            has_asc = direction_from_config == 'ASCENDING'
+
         _in_json = os.path.join(project_path, "in.json")
         _in_direction = json.load(open(_in_json)).get("DIRECTION") or None if os.path.exists(_in_json) else None
 
@@ -347,29 +359,64 @@ class CoregIFG:
             master_folder = os.path.join(data_folder, "master", "DESCENDING")  # Fallback
         
         # Find master .dim file
+        # First: check config's project_definition.master (set by master_sel, may point to root_folder)
         master_dim = None
-        for folder in os.listdir(master_folder):
-            folder_path = os.path.join(master_folder, folder)
-            if os.path.isdir(folder_path):
-                for file in os.listdir(folder_path):
-                    if file.endswith('_M.dim'):
-                        master_dim = os.path.join(folder_path, file)
+        cfg_master = self.config.get("project_definition", {}).get("master", "")
+        if cfg_master and os.path.isfile(cfg_master) and cfg_master.endswith('.dim'):
+            master_dim = cfg_master
+        else:
+            # Fallback: scan local master_folder for _M.dim
+            for folder in os.listdir(master_folder):
+                folder_path = os.path.join(master_folder, folder)
+                if os.path.isdir(folder_path):
+                    for file in os.listdir(folder_path):
+                        if file.endswith('_M.dim'):
+                            master_dim = os.path.join(folder_path, file)
+                            break
+                    if master_dim:
                         break
-                if master_dim:
-                    break
-        
+
         if not master_dim:
-            print(f"-> Warning: No master .dim file found in {master_folder}")
+            print(f"-> Warning: No master .dim file found in {master_folder} or config")
             return
         
         k = 0
         sorted_slavesplittedfolder = []
-        for folder in os.listdir(slaves_folder):
-            folder_path = os.path.join(slaves_folder, folder)
-            if os.path.isdir(folder_path):
-                for file in os.listdir(folder_path):
-                    if file.endswith('.dim') and not file.endswith('_M.dim'):
-                        sorted_slavesplittedfolder.append(os.path.join(folder_path, file))
+        # Collect slave .dim files from slaves_folder
+        if os.path.exists(slaves_folder):
+            for folder in os.listdir(slaves_folder):
+                folder_path = os.path.join(slaves_folder, folder)
+                if os.path.isdir(folder_path):
+                    for file in os.listdir(folder_path):
+                        if file.endswith('.dim') and not file.endswith('_M.dim'):
+                            sorted_slavesplittedfolder.append(os.path.join(folder_path, file))
+        # If slaves_folder is empty, look for .dim files in root_folder
+        imagery_root = self.config.get('imagery', {}).get('root_folder', '').strip()
+        if not sorted_slavesplittedfolder and imagery_root:
+            project_name = self.config.get('project_name', self.project_name)
+            base_proj = (project_name.rsplit('_', 1)[0]
+                         if project_name.endswith(('_DESC', '_ASC')) else project_name)
+            frame = self.config.get('search_parameters', {}).get('frame')
+            proj_img_dir = os.path.join(imagery_root, base_proj)
+            if os.path.exists(proj_img_dir):
+                for year_d in sorted(os.listdir(proj_img_dir)):
+                    year_p = os.path.join(proj_img_dir, year_d)
+                    if not os.path.isdir(year_p) or not year_d.isdigit():
+                        continue
+                    dir_p = os.path.join(year_p, direction)
+                    if not os.path.exists(dir_p):
+                        continue
+                    scan_dirs = [os.path.join(dir_p, str(int(frame)))] if frame is not None else [dir_p]
+                    for sd in scan_dirs:
+                        if not os.path.exists(sd):
+                            continue
+                        for date_d in sorted(os.listdir(sd)):
+                            date_p = os.path.join(sd, date_d)
+                            if not (os.path.isdir(date_p) and len(date_d) == 8 and date_d.isdigit()):
+                                continue
+                            for file in os.listdir(date_p):
+                                if file.endswith('.dim') and not file.endswith('_M.dim'):
+                                    sorted_slavesplittedfolder.append(os.path.join(date_p, file))
         sorted_slavesplittedfolder = sorted(sorted_slavesplittedfolder)
         
         # Extract master date from master_dim path
