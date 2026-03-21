@@ -100,7 +100,7 @@ class StaMPSStep:
         self.control_flow = {
             1: lambda: self._stamps_1(),
             2: lambda x=self.est_gamma_flag: self._stamps_2(x),
-            3: lambda x: self._stamps_3(x),
+            3: lambda: self._stamps_3(),
             4: lambda: self._stamps_4(),
             5: lambda: self._stamps_5(),
             6: lambda x: self._stamps_6(x),
@@ -144,74 +144,6 @@ class StaMPSStep:
 
     ########## Load initial gamma ##########
 
-    def _initial_plot(self):
-        with open(os.path.join(self.current_result.replace("process", "input"), 'len.txt'), 'r') as f:
-            img_len = int(f.read())
-
-        with open(os.path.join(self.current_result.replace("process", "input"), 'width.txt'), 'r') as f:
-            width = int(f.read())
-
-        try:
-            with open(os.path.join(self.current_result, self.patch_dir, 'mean_amp.flt'), 'rb') as f:
-                data = f.read()
-                data = np.frombuffer(data[:img_len*width*4], dtype=np.float32)
-                data = data.reshape(img_len, width)
-                plot = True
-        except FileNotFoundError:
-            plot = False
-
-        if plot:
-            point_num = []
-            x = []
-            y = []
-            with open(os.path.join(self.current_result, self.patch_dir, 'pscands.1.ij'), 'r') as f:
-                idx = [line.split('\n')[0] for line in f.readlines()]
-                for i in idx:
-                    point_num.append(int(i.split(' ')[0]))
-                    x.append(int(i.split(' ')[1]))
-                    y.append(int(i.split(' ')[2]))
-                idx = np.column_stack((point_num, x, y))
-                
-            # Prioritize text read (loadtxt) as standard for this codebase
-            try:
-                with open(os.path.join(self.current_result, self.patch_dir, 'pscands.1.ll'), 'r') as f:
-                    lonlat = np.loadtxt(f, dtype=np.float32).reshape(-1, 2)
-            except:
-                # Fallback to binary
-                with open(os.path.join(self.current_result, self.patch_dir, 'pscands.1.ll'), 'rb') as f:
-                    lonlat = f.read()
-                    lonlat = np.frombuffer(lonlat, dtype='>f4')
-                    lonlat = lonlat.reshape(-1, 2)
-            
-            # Check consistency
-            if lonlat.shape[0] != len(idx):
-                print(f"WARNING: pscands.1.ll has {lonlat.shape[0]} points but pscands.1.ij has {len(idx)}. Trying alternative read...")
-                # If text read produced wrong shape, try binary (or vice versa depending on what happened)
-                # But since we swapped, we assume text was first. If text succeeded but size wrong, maybe it IS binary?
-                # np.loadtxt is robust. If it reads wrong number of lines, the file format is likely binary.
-                try:
-                     with open(os.path.join(self.current_result, self.patch_dir, 'pscands.1.ll'), 'rb') as f:
-                        lonlat_bin = f.read()
-                        lonlat_bin = np.frombuffer(lonlat_bin, dtype='>f4')
-                        lonlat_bin = lonlat_bin.reshape(-1, 2)
-                        if lonlat_bin.shape[0] == len(idx):
-                            lonlat = lonlat_bin
-                except:
-                    pass
-
-            plt.figure(figsize=(10,6))
-            with np.errstate(divide='ignore', invalid='ignore'):
-                amp_values = np.log(data[idx[:,1]-1, idx[:,2]-1])
-            plt.scatter(lonlat[:,0], lonlat[:,1], c=amp_values, 
-                    cmap='gray', s=1)
-
-            plt.colorbar(label='Log Amplitude')
-            plt.title('Mean Amplitude at PS Candidate Points')
-            plt.xlabel('Longitude')
-            plt.ylabel('Latitude')
-            plt.savefig(os.path.join(self.current_result, self.patch_dir, 'img_results', '0_mean_amp.png'))
-            plt.close()
-    
     def _handle_patches(self, patches_flag=None):
         """Handle patch processing logic similar to MATLAB's stamps.m"""
         patch_dirs = []
@@ -1899,7 +1831,7 @@ class StaMPSStep:
             
         return ph_out
 
-    def _ps_select(self, reselect=0, plot_flag=False):
+    def _ps_select(self, reselect=0):
         if self.psver > 1:
             self._update_psver(1, self.patch_dir)
 
@@ -2338,44 +2270,6 @@ class StaMPSStep:
                      'small_baseline_flag': small_baseline_flag,
                      'ifg_index': ifg_index})
         
-        """Plot phase patch for each interferogram"""
-        try:
-            # Load data
-            selected = sio.loadmat(os.path.join(self.current_result, self.patch_dir, f'step3/select{self.psver}.mat'))
-            ix = selected['ix'][0]
-            ps = sio.loadmat(os.path.join(self.current_result, self.patch_dir, f'step1/ps{self.psver}.mat'))
-            lonlat = ps['lonlat']
-
-            # Get number of interferograms
-            n_ifg = ph_patch2.shape[1]
-
-            # Create subplot grid
-            n_rows = int(np.ceil(np.sqrt(n_ifg)))
-            n_cols = int(np.ceil(n_ifg / n_rows))
-
-            plt.figure(figsize=(10*n_cols, 6*n_rows))
-
-            # Plot phase for each interferogram
-            for i in range(n_ifg):
-                plt.subplot(n_rows, n_cols, i+1)
-                
-                # Get valid data points (non-zero/non-nan values)
-                valid_idx = ~np.isnan(ph_patch2[:,i]) & (ph_patch2[:,i] != 0)
-                
-                plt.scatter(lonlat[ix[valid_idx],0], lonlat[ix[valid_idx],1], 
-                        c=np.angle(ph_patch2[valid_idx,i]),
-                        cmap='hsv', vmin=-np.pi, vmax=np.pi, s=10)
-                plt.colorbar(label='Phase (rad)')
-                plt.xlabel('Longitude')
-                plt.ylabel('Latitude')
-                plt.title(f'Interferogram {i+1}')
-
-            plt.tight_layout()
-            plt.savefig(os.path.join(self.current_result, self.patch_dir, f'img_results/3_ps_select_{self.psver}.png'))
-            plt.close()
-        except:
-            pass
-
     ########## Weed PS ##########
     
     def _ps_weed(self, all_da_flag=False, no_weed_adjacent=False, no_weed_noisy=False, use_triangle=False):
@@ -2937,36 +2831,6 @@ class StaMPSStep:
 
         self._update_psver(self.psver + 1, self.patch_dir)
 
-        """Plot phase patch for each interferogram"""
-        # Load data
-        ph = sio.loadmat(f"{self.current_result}/{self.patch_dir}/step4/ph{self.psver}.mat")['ph']
-        ps = sio.loadmat(f"{self.current_result}/{self.patch_dir}/step4/ps{self.psver}.mat")
-        lonlat = ps['lonlat']
-
-        # Get number of interferograms
-        n_ifg = ph.shape[1]
-
-        # Create subplot grid
-        n_rows = int(np.ceil(np.sqrt(n_ifg)))
-        n_cols = int(np.ceil(n_ifg / n_rows))
-
-        plt.figure(figsize=(10*n_cols, 6*n_rows))
-
-        # Plot phase for each interferogram
-        for i in range(n_ifg):
-            plt.subplot(n_rows, n_cols, i+1)
-            plt.scatter(lonlat[:,0], lonlat[:,1], 
-                    c=np.angle(ph[:, i]),
-                    cmap='hsv', vmin=-np.pi, vmax=np.pi, s=1)
-            plt.colorbar(label='Phase (rad)')
-            plt.xlabel('Longitude')
-            plt.ylabel('Latitude')
-            plt.title(f'Interferogram {i+1}')
-
-        plt.tight_layout()
-        plt.savefig(f'{self.current_result}/{self.patch_dir}/img_results/4_ps_ph_{self.psver}.png')
-        plt.close()
-
     ########## Correct PS phase ##########
     
     def _ps_correct_phase(self):
@@ -3042,51 +2906,6 @@ class StaMPSStep:
             # Save to .mat file
             sio.savemat(rcname, {'ph_rc': ph_rc, 'ph_reref': ph_reref})
             print(f"      -> Corrected {ph.shape[1]} single-master interferograms.")
-
-        """Plot phase patch for each interferogram"""
-        # Get number of interferograms
-        ps2 = sio.loadmat(f"{self.current_result}/{self.patch_dir}/step4/ps{self.psver}.mat")
-        lonlat = ps2['lonlat']
-        n_ifg = ph.shape[1]
-
-        # Create subplot grid
-        n_rows = int(np.ceil(np.sqrt(n_ifg)))
-        n_cols = int(np.ceil(n_ifg / n_rows))
-
-        if 'ph_rc' in locals():
-            plt.figure(figsize=(10*n_cols, 6*n_rows))
-
-            # Plot phase for each interferogram
-            for i in range(n_ifg):
-                plt.subplot(n_rows, n_cols, i+1)
-                plt.scatter(lonlat[:,0], lonlat[:,1], 
-                        c=np.angle(ph_rc[:, i]),
-                        cmap='hsv', vmin=-np.pi, vmax=np.pi, s=1)
-                plt.colorbar(label='Phase (rad)')
-                plt.xlabel('Longitude')
-                plt.ylabel('Latitude')
-                plt.title(f'Interferogram {i+1}')
-
-            plt.tight_layout()
-            plt.savefig(f'{self.current_result}/{self.patch_dir}/img_results/5_ps_ph_rc_{self.psver}.png')
-            plt.close()
-        if 'ph_reref' in locals():
-            plt.figure(figsize=(10*n_cols, 6*n_rows))
-
-            # Plot phase for each interferogram
-            for i in range(n_ifg):
-                plt.subplot(n_rows, n_cols, i+1)
-                plt.scatter(lonlat[:,0], lonlat[:,1], 
-                        c=np.angle(ph_reref[:, i]),
-                        cmap='hsv', vmin=-np.pi, vmax=np.pi, s=1)
-                plt.colorbar(label='Phase (rad)')
-                plt.xlabel('Longitude')
-                plt.ylabel('Latitude')
-                plt.title(f'Interferogram {i+1}')
-
-            plt.tight_layout()
-            plt.savefig(f'{self.current_result}/{self.patch_dir}/img_results/5_ps_ph_reref_{self.psver}.png')
-            plt.close()
 
     ########## Merge patches ##########
     
@@ -8949,7 +8768,7 @@ class StaMPSStep:
                 print("-> No PS left in step 1, so will skip step 2")
         self._save_ps_info()
 
-    def _stamps_3(self, plot_flag=False):
+    def _stamps_3(self):
         self.parms.load()
         self.quick_est_gamma_flag = self.parms.get('quick_est_gamma_flag')
         self.reest_gamma_flag = self.parms.get('reest_gamma_flag')
@@ -8958,9 +8777,9 @@ class StaMPSStep:
             self._save_ps_info()
             if self.stamps_step_no_ps[1] == 0:
                 if self.quick_est_gamma_flag == 'y' and self.reest_gamma_flag == 'y':
-                    self._ps_select(plot_flag=plot_flag)
+                    self._ps_select()
                 else:
-                    self._ps_select(reselect=1, plot_flag=plot_flag)
+                    self._ps_select(reselect=1)
             else:
                 self.stamps_step_no_ps[2] = 1
                 print("-> No PS left in step 2, so will skip step 3")
@@ -9011,10 +8830,18 @@ class StaMPSStep:
             # Check subtr_tropo from parms to determine if APS should be handled
             self.parms.load()
             subtr_tropo = self.parms.get('subtr_tropo', 'n')
-            
+
             # Do NOT remove scla_smooth2.mat here - it's needed for step6(y) to subtract SCLA
             # The smoothed SCLA file from step7(n) should be kept for step6(y) to use
             self._ps_unwrap()
+
+            # Mandatory: plot unwrapped phase
+            try:
+                from modules.python.s1.stamps.plot_stamps import plot_step6
+                plot_step6(self.current_result, [self.patch_dir])
+            except Exception as _e:
+                print(f"   -> Warning: step 6 plot failed: {_e}")
+
             # Do NOT call _aps_linear() here - it's called after step6(n) in run_normal()
             
             # For step6(y), check if tca2.mat exists, if not, trigger _aps_linear()
@@ -9049,24 +8876,15 @@ class StaMPSStep:
         psver = 2
         uw = sio.loadmat(os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'step6/phuw{psver}.mat'))
         ps = sio.loadmat(os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'step4/ps{psver}.mat'))
-        
-        uuw = sio.loadmat(os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'step6/uw_phaseuw.mat'))
-        lonlat = uuw['lonlat']
+
         v_dao, fig_name = self._ps_plot_v_dao(uw['ph_uw'])
 
-        # Plot
-        plt.figure(figsize=(24, 12))
-        plt.scatter(lonlat[:,0], lonlat[:,1], c=v_dao, cmap='jet_r', s=1)
-        plt.colorbar(label='Velocity (mm/yr)')
-        plt.title('PS Velocity Map')
-        plt.xlabel('Longitude')
-        plt.ylabel('Latitude')
-        plt.grid(True)
-        plt.tight_layout()
-        plt.savefig(os.path.join(self.config["processing_parameters"]["current_result"],
-                                self.patch_dir, 'img_results/7_v_dao.png'),
-                    dpi=300, bbox_inches='tight')
-        plt.close()
+        # Mandatory: plot velocity map (loads v_dao saved by _ps_plot_v_dao above)
+        try:
+            from modules.python.s1.stamps.plot_stamps import plot_step7
+            plot_step7(self.config["processing_parameters"]["current_result"], [self.patch_dir])
+        except Exception as _e:
+            print(f"   -> Warning: step 7 plot failed: {_e}")
 
     def _stamps_8(self):
         if self.start_step <= 8 and self.end_step >= 8:
@@ -9175,8 +8993,6 @@ class StaMPSStep:
                 
                 # Initialize or load no_ps_info.mat
                 self._initialize_ps_info()
-                if not os.path.exists(os.path.join(self.current_result, patch_dir, 'img_results', '0_mean_amp.png')):
-                    self._initial_plot()
 
                 # Auto-detect last completed step if start_step is None or 0
                 # Only check left-off.txt if we're auto-detecting (start_step is None or 0)
@@ -9231,10 +9047,7 @@ class StaMPSStep:
                     # Save progress before each step
                     self._save_left_off(patch_dir, step, subtr_tropo=subtr_tropo)
                     
-                    if step == 3:
-                        self.control_flow[step](plot_flag)
-                    else:
-                        self.control_flow[step]()
+                    self.control_flow[step]()
                 
                 # Clear left-off.txt only if both passes are complete
                 # After step7(n), left-off.txt should NOT be cleared (need to continue with step6(y)+step7(y))
