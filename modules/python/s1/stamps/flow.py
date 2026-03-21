@@ -2024,7 +2024,7 @@ class StaMPSStep:
                 coh_ps2 = np.zeros((n_ps, 1))
 
                 ph_filt = np.zeros((self.n_win, self.n_win, n_ifg), dtype=np.complex64)
-                self.low_pass = pm['low_pass'][0][0]
+                self.low_pass = np.atleast_2d(pm['low_pass'])
                 hw = self.n_win // 2  # half window size
 
                 # Pre-compute all window bounds for all PS pixels
