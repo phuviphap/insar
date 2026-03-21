@@ -40,6 +40,7 @@ from config.parser import ConfigParser
 from modules.python.prestamps.ps_parms import Parms
 
 
+
 class StaMPSStep:
     def __init__(self, parms: Parms = None, est_gamma_flag=None, patch_list_file=None, stamps_PART_limitation=None):
         self.parms = parms
@@ -1036,6 +1037,108 @@ class StaMPSStep:
         return ph_out_t.permute(1, 2, 0).cpu().numpy()
 
     @staticmethod
+    def _clap_filt_batch_cpu(ph_grid, alpha=0.5, beta=0.1, n_win=32, n_pad=0, low_pass=None):
+        """CPU-vectorized CLAP filter: all n_ifg interferograms processed simultaneously.
+
+        Uses scipy.fft with workers=-1 to exploit all CPU cores for every FFT call,
+        and FFT-based batch Gaussian smoothing — no Python loop over n_ifg in the hot path.
+
+        Args:
+            ph_grid:  (n_i, n_j, n_ifg) complex64 phase grid
+            alpha, beta, n_win, n_pad, low_pass: same as _clap_filt
+        Returns:
+            ph_out: (n_i, n_j, n_ifg) complex64 filtered phase grid
+        """
+        import scipy.fft as sfft
+
+        n_win    = int(n_win)
+        n_pad    = int(n_pad)
+        n_i, n_j, n_ifg = ph_grid.shape
+        n_win_ex = n_win + n_pad
+        n_workers = -1  # all CPU cores
+
+        if low_pass is None:
+            low_pass = np.zeros((n_win_ex, n_win_ex), dtype=np.float32)
+
+        # Gaussian kernel — precompute its FFT for batch convolution (avoids per-ifg loop)
+        gausswin_7 = windows.gaussian(7, std=1.2).astype(np.float32)
+        B_np = np.outer(gausswin_7, gausswin_7)
+        B_np /= B_np.sum()
+        B_padded = np.zeros((n_win_ex, n_win_ex), dtype=np.float32)
+        bh, bw = B_np.shape  # 7, 7
+        r0, c0 = n_win_ex // 2 - bh // 2, n_win_ex // 2 - bw // 2
+        B_padded[r0:r0 + bh, c0:c0 + bw] = B_np
+        B_rfft = sfft.rfft2(B_padded, workers=n_workers)  # (n_win_ex, n_win_ex//2+1)
+
+        n_inc    = int(np.floor(n_win / 4))
+        n_win_i  = int(np.ceil(n_i / n_inc)) - 3
+        n_win_j  = int(np.ceil(n_j / n_inc)) - 3
+
+        # Triangular window function (same as _clap_filt)
+        x = np.arange(0, n_win // 2)
+        X, Y = np.meshgrid(x, x)
+        X = X + Y
+        wind_func = (np.vstack([np.hstack([X, np.fliplr(X)]),
+                                np.flipud(np.hstack([X, np.fliplr(X)]))]) + 1e-6
+                     ).astype(np.float32)  # (n_win, n_win)
+
+        ph_work = ph_grid.copy()
+        ph_work[np.isnan(ph_work)] = 0
+
+        # (n_i, n_j, n_ifg) → (n_ifg, n_i, n_j): batch dim first
+        ph_t   = ph_work.transpose(2, 0, 1).astype(np.complex64)
+        ph_out = np.zeros_like(ph_t)
+        ph_bit = np.zeros((n_ifg, n_win_ex, n_win_ex), dtype=np.complex64)
+
+        for ix1 in range(n_win_i):
+            wf = wind_func
+            i1 = ix1 * n_inc
+            i2 = i1 + n_win
+            if i2 > n_i:
+                i_shift = i2 - n_i
+                i1 = n_i - n_win
+                i2 = n_i
+                wf = np.vstack([np.zeros((i_shift, n_win), dtype=np.float32),
+                                wind_func[:n_win - i_shift, :]])
+
+            for ix2 in range(n_win_j):
+                wf2 = wf
+                j1  = ix2 * n_inc
+                j2  = j1 + n_win
+                if j2 > n_j:
+                    j_shift = j2 - n_j
+                    j1  = n_j - n_win
+                    j2  = n_j
+                    wf2 = np.hstack([np.zeros((n_win, j_shift), dtype=np.float32),
+                                     wf[:, :n_win - j_shift]])
+
+                ph_bit[:] = 0
+                ph_bit[:, :n_win, :n_win] = ph_t[:, i1:i2, j1:j2]
+
+                # Batch FFT — all CPU cores via scipy.fft workers=-1
+                ph_fft = sfft.fft2(ph_bit, axes=(-2, -1), workers=n_workers)
+                H = np.abs(ph_fft).astype(np.float32)
+
+                # Batch Gaussian smoothing via FFT convolution (no per-ifg loop)
+                H_s    = sfft.fftshift(H, axes=(-2, -1))
+                H_rfft = sfft.rfft2(H_s, axes=(-2, -1), workers=n_workers)
+                H_conv = sfft.irfft2(H_rfft * B_rfft[np.newaxis],
+                                     s=(n_win_ex, n_win_ex), axes=(-2, -1), workers=n_workers)
+                H = sfft.ifftshift(H_conv.astype(np.float32), axes=(-2, -1))
+
+                # Per-ifg median normalise + CLAP gain (fully vectorised)
+                medH = np.median(H.reshape(n_ifg, -1), axis=1)[:, np.newaxis, np.newaxis]
+                H = np.where(medH != 0, H / (medH + 1e-10), H)
+                G = (np.maximum(H ** alpha - 1, 0.0) * beta
+                     + low_pass[np.newaxis]).astype(np.complex64)
+
+                # Batch inverse FFT — all CPU cores
+                ph_filt = sfft.ifft2(ph_fft * G, axes=(-2, -1), workers=n_workers)
+                ph_out[:, i1:i2, j1:j2] += ph_filt[:, :n_win, :n_win] * wf2[np.newaxis]
+
+        return ph_out.transpose(1, 2, 0).astype(np.complex64)
+
+    @staticmethod
     def _ps_select_smooth_gpu(ph_grid, ps_ij_all, i_mins, j_mins, n_win, alpha, beta,
                                low_pass, gauss_kern_2d, device, osf_r=0, mini_batch=256):
         """GPU-accelerated per-pixel CLAP smoothing for _ps_select (step 3).
@@ -1486,44 +1589,6 @@ class StaMPSStep:
                 "low_pass": self.low_pass
             }
 
-            max_workers = self.clap_parallel_workers
-            if not max_workers or max_workers < 1:
-                max_workers = os.cpu_count() or 1
-            max_workers = min(int(max_workers), int(n_i))
-
-            pad_required = max(filter_kwargs["n_win"] + filter_kwargs["n_pad"], 1)
-            n_segments = min(max_workers, int(n_i))
-            rows_per_seg = max(1, math.ceil(int(n_i) / n_segments))
-
-            def _filter_rows(seg_idx):
-                row_start = seg_idx * rows_per_seg
-                if row_start >= int(n_i):
-                    return None
-                row_end = min(row_start + rows_per_seg, int(n_i))
-
-                pad_top = min(row_start, pad_required)
-                pad_bottom = min(int(n_i) - row_end, pad_required)
-                src_start = row_start - pad_top
-                src_end = row_end + pad_bottom
-
-                ph_chunk = self.ph_grid[int(src_start):int(src_end), :, :]
-                chunk_filtered = np.zeros_like(ph_chunk)
-                for idx in range(int(n_ifg)):
-                    chunk_filtered[:, :, idx] = self._clap_filt(
-                        ph_chunk[:, :, idx],
-                        filter_kwargs["alpha"],
-                        filter_kwargs["beta"],
-                        filter_kwargs["n_win"],
-                        filter_kwargs["n_pad"],
-                        filter_kwargs["low_pass"]
-                    )
-
-                trim_start = pad_top
-                trim_end = trim_start + (row_end - row_start)
-                return row_start, row_end, chunk_filtered[int(trim_start):int(trim_end), :, :]
-
-            tqdm_desc = "      -> Filtering pixels"
-
             if self._gpu_device is not None:
                 # GPU path: batch CLAP over all n_ifg at once on GPU
                 print(f"      -> GPU CLAP filtering ({self._gpu_device}) ...")
@@ -1536,22 +1601,17 @@ class StaMPSStep:
                     filter_kwargs["low_pass"],
                     device=self._gpu_device,
                 )
-            elif max_workers > 1:
-                with ThreadPoolExecutor(max_workers=max_workers) as executor:
-                    futures = [executor.submit(_filter_rows, seg_idx) for seg_idx in range(n_segments)]
-                    for future in tqdm(as_completed(futures), total=len(futures), desc=tqdm_desc, unit="segment"):
-                        result = future.result()
-                        if result is None:
-                            continue
-                        row_start, row_end, chunk = result
-                        ph_filt[row_start:row_end, :, :] = chunk
             else:
-                for seg_idx in tqdm(range(n_segments), desc=tqdm_desc, unit="segment"):
-                    result = _filter_rows(seg_idx)
-                    if result is None:
-                        continue
-                    row_start, row_end, chunk = result
-                    ph_filt[row_start:row_end, :, :] = chunk
+                # CPU path: batch NumPy FFT over all n_ifg simultaneously
+                print(f"      -> CPU CLAP filtering (batch NumPy, {n_ifg} ifgs) ...")
+                ph_filt = self._clap_filt_batch_cpu(
+                    self.ph_grid,
+                    filter_kwargs["alpha"],
+                    filter_kwargs["beta"],
+                    filter_kwargs["n_win"],
+                    filter_kwargs["n_pad"],
+                    filter_kwargs["low_pass"],
+                )
 
             ph_patch_flat = ph_filt.reshape(-1, int(n_ifg))
             self.ph_patch[:, 0:n_ifg] = ph_patch_flat[flat_idx.astype(np.int64), :]
