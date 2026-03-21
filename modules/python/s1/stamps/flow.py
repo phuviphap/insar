@@ -1146,6 +1146,10 @@ class StaMPSStep:
 
         ph_out = np.zeros((n_ps, n_ifg), dtype=np.complex64)
 
+        # Pad ph_grid so boundary windows (where jb+n_win > n_j) are zero-filled
+        # instead of raising IndexError.  Padding by n_win is always sufficient.
+        ph_pad = np.pad(ph_grid, ((0, n_win), (0, n_win), (0, 0)), mode='constant')
+
         # Pre-compute constant GPU tensors once
         low_pass_t  = torch.from_numpy(low_pass.astype(np.float32)).to(device)       # (nw, nw)
         gk_rfft     = torch.fft.rfft2(
@@ -1168,7 +1172,7 @@ class StaMPSStep:
             # ri: (nb, n_win, 1)  ci: (nb, 1, n_win)  → broadcast → (nb, n_win, n_win)
             ri  = ib[:, None, None] + row_off[None, :, None]
             ci  = jb[:, None, None] + col_off[None, None, :]
-            wins = ph_grid[ri, ci, :]                # (nb, n_win, n_win, n_ifg)
+            wins = ph_pad[ri, ci, :]                 # (nb, n_win, n_win, n_ifg)
 
             # Center pixel offsets within each window (always valid given i_mins clamping)
             bsi = (ps_ij_all[bs:be, 0] - ib).clip(0, n_win - 1).astype(np.int32)   # (nb,)
@@ -1246,6 +1250,9 @@ class StaMPSStep:
         lp_b    = np.asarray(low_pass, dtype=np.float32)[np.newaxis, np.newaxis, :, :]  # (1,1,nw,nw)
         gk_b    = gk_rfft[np.newaxis, np.newaxis, :, :]                  # (1, 1, nw, nw//2+1)
 
+        # Pad ph_grid so boundary windows are zero-filled rather than out-of-bounds
+        ph_pad = np.pad(ph_grid, ((0, n_win), (0, n_win), (0, 0)), mode='constant')
+
         # Row/col offset grids (reused each batch)
         row_off = np.arange(n_win, dtype=np.int64)
         col_off = np.arange(n_win, dtype=np.int64)
@@ -1262,7 +1269,7 @@ class StaMPSStep:
             # ri: (nb, n_win, 1)  ci: (nb, 1, n_win)  → broadcast → (nb, n_win, n_win)
             ri   = ib[:, None, None] + row_off[None, :, None]
             ci   = jb[:, None, None] + col_off[None, None, :]
-            wins = ph_grid[ri, ci, :]                # (nb, n_win, n_win, n_ifg)
+            wins = ph_pad[ri, ci, :]                 # (nb, n_win, n_win, n_ifg)
 
             # Center pixel offsets within each window
             bsi = (ps_ij_all[bs:be, 0] - ib).clip(0, n_win - 1).astype(np.int32)   # (nb,)
