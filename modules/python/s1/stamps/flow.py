@@ -1131,6 +1131,92 @@ class StaMPSStep:
 
         return ph_out
 
+    @staticmethod
+    def _ps_select_smooth_cpu_batch(ph_grid, ps_ij_all, i_mins, j_mins, n_win, alpha, beta,
+                                    low_pass, gauss_kern_2d, osf_r=0, mini_batch=512):
+        """CPU batch FFT smoothing for _ps_select (step 3).
+
+        Mirrors _ps_select_smooth_gpu but uses numpy batch FFT instead of torch.
+        Processes pixels in mini-batches to amortise Python/FFT overhead, replacing
+        the slow per-pixel loop (N FFT calls → ceil(N/mini_batch) batch FFT calls).
+
+        Args:
+            ph_grid:       (n_i, n_j, n_ifg) complex64
+            ps_ij_all:     (n_ps, 2) int  grid coords [row, col] of each PS
+            i_mins:        (n_ps,) int  top-left row of each window
+            j_mins:        (n_ps,) int  top-left col of each window
+            n_win:         window size
+            alpha, beta:   CLAP parameters
+            low_pass:      (n_win, n_win) float32 low-pass filter
+            gauss_kern_2d: (n_win, n_win) float32 circular Gaussian kernel
+            osf_r:         oversampling radius (pixels to zero around centre)
+            mini_batch:    pixels per numpy batch
+        Returns:
+            ph_patch2_out: (n_ps, n_ifg) complex64
+        """
+        n_ps = len(ps_ij_all)
+        n_i, n_j, n_ifg = ph_grid.shape
+
+        ph_out = np.zeros((n_ps, n_ifg), dtype=np.complex64)
+
+        gk_rfft = np.fft.rfft2(gauss_kern_2d)                           # (n_win, n_win//2+1)
+        lp_arr  = np.asarray(low_pass, dtype=np.float32)
+        lp_b    = lp_arr[np.newaxis, np.newaxis, :, :] if lp_arr.ndim >= 2 else lp_arr  # (1,1,nw,nw) or scalar
+        gk_b    = gk_rfft[np.newaxis, np.newaxis, :, :]                 # (1, 1, nw, nw//2+1)
+
+        for bs in range(0, n_ps, mini_batch):
+            be = min(bs + mini_batch, n_ps)
+            nb = be - bs
+
+            wins    = np.zeros((nb, n_win, n_win, n_ifg), dtype=np.complex64)
+            bsi_arr = np.zeros(nb, dtype=np.int32)
+            bsj_arr = np.zeros(nb, dtype=np.int32)
+            valid   = np.ones(nb, dtype=bool)
+
+            for k, gi in enumerate(range(bs, be)):
+                ib  = int(i_mins[gi])
+                jb  = int(j_mins[gi])
+                bsi = int(ps_ij_all[gi, 0]) - ib
+                bsj = int(ps_ij_all[gi, 1]) - jb
+                if bsi < 0 or bsi >= n_win or bsj < 0 or bsj >= n_win:
+                    valid[k] = False
+                    continue
+                ie = min(ib + n_win, n_i)
+                je = min(jb + n_win, n_j)
+                wins[k, :ie-ib, :je-jb, :] = ph_grid[ib:ie, jb:je, :]
+                for di in range(-osf_r, osf_r + 1):
+                    for dj in range(-osf_r, osf_r + 1):
+                        wins[k, np.clip(bsi+di, 0, n_win-1),
+                                np.clip(bsj+dj, 0, n_win-1), :] = 0
+                bsi_arr[k] = bsi
+                bsj_arr[k] = bsj
+
+            # Reshape to (nb*n_ifg, n_win, n_win) for batch FFT2
+            wins_r  = wins.transpose(0, 3, 1, 2).reshape(nb * n_ifg, n_win, n_win)
+            fft_b   = np.fft.fft2(wins_r)                               # (nb*n_ifg, nw, nw)
+
+            H = np.abs(fft_b).reshape(nb, n_ifg, n_win, n_win).astype(np.float32)
+
+            # Smooth spectrum via circular Gaussian (rfft2 convolution)
+            H_rf = np.fft.rfft2(H, axes=(-2, -1))                       # (nb, n_ifg, nw, nw//2+1)
+            H    = np.fft.irfft2(H_rf * gk_b, s=(n_win, n_win), axes=(-2, -1))
+            np.maximum(H, 0.0, out=H)
+
+            meanH = H.mean(axis=(-2, -1), keepdims=True)                # (nb, n_ifg, 1, 1)
+            H     = np.where(meanH != 0, H / (meanH + 1e-10), H)
+
+            G = (np.maximum(H ** alpha - 1, 0.0) * beta + lp_b).astype(np.complex64)
+
+            fft_b   = fft_b.reshape(nb, n_ifg, n_win, n_win)
+            ph_filt = np.fft.ifft2(fft_b * G, axes=(-2, -1))           # (nb, n_ifg, nw, nw)
+
+            for k in range(nb):
+                if not valid[k]:
+                    continue
+                ph_out[bs + k, :] = ph_filt[k, :, bsi_arr[k], bsj_arr[k]].astype(np.complex64)
+
+        return ph_out
+
     def _clap_filt(self, ph_grid, alpha=0.5, beta=0.1, n_win=32, n_pad=0, low_pass=None):
         """Apply CLAP filter to phase grid"""
         n_win = int(n_win)
@@ -1924,46 +2010,13 @@ class StaMPSStep:
                         osf_r=_osf_r,
                     )
                 else:
-                    # CPU path: per-pixel loop (cache-friendly working set)
-                    print(f'   -> Smoothing {n_ps} pixels (per-pixel FFT)')
-                    for _i in tqdm(range(n_ps), desc='   -> Smoothing pixels', unit='pixel'):
-                        _ib  = int(i_mins[_i])
-                        _jb  = int(j_mins[_i])
-                        _bsi = int(ps_ij_all[_i, 0]) - _ib
-                        _bsj = int(ps_ij_all[_i, 1]) - _jb
-
-                        if _bsi < 0 or _bsi >= _nw or _bsj < 0 or _bsj >= _nw:
-                            continue
-
-                        # Contiguous slice with zero-padding for edge pixels (n_win, n_win, n_ifg)
-                        _ie  = min(_ib + _nw, self.n_i)
-                        _je  = min(_jb + _nw, self.n_j)
-                        _win = np.zeros((_nw, _nw, n_ifg), dtype=np.complex64)
-                        _win[:_ie-_ib, :_je-_jb, :] = _ph_grid[_ib:_ie, _jb:_je, :]
-
-                        # Zero center pixel (and osf neighborhood)
-                        _win[_bsi, _bsj, :] = 0
-                        if _osf_flag:
-                            for _di in range(-_osf_r, _osf_r + 1):
-                                for _dj in range(-_osf_r, _osf_r + 1):
-                                    _win[np.clip(_bsi+_di, 0, _nw-1),
-                                         np.clip(_bsj+_dj, 0, _nw-1), :] = 0
-
-                        # FFT2 along spatial axes → (n_win, n_win, n_ifg)
-                        _fft = fft2(_win, axes=(0, 1))
-                        _H   = np.abs(_fft).astype(np.float32)
-
-                        # Smooth spectrum: circular Gaussian via rfft2 (precomputed kernel)
-                        _H_rf = np.fft.rfft2(_H, axes=(0, 1))            # (n_win, n_win//2+1, n_ifg)
-                        _H    = np.fft.irfft2(_H_rf * _gf, s=(_nw, _nw), axes=(0, 1))
-                        np.maximum(_H, 0.0, out=_H)
-
-                        _meanH = _H.mean(axis=(0, 1), keepdims=True)     # (1, 1, n_ifg)
-                        np.divide(_H, _meanH, out=_H, where=_meanH != 0)
-                        _G   = (np.maximum(_H**_alpha - 1, 0) * _beta + _lp).astype(np.complex64)
-
-                        _ph_out = ifft2(_fft * _G, axes=(0, 1))          # (n_win, n_win, n_ifg)
-                        ph_patch2[_i, :] = _ph_out[_bsi, _bsj, :].astype(np.complex64)
+                    # CPU batch path: numpy batch FFT (much faster than per-pixel loop)
+                    print(f'   -> Smoothing {n_ps} pixels (CPU batch FFT)')
+                    ph_patch2 = self._ps_select_smooth_cpu_batch(
+                        _ph_grid, ps_ij_all, i_mins, j_mins,
+                        _nw, _alpha, _beta, _lp, _gauss_kern_2d,
+                        osf_r=_osf_r,
+                    )
 
                 pm.pop('ph_grid', None)
                 bp = sio.loadmat(bpname)
@@ -2043,6 +2096,7 @@ class StaMPSStep:
                     coh_thresh = min_coh
                     coh_thresh_coeffs = np.array([])
 
+            coh_thresh = np.array(coh_thresh, ndmin=1)
             coh_thresh[coh_thresh < 0] = 0
             print(f'   -> Reestimation gamma threshold: {np.amin(coh_thresh)} at D_A={np.amin(D_A_mean)} to {np.amax(coh_thresh)} at D_A={np.amax(D_A_mean)}')
             
