@@ -112,11 +112,11 @@ class PSCDEM:
             self.read_pscands_ij()
         if self.dem_data is None:
             self.read_dem()
-            
-        self.heights = np.zeros(len(self.pscands), dtype=self.dem_data.dtype)
-        for i, (_, y, x) in enumerate(self.pscands):
-            if 0 <= y < self.dem_data.shape[0] and 0 <= x < self.dem_data.shape[1]:
-                self.heights[i] = self.dem_data[y, x]
+
+        pscands = np.atleast_2d(self.pscands)
+        ys = np.clip(pscands[:, 1], 0, self.dem_data.shape[0] - 1)
+        xs = np.clip(pscands[:, 2], 0, self.dem_data.shape[1] - 1)
+        self.heights = self.dem_data[ys, xs]
         return self.heights
 
     def save_heights(self) -> None:

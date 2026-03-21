@@ -1,5 +1,6 @@
 import os
 import sys
+import numpy as np
 
 class PSCPhase:
     def __init__(self, parm_file, ij_file=None, ph_file=None, log_file=None):
@@ -60,26 +61,37 @@ class PSCPhase:
     def run(self):
         self.read_parm_file()
         ij_list = self.read_ps_candidates()
+
+        if not ij_list:
+            open(self.ph_file, 'wb').close()
+            return
+
+        # Pre-compute flat pixel indices for all candidates (avoids per-pixel seeks)
+        linear_idx = np.array([(y * self.width + x) for _, y, x in ij_list], dtype=np.int64)
+        n_cands = len(linear_idx)
+
         with open(self.ph_file, 'wb') as out_f:
-            for i, ifg_filename in enumerate(self.ifg_filenames):
+            for ifg_filename in self.ifg_filenames:
                 if not os.path.exists(ifg_filename):
                     print(f"Error opening file {ifg_filename}")
                     sys.exit(1)
-                with open(ifg_filename, 'rb') as ifg_f:
-                    header = ifg_f.read(32)
-                    if int.from_bytes(header[:4], 'little') == self.SUN_RASTER_MAGIC:
+
+                # Detect Sun raster header
+                offset = 0
+                with open(ifg_filename, 'rb') as f:
+                    header = f.read(4)
+                    if len(header) == 4 and int.from_bytes(header, 'little') == self.SUN_RASTER_MAGIC:
                         print('sun raster file - skipping header')
-                    else:
-                        ifg_f.seek(0)
-                    for pscid, y, x in ij_list:
-                        xyaddr = (y * self.width + x) * 8  # 8 bytes per complex float (2x4)
-                        ifg_f.seek(xyaddr)
-                        data = ifg_f.read(8)
-                        if len(data) != 8:
-                            print(f"Warning: could not read 8 bytes at {(y, x)} in {ifg_filename}")
-                            data = b'\x00' * 8
-                        out_f.write(data)
-                # print(f"{i+1} of {len(self.ifg_filenames)} interferograms processed")
+                        offset = 32
+
+                # Memory-map and view as (n_pixels, 8) byte array for vectorized extraction
+                raw = np.memmap(ifg_filename, dtype=np.uint8, mode='r', offset=offset)
+                n_pixels = len(raw) // 8
+                chunks = raw[:n_pixels * 8].reshape(n_pixels, 8)
+
+                # Clamp indices to valid range, then extract all candidates in one operation
+                valid_idx = np.clip(linear_idx, 0, n_pixels - 1)
+                out_f.write(chunks[valid_idx].tobytes())
 
 def main():
     if len(sys.argv) < 2:

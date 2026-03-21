@@ -19,15 +19,6 @@ class SLCAmplitudeCalibrator:
         self.byteswap = byteswap
         self.maskfile = maskfile
 
-    def _read_mask_line(self, mask_fid):
-        """Read one line of mask or return zeros if no maskfile."""
-        if mask_fid is None:
-            return np.zeros(self.width, dtype=np.uint8)
-        maskline = np.frombuffer(mask_fid.read(self.width), dtype=np.uint8)
-        if maskline.size < self.width:
-            maskline = np.pad(maskline, (0, self.width - maskline.size))
-        return maskline
-
     def compute(self, filename):
         """
         Compute mean amplitude, number of non-zero and zero pixels.
@@ -42,32 +33,25 @@ class SLCAmplitudeCalibrator:
         if self.byteswap:
             dtype = dtype.newbyteorder('S')
 
-        sumamp = 0.0
-        nof_pixels = 0
-        nof_zero_pixels = 0
-
-        mask_fid = open(self.maskfile, 'rb') if self.maskfile else None
-
+        # Read entire file at once and vectorize all computations
         with open(filename, 'rb') as f:
-            while True:
-                buf = f.read(dtype.itemsize * self.width)
-                if not buf:
-                    break
-                line = np.frombuffer(buf, dtype=dtype)
-                # convert structured dtype → complex
-                camp = line['r'].astype(np.float32) + 1j * line['i'].astype(np.float32)
-                amp = np.abs(camp)
+            data = np.frombuffer(f.read(), dtype=dtype)
 
-                maskline = self._read_mask_line(mask_fid)
+        camp = data['r'].astype(np.float32) + 1j * data['i'].astype(np.float32)
+        amp = np.abs(camp)
 
-                # valid pixels: non-NaN, amplitude > threshold, not masked
-                valid = (~np.isnan(amp)) & (amp > 0.001) & (maskline == 0)
-                sumamp += amp[valid].sum()
-                nof_pixels += np.count_nonzero(valid)
-                nof_zero_pixels += np.count_nonzero(~valid)
+        if self.maskfile:
+            mask = np.fromfile(self.maskfile, dtype=np.uint8)
+            n = min(len(amp), len(mask))
+            amp = amp[:n]
+            mask = mask[:n]
+            valid = (~np.isnan(amp)) & (amp > 0.001) & (mask == 0)
+        else:
+            valid = (~np.isnan(amp)) & (amp > 0.001)
 
-        if mask_fid:
-            mask_fid.close()
+        sumamp = float(amp[valid].sum())
+        nof_pixels = int(np.count_nonzero(valid))
+        nof_zero_pixels = int(np.count_nonzero(~valid))
 
         calib_factor = sumamp / nof_pixels if nof_pixels > 0 else 0.0
 

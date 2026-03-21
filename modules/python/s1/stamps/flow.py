@@ -40,6 +40,27 @@ from config.parser import ConfigParser
 from modules.python.prestamps.ps_parms import Parms
 
 
+def _clap_strip_worker(args):
+    """Top-level picklable worker: run _clap_filt_batch_cpu on one horizontal strip.
+
+    Each ProcessPoolExecutor worker calls this function on its own strip of ph_grid,
+    giving true multi-core parallelism across the tile loop.
+
+    args: (ph_strip, alpha, beta, n_win, n_pad, low_pass, pad_top, row_start, row_end)
+        ph_strip  : (n_strip_rows, n_j, n_ifg) complex64 — includes overlap padding
+        pad_top   : overlap rows added above the real strip (to be trimmed on return)
+        row_start : destination row in the full ph_filt output
+        row_end   : destination row in the full ph_filt output
+    """
+    from modules.python.s1.stamps.flow import StaMPSStep
+    ph_strip, alpha, beta, n_win, n_pad, low_pass, pad_top, row_start, row_end = args
+    ph_filtered = StaMPSStep._clap_filt_batch_cpu(
+        ph_strip, alpha, beta, n_win, n_pad, low_pass
+    )
+    trim_end = pad_top + (row_end - row_start)
+    return row_start, row_end, ph_filtered[pad_top:trim_end, :, :]
+
+
 
 class StaMPSStep:
     def __init__(self, parms: Parms = None, est_gamma_flag=None, patch_list_file=None, stamps_PART_limitation=None):
@@ -931,6 +952,53 @@ class StaMPSStep:
         return K0_all, C0_all, coh0_all, ph_residual_all
 
     @staticmethod
+    def _ps_topofit_batch_hybrid(cpxphase_batch, bperp_batch, n_trial_wraps, device,
+                                  gpu_fraction=0.75, cpu_mini_batch=200, gpu_mini_batch=500):
+        """Hybrid CPU+GPU topofit: splits pixel set and runs GPU and CPU simultaneously.
+
+        Uses ThreadPoolExecutor(2) so the GPU thread (PyTorch releases GIL during CUDA
+        kernels) and the CPU thread run truly in parallel, improving overall throughput
+        when the GPU alone leaves CPU cores idle.
+
+        Args:
+            cpxphase_batch: (n_ps, n_ifg) complex128 array
+            bperp_batch:    (n_ps, n_ifg) float64 array
+            n_trial_wraps:  scalar
+            device:         torch.device for GPU portion
+            gpu_fraction:   fraction of pixels sent to GPU (default 0.75)
+            cpu_mini_batch: mini-batch size for CPU worker
+            gpu_mini_batch: mini-batch size for GPU worker
+        Returns:
+            K0, C0, coh0, ph_residual — concatenated in original pixel order
+        """
+        from concurrent.futures import ThreadPoolExecutor
+
+        n_ps = cpxphase_batch.shape[0]
+        n_gpu = max(1, int(n_ps * gpu_fraction))
+        n_cpu = n_ps - n_gpu
+
+        if n_cpu == 0:
+            return StaMPSStep._ps_topofit_batch_gpu(
+                cpxphase_batch, bperp_batch, n_trial_wraps, device, mini_batch=gpu_mini_batch)
+
+        cpx_gpu   = cpxphase_batch[:n_gpu];  bperp_gpu = bperp_batch[:n_gpu]
+        cpx_cpu   = cpxphase_batch[n_gpu:];  bperp_cpu = bperp_batch[n_gpu:]
+
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            f_gpu = executor.submit(StaMPSStep._ps_topofit_batch_gpu,
+                                    cpx_gpu, bperp_gpu, n_trial_wraps, device,
+                                    gpu_mini_batch)
+            f_cpu = executor.submit(StaMPSStep._ps_topofit_batch,
+                                    cpx_cpu, bperp_cpu, n_trial_wraps, cpu_mini_batch)
+            K_g, C_g, coh_g, res_g = f_gpu.result()
+            K_c, C_c, coh_c, res_c = f_cpu.result()
+
+        return (np.concatenate([K_g, K_c]),
+                np.concatenate([C_g, C_c]),
+                np.concatenate([coh_g, coh_c]),
+                np.concatenate([res_g, res_c], axis=0))
+
+    @staticmethod
     def _clap_filt_batch_gpu(ph_grid, alpha=0.5, beta=0.1, n_win=32, n_pad=0, low_pass=None, device=None):
         """GPU-accelerated CLAP filter processing all n_ifg slices at once.
 
@@ -1014,12 +1082,11 @@ class StaMPSStep:
                 ph_fft = torch.fft.fft2(ph_bit)  # (n_ifg, n_win_ex, n_win_ex)
                 H = torch.abs(ph_fft)            # (n_ifg, n_win_ex, n_win_ex)
 
-                # Smooth spectrum via grouped conv2d (padding=3 to keep same size)
+                # Smooth spectrum via conv2d: treat n_ifg as batch of 1-channel images
                 H_s = F.conv2d(
                     torch.fft.fftshift(H, dim=(-2, -1)).unsqueeze(1),  # (n_ifg, 1, nwe, nwe)
-                    B_t.expand(n_ifg, 1, 7, 7),
+                    B_t,           # (1, 1, 7, 7) — single kernel applied to all
                     padding=3,
-                    groups=n_ifg,
                 ).squeeze(1)                                            # (n_ifg, n_win_ex, n_win_ex)
                 H = torch.fft.ifftshift(H_s, dim=(-2, -1))
 
@@ -1137,6 +1204,33 @@ class StaMPSStep:
                 ph_out[:, i1:i2, j1:j2] += ph_filt[:, :n_win, :n_win] * wf2[np.newaxis]
 
         return ph_out.transpose(1, 2, 0).astype(np.complex64)
+
+    @staticmethod
+    def _clap_filt_batch_hybrid(ph_grid, alpha=0.5, beta=0.1, n_win=32, n_pad=0,
+                                 low_pass=None, device=None, gpu_fraction=0.75):
+        """Hybrid CPU+GPU CLAP filter: splits IFGs between GPU and CPU simultaneously.
+
+        Splits n_ifg interferograms: gpu_fraction → GPU, remainder → CPU.
+        Both run in parallel via ThreadPoolExecutor (PyTorch releases GIL on CUDA ops).
+        Results are concatenated along axis 2 (n_ifg axis).
+        """
+        from concurrent.futures import ThreadPoolExecutor
+        n_i, n_j, n_ifg = ph_grid.shape
+        n_gpu = max(1, int(n_ifg * gpu_fraction))
+        n_cpu = n_ifg - n_gpu
+        if n_cpu == 0:
+            return StaMPSStep._clap_filt_batch_gpu(
+                ph_grid, alpha, beta, n_win, n_pad, low_pass, device)
+        ph_gpu = ph_grid[:, :, :n_gpu]
+        ph_cpu = ph_grid[:, :, n_gpu:]
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            f_gpu = executor.submit(StaMPSStep._clap_filt_batch_gpu,
+                                    ph_gpu, alpha, beta, n_win, n_pad, low_pass, device)
+            f_cpu = executor.submit(StaMPSStep._clap_filt_batch_cpu,
+                                    ph_cpu, alpha, beta, n_win, n_pad, low_pass)
+            out_gpu = f_gpu.result()
+            out_cpu = f_cpu.result()
+        return np.concatenate([out_gpu, out_cpu], axis=2)
 
     @staticmethod
     def _ps_select_smooth_gpu(ph_grid, ps_ij_all, i_mins, j_mins, n_win, alpha, beta,
@@ -1528,11 +1622,15 @@ class StaMPSStep:
                 np.random.seed(2005)
                 rand_ifg = 2 * np.pi * np.random.rand(n_rand, n_ifg)
             
-            coh_rand = np.zeros(n_rand, dtype=float)
-            for i in tqdm(range(n_rand-1, -1, -1), desc='      -> Computing progress', unit=' pixels'):
-                _, _, coh_r, _ = self._ps_topofit(np.exp(1j * rand_ifg[i, :]), bperp.T, n_trial_wraps, False)
-                coh_rand[i] = coh_r
+            cpx_rand = np.exp(1j * rand_ifg).astype(np.complex128)        # (n_rand, n_ifg)
+            bperp_rand = np.tile(bperp.T, (n_rand, 1)).astype(np.float64) # (n_rand, n_ifg)
             del rand_ifg
+            if self._gpu_device is not None:
+                print(f'      -> Hybrid CPU+GPU batch topofit for random distribution ({self._gpu_device})...')
+                _, _, coh_rand, _ = self._ps_topofit_batch_hybrid(cpx_rand, bperp_rand, n_trial_wraps, self._gpu_device)
+            else:
+                print(f'      -> CPU batch topofit for random distribution...')
+                _, _, coh_rand, _ = self._ps_topofit_batch(cpx_rand, bperp_rand, n_trial_wraps)
 
             step = 0.01
             coh_bins = np.arange(0.005, 0.996, step)
@@ -1590,9 +1688,9 @@ class StaMPSStep:
             }
 
             if self._gpu_device is not None:
-                # GPU path: batch CLAP over all n_ifg at once on GPU
-                print(f"      -> GPU CLAP filtering ({self._gpu_device}) ...")
-                ph_filt = self._clap_filt_batch_gpu(
+                # Hybrid path: split IFGs between GPU (75%) and CPU (25%) simultaneously
+                print(f"      -> Hybrid CPU+GPU CLAP filtering ({self._gpu_device}) ...")
+                ph_filt = self._clap_filt_batch_hybrid(
                     self.ph_grid,
                     filter_kwargs["alpha"],
                     filter_kwargs["beta"],
@@ -1600,18 +1698,46 @@ class StaMPSStep:
                     filter_kwargs["n_pad"],
                     filter_kwargs["low_pass"],
                     device=self._gpu_device,
+                    gpu_fraction=0.4,
                 )
             else:
-                # CPU path: batch NumPy FFT over all n_ifg simultaneously
-                print(f"      -> CPU CLAP filtering (batch NumPy, {n_ifg} ifgs) ...")
-                ph_filt = self._clap_filt_batch_cpu(
-                    self.ph_grid,
-                    filter_kwargs["alpha"],
-                    filter_kwargs["beta"],
-                    filter_kwargs["n_win"],
-                    filter_kwargs["n_pad"],
-                    filter_kwargs["low_pass"],
-                )
+                # CPU path: ProcessPoolExecutor over row-strips × batch FFT per strip
+                n_cores = self.clap_parallel_workers
+                try:
+                    n_cores = int(n_cores) if n_cores else os.cpu_count() or 1
+                except (TypeError, ValueError):
+                    n_cores = os.cpu_count() or 1
+                n_cores = min(n_cores, int(n_i))
+
+                pad_req      = max(filter_kwargs["n_win"] + filter_kwargs["n_pad"], 1)
+                n_strips     = min(n_cores, int(n_i))
+                rows_per_strip = max(1, math.ceil(int(n_i) / n_strips))
+
+                strip_args = []
+                for s in range(n_strips):
+                    rs = s * rows_per_strip
+                    if rs >= int(n_i):
+                        break
+                    re       = min(rs + rows_per_strip, int(n_i))
+                    pt       = min(rs, pad_req)
+                    pb       = min(int(n_i) - re, pad_req)
+                    ph_strip = np.array(self.ph_grid[rs - pt : re + pb, :, :])
+                    strip_args.append((
+                        ph_strip,
+                        filter_kwargs["alpha"], filter_kwargs["beta"],
+                        filter_kwargs["n_win"],  filter_kwargs["n_pad"],
+                        filter_kwargs["low_pass"],
+                        int(pt), int(rs), int(re),
+                    ))
+
+                ph_filt = np.zeros_like(self.ph_grid)
+                print(f"      -> CPU CLAP filtering ({len(strip_args)} strips × {n_ifg} ifgs, {n_cores} cores) ...")
+                with ProcessPoolExecutor(max_workers=n_cores) as executor:
+                    for rs, re, chunk in tqdm(
+                        executor.map(_clap_strip_worker, strip_args),
+                        total=len(strip_args), desc="      -> Filtering", unit="strip"
+                    ):
+                        ph_filt[rs:re, :, :] = chunk
 
             ph_patch_flat = ph_filt.reshape(-1, int(n_ifg))
             self.ph_patch[:, 0:n_ifg] = ph_patch_flat[flat_idx.astype(np.int64), :]
@@ -1636,8 +1762,8 @@ class StaMPSStep:
                     _cpx_v = _ph_all[_valid_idx].astype(np.complex128)
                     _bperp_v = bp['bperp_mat'][_valid_idx].astype(np.float64)
                     if self._gpu_device is not None:
-                        print(f"      -> GPU topofit ({self._gpu_device}): {len(_valid_idx)} pixels ...")
-                        K0_b, C0_b, coh0_b, phres_b = self._ps_topofit_batch_gpu(
+                        print(f"      -> Hybrid CPU+GPU topofit ({self._gpu_device}): {len(_valid_idx)} pixels ...")
+                        K0_b, C0_b, coh0_b, phres_b = self._ps_topofit_batch_hybrid(
                             _cpx_v, _bperp_v, n_trial_wraps, self._gpu_device)
                     else:
                         print(f"      -> CPU topofit (batch): {len(_valid_idx)} pixels ...")
@@ -2110,10 +2236,10 @@ class StaMPSStep:
                     _topofit_batch = max(50, min(500, int(_avail_gb * 0.15 * 1024**3 / max(len(_ifg_index_arr) * _n_trials * 16, 1))))
 
                     if self._gpu_device is not None:
-                        print(f'   -> Re-estimating coherence: {len(_valid_idx)} pixels (GPU batch, device={self._gpu_device})')
-                        K0_b, C0_b, coh0_b, phres_b = self._ps_topofit_batch_gpu(
+                        print(f'   -> Re-estimating coherence: {len(_valid_idx)} pixels (hybrid CPU+GPU, device={self._gpu_device})')
+                        K0_b, C0_b, coh0_b, phres_b = self._ps_topofit_batch_hybrid(
                             _cpx_sel, _bperp_sel, pm['n_trial_wraps'][0][0],
-                            self._gpu_device, mini_batch=_topofit_batch,
+                            self._gpu_device, gpu_mini_batch=_topofit_batch,
                         )
                     else:
                         print(f'   -> Re-estimating coherence: {len(_valid_idx)} pixels (CPU batch={_topofit_batch})')

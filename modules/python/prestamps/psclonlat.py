@@ -114,40 +114,26 @@ class PSLonLat:
         self._log(f"Width: {self.width}")
         self._log(f"Lon file: {self.lon_file}")
         self._log(f"Lat file: {self.lat_file}")
-        
+
         # Read PS candidates
-        ps_data = self.read_ps_candidates()
-        
+        ps_data = np.atleast_2d(self.read_ps_candidates())
+
         # Read lon/lat files
         lon_data, lat_data = self.read_lonlat_files()
-        
-        # Extract lon/lat values for each PS candidate
-        lonlat_values = []
-        for pscid, y, x in ps_data:
-            # Convert to 0-based indexing
-            y_idx = y
-            x_idx = x
-            
-            # Get lon/lat values
-            lon = lon_data[y_idx, x_idx]
-            lat = lat_data[y_idx, x_idx]
-            
-            lonlat_values.append([lon, lat])
-            
-            # Print progress every 100,000 candidates
-            if pscid % 100000 == 0:
-                self._log(f"{pscid} PS candidates processed")
-                
-        return np.array(lonlat_values)
+
+        # Vectorized extraction using numpy fancy indexing
+        ys = np.clip(ps_data[:, 1], 0, lon_data.shape[0] - 1)
+        xs = np.clip(ps_data[:, 2], 0, lon_data.shape[1] - 1)
+
+        lons = lon_data[ys, xs]
+        lats = lat_data[ys, xs]
+
+        return np.column_stack([lons, lats])
     
     def write_output(self, lonlat_values):
         """Write lon/lat values to output file"""
         try:
-            # Write lon/lat values directly
-            with open(self.ll_file, 'w') as f:
-                # Write each lon/lat pair on a new line
-                for lon, lat in lonlat_values:
-                    f.write(f"{lon} {lat}\n")
+            np.savetxt(self.ll_file, lonlat_values, fmt='%g %g')
             self._log(f"Successfully wrote lon/lat values to {self.ll_file}")
         except Exception as e:
             self._log(f"Error writing output file: {str(e)}", "ERROR")
