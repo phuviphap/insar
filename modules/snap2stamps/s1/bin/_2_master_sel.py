@@ -40,8 +40,11 @@ class MasterSelect:
         # raw_data_folder is no longer used - files are directly in slaves_folder
         self.raw_files = []
         self.master_files = self.get_files_in_directory(self.config["project_definition"]["master_folder"])
-        self.slave_files = self.get_files_in_directory(self.config["project_definition"]["slaves_folder"])
-        
+        self.slave_files = sorted(set(
+            self.get_files_in_directory(self.config["project_definition"]["slaves_folder"]) +
+            self.get_dates_from_imagery_root(self.config)
+        ))
+
         self.all_files = sorted(set(self.raw_files + self.master_files + self.slave_files))
         
         self.no_initial_master = False
@@ -1021,6 +1024,42 @@ class MasterSelect:
             f for f in os.listdir(directory) if (not extension or f.endswith(extension))
         ))
 
+    def get_dates_from_imagery_root(self, config):
+        """Returns sorted list of 8-digit date folder names found under imagery root_folder."""
+        imagery_root = config.get('imagery', {}).get('root_folder', '').strip()
+        if not imagery_root:
+            return []
+        project_name = config.get('project_name', self.project_name)
+        base_proj = (project_name.rsplit('_', 1)[0]
+                     if project_name.endswith(('_DESC', '_ASC'))
+                     else project_name)
+        direction = config.get('search_parameters', {}).get('direction', '').upper() or 'DESCENDING'
+        frame = config.get('search_parameters', {}).get('frame')
+        proj_img_dir = os.path.join(imagery_root, base_proj)
+        if not os.path.exists(proj_img_dir):
+            return []
+        dates = []
+        for year_d in sorted(os.listdir(proj_img_dir)):
+            year_p = os.path.join(proj_img_dir, year_d)
+            if not os.path.isdir(year_p) or not year_d.isdigit():
+                continue
+            dir_p = os.path.join(year_p, direction)
+            if not os.path.exists(dir_p):
+                continue
+            scan_dirs = []
+            if frame is not None:
+                fp2 = os.path.join(dir_p, str(int(frame)))
+                if os.path.exists(fp2):
+                    scan_dirs.append(fp2)
+            else:
+                scan_dirs.append(dir_p)
+            for sd in scan_dirs:
+                for date_d in sorted(os.listdir(sd)):
+                    dp = os.path.join(sd, date_d)
+                    if os.path.isdir(dp) and len(date_d) == 8 and date_d.isdigit():
+                        dates.append(date_d)
+        return sorted(set(dates))
+
     def move_slaves(self, exclude=None):
         # raw_data_folder is no longer used - files are already in slaves_folder
         # No need to move files from raw_data_folder
@@ -1168,7 +1207,7 @@ class MasterSelect:
             _in_direction = json.load(open(_in_json)).get("DIRECTION") or None if os.path.exists(_in_json) else None
             if _in_direction:
                 print(f"-> Single direction from in.json: {_in_direction}")
-                return self._select_master_direction(_in_direction)
+                return self._select_master_direction(None)
             # Base project: process both directions
             print("-> Base project detected. Processing both DESCENDING and ASCENDING...")
             desc_result = self._select_master_direction("DESCENDING")
@@ -1205,7 +1244,10 @@ class MasterSelect:
             self.project_name = direction_project_name
             # Update file lists for this direction
             self.master_files = self.get_files_in_directory(direction_config["project_definition"]["master_folder"])
-            self.slave_files = self.get_files_in_directory(direction_config["project_definition"]["slaves_folder"])
+            self.slave_files = sorted(set(
+                self.get_files_in_directory(direction_config["project_definition"]["slaves_folder"]) +
+                self.get_dates_from_imagery_root(direction_config)
+            ))
             self.all_files = sorted(set(self.raw_files + self.master_files + self.slave_files))
             self.graph2runms = os.path.join(s1_graphs_dir, "toslaves2run.xml")
             self.graph2runsm = os.path.join(s1_graphs_dir, "tomaster2run.xml")
@@ -1232,7 +1274,10 @@ class MasterSelect:
                     print(f"-> Successfully downloaded data for {master_date}")
                     # Refresh the file lists after download
                     self.master_files = self.get_files_in_directory(self.config["project_definition"]["master_folder"])
-                    self.slave_files = self.get_files_in_directory(self.config["project_definition"]["slaves_folder"])
+                    self.slave_files = sorted(set(
+                        self.get_files_in_directory(self.config["project_definition"]["slaves_folder"]) +
+                        self.get_dates_from_imagery_root(self.config)
+                    ))
                     self.all_files = sorted(set(self.raw_files + self.master_files + self.slave_files))
             
             if self.reset_master:
@@ -1355,7 +1400,10 @@ class MasterSelect:
                         print(f"-> Successfully downloaded data for {current_master_date}")
                         # Refresh the file lists after download
                         self.master_files = self.get_files_in_directory(self.config["project_definition"]["master_folder"])
-                        self.slave_files = self.get_files_in_directory(self.config["project_definition"]["slaves_folder"])
+                        self.slave_files = sorted(set(
+                            self.get_files_in_directory(self.config["project_definition"]["slaves_folder"]) +
+                            self.get_dates_from_imagery_root(self.config)
+                        ))
                         self.all_files = sorted(set(self.raw_files + self.master_files + self.slave_files))
             
             if not self.master_files:
