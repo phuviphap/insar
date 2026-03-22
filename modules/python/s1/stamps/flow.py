@@ -4338,9 +4338,13 @@ class StaMPSStep:
             ph_lowpass = np.array([])
         else:
             # Goldstein CLAP: all IFGs at once
-            print("      -> Applying batch Goldstein filter...")
+            if self._gpu_device is not None:
+                print(f"      -> Applying batch Goldstein filter (hybrid CPU+GPU, {self._gpu_device})...")
+            else:
+                print("      -> Applying batch Goldstein filter (CPU)...")
             ph_grid_filt = StaMPSStep._clap_filt_batch_hybrid(
-                ph_grid_3d, alpha=options['gold_alpha'], n_win=options['prefilt_win']
+                ph_grid_3d, alpha=options['gold_alpha'], n_win=options['prefilt_win'],
+                device=self._gpu_device
             )
             ph = ph_grid_filt[nzix]   # (n_ps_grid, n_ifg)
             if options['lowfilt_flag'].lower() == 'y':
