@@ -298,20 +298,32 @@ def plot_step6(work_dir, patch_dirs):
         n_rows = int(ceil(sqrt(n_ifg)))
         n_cols = int(ceil(n_ifg / n_rows))
 
-        fig, axes = plt.subplots(n_rows, n_cols, figsize=(10 * n_cols, 6 * n_rows))
+        print(f"   [{patch_dir}] Generating step 6 overview plot ({n_ifg} IFGs)...")
+        # Use smaller per-subplot size to avoid multi-hundred-megapixel images for large datasets
+        subplot_w, subplot_h = 3, 2
+        fig, axes = plt.subplots(n_rows, n_cols, figsize=(subplot_w * n_cols, subplot_h * n_rows))
         axes_flat = np.array(axes).flatten()
+        # Subsample points if dataset is large to keep render time manageable
+        n_pts = lonlat.shape[0]
+        max_pts = 20000
+        if n_pts > max_pts:
+            step_pts = n_pts // max_pts
+            lon_plot = lonlat[::step_pts, 0]
+            lat_plot = lonlat[::step_pts, 1]
+            ph_plot = ph_uw[::step_pts, :]
+        else:
+            lon_plot, lat_plot, ph_plot = lonlat[:, 0], lonlat[:, 1], ph_uw
         for i in range(n_ifg):
-            sc = axes_flat[i].scatter(lonlat[:, 0], lonlat[:, 1], c=ph_uw[:, i],
-                                      cmap='jet', s=1)
-            plt.colorbar(sc, ax=axes_flat[i], label='Phase (rad)')
-            axes_flat[i].set_xlabel('Longitude')
-            axes_flat[i].set_ylabel('Latitude')
-            axes_flat[i].set_title(f'Interferogram {i + 1} (unwrapped)')
+            sc = axes_flat[i].scatter(lon_plot, lat_plot, c=ph_plot[:, i],
+                                      cmap='jet', s=0.5, rasterized=True)
+            axes_flat[i].set_title(f'IFG {i + 1}', fontsize=6)
+            axes_flat[i].tick_params(labelsize=4)
+            axes_flat[i].set_aspect('equal', adjustable='box')
         for j in range(n_ifg, len(axes_flat)):
             axes_flat[j].set_visible(False)
         plt.tight_layout()
         os.makedirs(os.path.dirname(out_file), exist_ok=True)
-        plt.savefig(out_file, dpi=150, bbox_inches='tight')
+        plt.savefig(out_file, dpi=100, bbox_inches='tight')
         plt.close()
         print(f"   [{patch_dir}] Saved: {out_file}")
 

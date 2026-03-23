@@ -8796,13 +8796,6 @@ class StaMPSStep:
             # The smoothed SCLA file from step7(n) should be kept for step6(y) to use
             self._ps_unwrap()
 
-            # Mandatory: plot unwrapped phase
-            try:
-                from modules.python.s1.stamps.plot_stamps import plot_step6
-                plot_step6(self.current_result, [self.patch_dir])
-            except Exception as _e:
-                print(f"   -> Warning: step 6 plot failed: {_e}")
-
             # Do NOT call _aps_linear() here - it's called after step6(n) in run_normal()
             
             # For step6(y), check if tca2.mat exists, if not, trigger _aps_linear()
