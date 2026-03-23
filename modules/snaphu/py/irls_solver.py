@@ -1,6 +1,7 @@
 import numpy as np
 from scipy.sparse import coo_matrix, csr_matrix
 from scipy.sparse.csgraph import minimum_spanning_tree, breadth_first_order
+from scipy.fft import next_fast_len
 import torch
 try:
     from torch_dct import dct_2d, idct_2d
@@ -163,16 +164,21 @@ class RefinedIRLSSolver:
         rho[:-1, :] += dy
         rho[1:, :] -= dy
         
-        # 4. Eigenvalues of 2D Laplacian (properly scaled for DCT-II)
-        i_idx = torch.arange(nrow, device=self.device).view(-1, 1)
-        j_idx = torch.arange(ncol, device=self.device).view(1, -1)
-        # Standard DCT-II Laplacian eigenvalues: 2*cos(pi*k/N) - 2
-        ev = (2 * torch.cos(np.pi * i_idx / nrow) - 2) + (2 * torch.cos(np.pi * j_idx / ncol) - 2)
-        ev[0, 0] = 1.0 # Set DC component manually to avoid NaN
-        
-        # 5. Solve via Inverse DCT
-        u = idct_2d(dct_2d(rho) / ev)
-        
+        # 4. Pad rho to next FFT-friendly size (avoids slow Rader's/Bluestein's for prime factors)
+        nrow_pad = next_fast_len(nrow)
+        ncol_pad = next_fast_len(ncol)
+        rho_pad = torch.zeros((nrow_pad, ncol_pad), device=self.device)
+        rho_pad[:nrow, :ncol] = rho
+
+        # Eigenvalues of 2D Laplacian for padded dimensions
+        i_idx = torch.arange(nrow_pad, device=self.device).view(-1, 1)
+        j_idx = torch.arange(ncol_pad, device=self.device).view(1, -1)
+        ev = (2 * torch.cos(np.pi * i_idx / nrow_pad) - 2) + (2 * torch.cos(np.pi * j_idx / ncol_pad) - 2)
+        ev[0, 0] = 1.0
+
+        # 5. Solve via Inverse DCT, then crop back to original size
+        u = idct_2d(dct_2d(rho_pad) / ev)[:nrow, :ncol]
+
         return u.cpu().numpy()
 
     def _irls_core(self, phase, weights=None, init_guess=None, max_iter=30, target_rms=0.03, epsilon=0.01):
@@ -210,11 +216,14 @@ class RefinedIRLSSolver:
         dx_t = torch.atan2(torch.sin(phi[:, 1:] - phi[:, :-1]), torch.cos(phi[:, 1:] - phi[:, :-1]))
         dy_t = torch.atan2(torch.sin(phi[1:, :] - phi[:-1, :]), torch.cos(phi[1:, :] - phi[:-1, :]))
 
-        # Laplacian Eigenvalues for Preconditioner
-        i_idx = torch.arange(h, device=self.device).view(-1, 1)
-        j_idx = torch.arange(w, device=self.device).view(1, -1)
-        ev = (2 * torch.cos(np.pi * i_idx / h) - 2) + (2 * torch.cos(np.pi * j_idx / w) - 2)
-        ev[0, 0] = 1.0
+        # Pad to FFT-friendly size for fast DCT (avoids prime-factor slowdown)
+        h_pad = next_fast_len(h)
+        w_pad = next_fast_len(w)
+        i_idx = torch.arange(h_pad, device=self.device).view(-1, 1)
+        j_idx = torch.arange(w_pad, device=self.device).view(1, -1)
+        ev_pad = (2 * torch.cos(np.pi * i_idx / h_pad) - 2) + (2 * torch.cos(np.pi * j_idx / w_pad) - 2)
+        ev_pad[0, 0] = 1.0
+        _pad_buf = torch.zeros((h_pad, w_pad), device=self.device)
 
         def apply_weighted_laplacian(u, wx, wy):
             lu = torch.zeros_like(u)
@@ -227,7 +236,9 @@ class RefinedIRLSSolver:
             return lu
 
         def solve_preconditioner(r):
-            return idct_2d(dct_2d(r) / ev)
+            _pad_buf.zero_()
+            _pad_buf[:h, :w] = r
+            return idct_2d(dct_2d(_pad_buf) / ev_pad)[:h, :w]
 
         # Initial solution
         if init_guess is not None:
@@ -235,42 +246,53 @@ class RefinedIRLSSolver:
         else:
             u = torch.zeros_like(phi)
         
+        # Adaptive PCG iteration cap: large grids need fewer iterations because the DCT
+        # preconditioner is very effective when good init is provided via MCF.
+        n_pixels = h * w
+        if n_pixels > 1_000_000:
+            max_pcg = 30   # large grid: good init → fast convergence
+        elif n_pixels > 100_000:
+            max_pcg = 50
+        else:
+            max_pcg = 100
+
+        n_irls = min(max_iter, 10)
+
         # External IRLS loop
-        for irls_step in range(max_iter if max_iter < 10 else 10):
+        for irls_step in range(n_irls):
             # 1. Update Weights
             if irls_step == 0:
                 wx, wy = wx_init, wy_init
             else:
                 rx = (u[:, 1:] - u[:, :-1]) - dx_t
                 ry = (u[1:, :] - u[:-1, :]) - dy_t
-                # L1 IRLS update logic
                 wx = wx_init / torch.sqrt(rx**2 + epsilon**2)
                 wy = wy_init / torch.sqrt(ry**2 + epsilon**2)
-            
+
             # 2. Solve Weighted Poisson via PCG
             b = torch.zeros_like(phi)
             b[:, :-1] += wx * dx_t
             b[:, 1:] -= wx * dx_t
             b[:-1, :] += wy * dy_t
             b[1:, :] -= wy * dy_t
-            
+
             r = b - apply_weighted_laplacian(u, wx, wy)
             z = solve_preconditioner(r)
             p = z.clone()
             rz = torch.sum(r * z)
-            
-            for pcg_step in range(100): # Increased steps for large grids
+
+            for pcg_step in range(max_pcg):
                 Ap = apply_weighted_laplacian(p, wx, wy)
                 pAp = torch.sum(p * Ap)
                 if abs(pAp) < 1e-12: break
-                
+
                 alpha = rz / pAp
                 u = u + alpha * p
                 r = r - alpha * Ap
-                
+
                 rms = torch.sqrt(torch.mean(r**2)).item()
                 if rms < target_rms: break
-                    
+
                 z_new = solve_preconditioner(r)
                 rz_new = torch.sum(r * z_new)
                 p = z_new + (rz_new / rz) * p

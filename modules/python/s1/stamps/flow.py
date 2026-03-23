@@ -5796,6 +5796,20 @@ class StaMPSStep:
         ph_uw = np.zeros((n_ps, n_ifg), dtype=np.float32)
         msd = np.zeros((n_ifg, 1))
 
+        # Pre-create IRLS engine once (avoid re-initializing CUDA context each IFG)
+        if unwrap_method.upper() == 'IRLS_REFINED':
+            from modules.snaphu.py.snaphu import SNAPHU
+            from modules.snaphu.py.config import SNAPHUConfig, IRLSINIT, DEFO, FLOAT_DATA
+            _irls_config = SNAPHUConfig()
+            _irls_config.initmethod = IRLSINIT
+            _irls_config.costmode = DEFO
+            _irls_config.infileformat = FLOAT_DATA
+            _irls_config.outfileformat = FLOAT_DATA
+            _irls_config.verbose = False
+            _irls_config.irls_iter = int(self.parms.get('unwrap_irls_iter', 50))
+            _irls_config.irls_target_rms = float(self.parms.get('unwrap_irls_target_rms', 0.01))
+            _irls_config.irls_epsilon = float(self.parms.get('unwrap_irls_epsilon', 0.001))
+
         # Create SNAPHU configuration template (write once, reuse)
         snaphu_config_template = (
             f"INFILE  {self.config['processing_parameters']['current_result']}/{self.patch_dir}/step6/snaphu.in\n"
@@ -5959,8 +5973,8 @@ class StaMPSStep:
                     # Only plot points where we have valid lon/lat and phase
                     plot_mask = (lon_grid != 0) & (lat_grid != 0) & (~np.isnan(phase_grid))
 
-                    plt.figure(figsize=(24,12))
-                    plt.scatter(lon_grid[plot_mask], lat_grid[plot_mask], c=phase_grid[plot_mask], cmap='jet', s=1)
+                    plt.figure(figsize=(12, 6))
+                    plt.scatter(lon_grid[plot_mask], lat_grid[plot_mask], c=phase_grid[plot_mask], cmap='jet', s=0.5)
                     plt.colorbar(label='Phase (mm)')
                     plt.xlabel('Longitude')
                     plt.ylabel('Latitude')
@@ -5969,7 +5983,7 @@ class StaMPSStep:
                     plt.tight_layout()
                     plt.savefig(os.path.join(self.config["processing_parameters"]["current_result"],
                                             self.patch_dir, f'img_results/6_{days[i1]}_bu.png'),
-                            dpi=300, bbox_inches='tight')
+                            dpi=150, bbox_inches='tight')
                     plt.close()
 
                     # self._writecpx(f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/step6/snaphu.in', ifgw)
@@ -5980,25 +5994,7 @@ class StaMPSStep:
                     original_dir = os.getcwd()
                     try:
                         if unwrap_method.upper() == 'IRLS_REFINED':
-                            # Use the new Refined IRLS solver integrated into Python SNAPHU
-                            from modules.snaphu.py.snaphu import SNAPHU
-                            from modules.snaphu.py.config import SNAPHUConfig, IRLSINIT, DEFO, FLOAT_DATA
-                            
-                            # print(f"      -> Running Refined IRLS for IFG {i1}")
-                            
-                            irls_config = SNAPHUConfig()
-                            irls_config.initmethod = IRLSINIT
-                            irls_config.costmode = DEFO
-                            irls_config.infileformat = FLOAT_DATA
-                            irls_config.outfileformat = FLOAT_DATA
-                            irls_config.verbose = False # Keep it quiet inside the loop
-                            
-                            # Custom parameters (pulled from config)
-                            irls_config.irls_iter = int(self.parms.get('unwrap_irls_iter', 50))
-                            irls_config.irls_target_rms = float(self.parms.get('unwrap_irls_target_rms', 0.01))
-                            irls_config.irls_epsilon = float(self.parms.get('unwrap_irls_epsilon', 0.001))
-                            
-                            s_engine = SNAPHU(irls_config)
+                            s_engine = SNAPHU(_irls_config)
                             s_engine.unwrap(
                                 infile=f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/step6/snaphu.in',
                                 outfile=output_file,
@@ -6027,7 +6023,6 @@ class StaMPSStep:
                             if file.startswith('snaphu_tiles_'):
                                 shutil.rmtree(os.path.join(f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/step6', file))
                         os.chdir(original_dir)
-                        time.sleep(1)
                     # Read and process results
                     if not os.path.exists(output_file):
                         raise FileNotFoundError(f"SNAPHU output file not found: {output_file}")
@@ -6054,9 +6049,9 @@ class StaMPSStep:
                     ifg_std_val = ifgstd['ifg_std'].flatten()[i1] * self.parms['lambda'] / 4 / 180.0 * 1000
 
                     # Plot
-                    plt.figure(figsize=(24, 12))
+                    plt.figure(figsize=(12, 6))
                     plot_mask = (lon_grid != 0) & (lat_grid != 0) & (~np.isnan(ifguw))
-                    plt.scatter(lon_grid[plot_mask], lat_grid[plot_mask], c=ifguw[plot_mask] * self.parms['lambda'] / 4 / np.pi * 1000, cmap='jet_r', s=1)
+                    plt.scatter(lon_grid[plot_mask], lat_grid[plot_mask], c=ifguw[plot_mask] * self.parms['lambda'] / 4 / np.pi * 1000, cmap='jet_r', s=0.5)
                     plt.colorbar(label='Unwrapped Phase (mm)')
                     plt.xlabel('Longitude'); plt.ylabel('Latitude')
                     plt.title(f'[AU] {days[i1]} - Std: {float(ifg_std_val):.2f} mm, MSD: {float(msd[i1][0] * self.parms["lambda"] / 4 / 180.0 * 1000):.2f} mm')
@@ -6064,7 +6059,7 @@ class StaMPSStep:
                     plt.tight_layout()
                     plt.savefig(os.path.join(self.config["processing_parameters"]["current_result"],
                                             self.patch_dir, f'img_results/6_{days[i1]}_au.png'),
-                            dpi=300, bbox_inches='tight')
+                            dpi=150, bbox_inches='tight')
                     plt.close()
                         
                     # Store unwrapped phase
