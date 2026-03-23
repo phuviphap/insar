@@ -6789,96 +6789,97 @@ class StaMPSStep:
     @staticmethod
     def _temporal_irls_phase_batch(ph_ts_batch, max_iter=10, tol=1e-3, lambda_reg=1.0, epsilon=1e-6):
         """
-        Vectorized temporal IRLS smoothing for a batch of PS points (Robust L1-L1 Version).
-        Process points in batches using dense batch solvers for maximum performance.
-        
+        Temporal IRLS smoothing using banded Cholesky solver.
+
+        The normal-equation matrix A is symmetric pentadiagonal (bandwidth 2), so we
+        factor it as A = L L^T with a banded Cholesky and solve in O(N·T) instead of
+        O(N·T³) for the dense solver.  Memory drops from O(N·T²) to O(N·T).
+
         ph_ts_batch: (N, T) array of valid phase time series
         """
-        import numpy as np
         from scipy.ndimage import median_filter
-        
+
         N, T = ph_ts_batch.shape
         if T < 3:
             return ph_ts_batch
-            
-        # Ensure float64 for numerical stability in the solver
+
         y = ph_ts_batch.astype(np.float64)
-        
-        # Initial smoothing with median filter (vectorized across points)
-        # size=(1, 5) means we smooth over only the second dimension (time)
         ph_smooth = median_filter(y, size=(1, 5), mode='mirror')
-        
-        # Scale lambda by data magnitude (std is fast for batch processing)
-        # We use a robust-ish scaling factor
+
         data_scale = np.std(y, axis=1, keepdims=True)
         lambda_scaled = lambda_reg * np.clip(data_scale, 1e-6, None)
-        
-        # D2 difference operator applied to current ph_smooth for initial diff2
-        diff2 = ph_smooth[:, 0:-2] - 2*ph_smooth[:, 1:-1] + ph_smooth[:, 2:]
-        
+
+        # Pre-allocate band storage and work buffers (reused across iterations)
+        d0 = np.empty((N, T),   dtype=np.float64)   # main diagonal of A
+        d1 = np.empty((N, T-1), dtype=np.float64)   # 1st superdiag of A
+        L0 = np.empty((N, T),   dtype=np.float64)   # Cholesky main diag
+        L1 = np.empty((N, T-1), dtype=np.float64)   # Cholesky 1st subdiag
+        L2 = np.empty((N, T-2), dtype=np.float64)   # Cholesky 2nd subdiag
+        zv = np.empty((N, T),   dtype=np.float64)   # forward-sub result
+        xv = np.empty((N, T),   dtype=np.float64)   # solution
+
         for iteration in range(max_iter):
-            ph_smooth_old = ph_smooth.copy()
-            
-            # 1. Update Regularization weights: w_reg = 1 / (|D2 * x| + eps)
-            weights_reg = 1.0 / (np.abs(diff2) + epsilon)
-            
-            # 2. Update Data weights: w_data = 1 / (|x - y| + eps) for robust fit
-            residuals = np.abs(ph_smooth - y)
-            weights_data = 1.0 / (residuals + epsilon)
-            weights_data = np.clip(weights_data, 1e-6, 1e6)
-            
-            # 3. Build Batch System: A * x = b
-            # A is (N, T, T) dense matrix. T is small (usually < 200), so dense solve is efficient.
-            A = np.zeros((N, T, T), dtype=np.float64)
-            
-            # Data Fidelity part (diagonal matrix)
+            ph_smooth_old = ph_smooth
+
+            diff2 = ph_smooth[:, :-2] - 2.0*ph_smooth[:, 1:-1] + ph_smooth[:, 2:]
+            weights_reg  = 1.0 / (np.abs(diff2) + epsilon)                           # (N, T-2)
+            weights_data = np.clip(1.0 / (np.abs(ph_smooth - y) + epsilon), 1e-6, 1e6)  # (N, T)
+
+            l_reg = lambda_scaled * weights_reg   # (N, T-2)
+
+            # ── Build banded form of A (fully vectorized, no Python loops) ────────
+            # Main diagonal: data fidelity + regularization contributions
+            np.add(weights_data, 1e-10, out=d0)
+            d0[:, :T-2] += l_reg          # from D2^T W D2: term t  → pos t
+            d0[:, 1:T-1] += 4.0 * l_reg  # from D2^T W D2: term t  → pos t+1
+            d0[:, 2:]    += l_reg          # from D2^T W D2: term t  → pos t+2
+
+            # 1st superdiagonal: A[k, k+1] = -2*l_reg[k] - 2*l_reg[k-1]
+            d1[:] = 0.0
+            d1[:, :T-2] -= 2.0 * l_reg   # term s=k
+            d1[:, 1:]   -= 2.0 * l_reg   # term s=k-1  (d1[:,1:T-1] ← l_reg[:,0:T-2])
+
+            # 2nd superdiagonal: A[k, k+2] = l_reg[k]
+            # d2 = l_reg  (used read-only in factorization below)
+
+            # RHS
+            b = weights_data * y          # (N, T)
+
+            # ── Banded Cholesky: A = L L^T ────────────────────────────────────────
+            # L0[t] = L[t,t],  L1[t] = L[t+1,t],  L2[t] = L[t+2,t]
             for t in range(T):
-                A[:, t, t] = weights_data[:, t]
-                
-            # Regularization part (D2.T @ W_reg @ D2)
-            # This matrix is pentadiagonal, we construct it directly for speed
-            l_reg = lambda_scaled * weights_reg # (N, T-2)
-            
-            for t in range(T-2):
-                w = l_reg[:, t]
-                # Diagonal entries affected by w*(x_t - 2*x_{t+1} + x_{t+2})^2
-                A[:, t, t] += w
-                A[:, t+1, t+1] += 4*w
-                A[:, t+2, t+2] += w
-                
-                # First off-diagonals
-                A[:, t, t+1] -= 2*w
-                A[:, t+1, t] -= 2*w
-                A[:, t+1, t+2] -= 2*w
-                A[:, t+2, t+1] -= 2*w
-                
-                # Second off-diagonals
-                A[:, t, t+2] += w
-                A[:, t+2, t] += w
-                
-            # RHS: b = W_data * y
-            b = weights_data * y
-            
-            # Add small regularization to diagonal for numeric stability
+                s = d0[:, t]
+                if t >= 1: s = s - L1[:, t-1] * L1[:, t-1]
+                if t >= 2: s = s - L2[:, t-2] * L2[:, t-2]
+                np.sqrt(np.maximum(s, 1e-30), out=L0[:, t])
+
+                if t < T-1:
+                    numer = d1[:, t]
+                    if t >= 1: numer = numer - L2[:, t-1] * L1[:, t-1]
+                    np.divide(numer, L0[:, t], out=L1[:, t])
+
+                if t < T-2:
+                    np.divide(l_reg[:, t], L0[:, t], out=L2[:, t])
+
+            # ── Forward substitution: L z = b ────────────────────────────────────
             for t in range(T):
-                A[:, t, t] += 1e-10
-                
-            # 4. Solve the batch of systems
-            try:
-                # np.linalg.solve is highly optimized and handles batches (N, T, T) correctly
-                ph_smooth = np.linalg.solve(A, b)
-            except np.linalg.LinAlgError:
-                # Fallback or break if matrix is singular (unlikely with regularization)
+                s = b[:, t]
+                if t >= 1: s = s - L1[:, t-1] * zv[:, t-1]
+                if t >= 2: s = s - L2[:, t-2] * zv[:, t-2]
+                np.divide(s, L0[:, t], out=zv[:, t])
+
+            # ── Backward substitution: L^T x = z ─────────────────────────────────
+            for t in range(T-1, -1, -1):
+                s = zv[:, t]
+                if t < T-1: s = s - L1[:, t] * xv[:, t+1]
+                if t < T-2: s = s - L2[:, t] * xv[:, t+2]
+                np.divide(s, L0[:, t], out=xv[:, t])
+
+            ph_smooth = xv.copy()
+
+            if np.max(np.abs(ph_smooth - ph_smooth_old)) < tol:
                 break
-                
-            # Compute new diff2 for next iteration
-            diff2 = ph_smooth[:, 0:-2] - 2*ph_smooth[:, 1:-1] + ph_smooth[:, 2:]
-            
-            # Convergence check (vectorized max relative change)
-            max_diff = np.max(np.abs(ph_smooth - ph_smooth_old))
-            if max_diff < tol:
-                break
-                
+
         return ph_smooth.astype(np.float32)
 
     def _uw_irls(self, options={}):
@@ -7309,8 +7310,15 @@ class StaMPSStep:
             # Group points by unique valid_mask to process in batches
             # Usually in StaMPS, most PS points share the same mask
             masks_to_process = valid_mask[ps_indices_to_process]
-            unique_masks, inverse_indices = np.unique(masks_to_process, axis=0, return_inverse=True)
-            
+            # Fast path: check if all masks identical (common case) before calling np.unique
+            # np.unique(axis=0) is O(n_ps * n_ifg * log(n_ps)) — very slow for large datasets
+            packed = np.packbits(masks_to_process, axis=1)
+            if np.all(packed == packed[0:1]):
+                unique_masks = masks_to_process[0:1]
+                inverse_indices = np.zeros(len(ps_indices_to_process), dtype=np.intp)
+            else:
+                unique_masks, inverse_indices = np.unique(masks_to_process, axis=0, return_inverse=True)
+
             print(f"            -> Applied temporal smoothing to {smoothed_count} PS points ({len(unique_masks)} unique mask group(s))")
             
             for mask_idx, mask in enumerate(unique_masks):
