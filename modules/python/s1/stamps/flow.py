@@ -5800,6 +5800,8 @@ class StaMPSStep:
         if unwrap_method.upper() == 'IRLS_REFINED':
             from modules.snaphu.py.snaphu import SNAPHU
             from modules.snaphu.py.config import SNAPHUConfig, IRLSINIT, DEFO, FLOAT_DATA
+            from modules.snaphu.py.irls_solver import RefinedIRLSSolver
+            from concurrent.futures import ThreadPoolExecutor as _ThreadPoolExecutor
             _irls_config = SNAPHUConfig()
             _irls_config.initmethod = IRLSINIT
             _irls_config.costmode = DEFO
@@ -5809,6 +5811,63 @@ class StaMPSStep:
             _irls_config.irls_iter = int(self.parms.get('unwrap_irls_iter', 50))
             _irls_config.irls_target_rms = float(self.parms.get('unwrap_irls_target_rms', 0.01))
             _irls_config.irls_epsilon = float(self.parms.get('unwrap_irls_epsilon', 0.001))
+
+            # Direct solver (bypasses file I/O)
+            _direct_solver = RefinedIRLSSolver()
+
+            # Convert spread to CSC once for efficient column slicing in background threads
+            _spread_csc = csc_matrix(ut['spread']) if issparse(ut['spread']) else None
+
+            def _cpu_prepare_ifg(i1):
+                """CPU: compute costs + MCF init for one IFG (runs in background thread)."""
+                # Spread / sigsqtot
+                if _spread_csc is not None:
+                    sr = _spread_csc[:, i1].toarray()
+                else:
+                    sr = ut['spread'][:, i1:i1+1]
+                if sr.ndim == 1:
+                    sr = sr[:, np.newaxis]
+                spread_i = np.round(
+                    (np.abs(sr) * (nshortcycle**2)) / (6 * costscale) * n_edges[:, None]
+                ).astype(np.int16).ravel()
+                sigsqtot_i = (sigsq + spread_i).astype(np.float32)
+
+                if predef_flag:
+                    pc = predef_ix_dense[:, i1]
+                    if issparse(pc):
+                        pc = pc.toarray().flatten().astype(bool)
+                    else:
+                        pc = np.asarray(pc).flatten().astype(bool)
+                    sigsqtot_i[pc] = 1.0
+
+                # Row / col cost grids (variance-based weights for IRLS)
+                row_c = np.ones(rowix.shape, dtype=np.float32)
+                col_c = np.ones(colix.shape, dtype=np.float32)
+                rf = np.isfinite(rowix); rb = np.zeros_like(rowix, dtype=bool)
+                cf = np.isfinite(colix); cb = np.zeros_like(colix, dtype=bool)
+                n_s = len(sigsqtot_i)
+                if rf.any(): rb[rf] = np.abs(rowix[rf]).astype(int) < n_s
+                if cf.any(): cb[cf] = np.abs(colix[cf]).astype(int) < n_s
+                vmr = nzrowix & rf & rb
+                vmc = nzcolix & cf & cb
+                row_c[vmr] = sigsqtot_i[np.abs(rowix[vmr]).astype(int)]
+                col_c[vmc] = sigsqtot_i[np.abs(colix[vmc]).astype(int)]
+                costs_i = {'row_costs': row_c, 'col_costs': col_c}
+
+                # Phase grid
+                ifgw = ph[Z, i1].reshape(nrow, ncol)
+                phase = np.where(np.abs(ifgw) > 0, np.angle(ifgw).astype(np.float32), np.nan)
+
+                # MCF init — CPU heavy work (numpy/scipy only)
+                jumps = _direct_solver._mcf_initialization(phase, costs=costs_i)
+
+                return i1, phase, ifgw, costs_i, jumps
+
+            _cpu_pool = _ThreadPoolExecutor(max_workers=1, thread_name_prefix='irls_cpu')
+            _cpu_futures = {}
+            # Pre-submit first 2 IFGs so GPU never waits idle
+            for _k in subset_ifg_index[:2]:
+                _cpu_futures[_k] = _cpu_pool.submit(_cpu_prepare_ifg, _k)
 
         # Create SNAPHU configuration template (write once, reuse)
         snaphu_config_template = (
@@ -5870,204 +5929,168 @@ class StaMPSStep:
         # Enhanced progress monitoring and processing
         print(f'         -> Processing {len(subset_ifg_index)} interferograms')
         failed_ifgs = []
-        
-        with tqdm(subset_ifg_index, desc='         -> Processing IFGs', unit='IFGs') as pbar:
-            for i1 in pbar:
+        _ifg_idx_list = list(subset_ifg_index)  # for index-based prefetch lookup
+
+        with tqdm(_ifg_idx_list, desc='         -> Processing IFGs', unit='IFGs') as pbar:
+            for _loop_idx, i1 in enumerate(_ifg_idx_list):
                 try:
-                    # Calculate spread and total cost - standard MATLAB approach
-                    # Convert spread from COO to CSC if needed for column slicing
-                    if issparse(ut['spread']):
-                        spread_csc = csc_matrix(ut['spread'])
-                        spread_raw = spread_csc[:, i1].toarray()  # keep 2D
-                    else:
-                        spread_raw = ut['spread'][:, i1] if ut['spread'].ndim == 2 else ut['spread'][:, i1:i1+1]
-                    if spread_raw.ndim == 1:
-                        spread_raw = spread_raw[:, np.newaxis]  # ensure 2D
-                    n_ps, n_ifg = spread_raw.shape
+                    if unwrap_method.upper() == 'IRLS_REFINED':
+                        # ── CPU data already prepared by background thread ──────────
+                        _, phase, ifgw, costs_i, jumps = _cpu_futures.pop(i1).result()
 
-                    # Standard spread calculation (no temporal smoothing)
-                    spread = np.round(
-                        (np.abs(spread_raw) * (nshortcycle**2)) / (6 * costscale) * n_edges[:, None]  # Standard MATLAB divisor
-                    ).astype(np.int16)
-                    spread = spread.ravel()
-                    sigsqtot = sigsq + spread
-                    
-                    if predef_flag:
-                        # Extract column from CSC matrix and convert to boolean array for indexing
-                        predef_col = predef_ix_dense[:, i1]
-                        if issparse(predef_col):
-                            predef_col = predef_col.toarray().flatten().astype(bool)
+                        # Submit prefetch 2 ahead so CPU+GPU overlap continues
+                        _nxt_idx = _loop_idx + 2
+                        if _nxt_idx < len(_ifg_idx_list):
+                            _ni = _ifg_idx_list[_nxt_idx]
+                            if _ni not in _cpu_futures:
+                                _cpu_futures[_ni] = _cpu_pool.submit(_cpu_prepare_ifg, _ni)
+
+                        # Before-unwrapping plot
+                        valid_mask_p = (Z >= 0) & (Z < ph.shape[0])
+                        phase_grid = np.full(Z.shape, np.nan, dtype=np.float32)
+                        phase_grid[valid_mask_p] = np.angle(ph[Z[valid_mask_p], i1]) * self.parms['lambda'] / 4 / np.pi * 1000
+                        plot_mask = (lon_grid != 0) & (lat_grid != 0) & (~np.isnan(phase_grid))
+                        plt.figure(figsize=(12, 6))
+                        plt.scatter(lon_grid[plot_mask], lat_grid[plot_mask], c=phase_grid[plot_mask], cmap='jet', s=0.5)
+                        plt.colorbar(label='Phase (mm)')
+                        plt.xlabel('Longitude'); plt.ylabel('Latitude')
+                        plt.title(f'[BU] {days[i1]}'); plt.grid(True); plt.tight_layout()
+                        plt.savefig(os.path.join(self.config["processing_parameters"]["current_result"],
+                                                self.patch_dir, f'img_results/6_{days[i1]}_bu.png'),
+                                dpi=150, bbox_inches='tight')
+                        plt.close()
+
+                        # ── GPU: integrate + IRLS PCG (no file I/O) ────────────────
+                        init_guess = _direct_solver._integrate_phase(phase, jumps)
+                        unwrapped, _ = _direct_solver._irls_core(
+                            phase, weights=costs_i, init_guess=init_guess,
+                            max_iter=_irls_config.irls_iter,
+                            target_rms=_irls_config.irls_target_rms,
+                            epsilon=_irls_config.irls_epsilon
+                        )
+                        ifguw = unwrapped.reshape(nrow, ncol)
+
+                    else:
+                        # ── Standard SNAPHU binary path ─────────────────────────────
+                        if issparse(ut['spread']):
+                            spread_csc = csc_matrix(ut['spread'])
+                            spread_raw = spread_csc[:, i1].toarray()
                         else:
-                            predef_col = np.asarray(predef_col).flatten().astype(bool)
-                        sigsqtot[predef_col] = 1
+                            spread_raw = ut['spread'][:, i1:i1+1]
+                        if spread_raw.ndim == 1:
+                            spread_raw = spread_raw[:, np.newaxis]
 
-                    # Vectorized cost grid assignment with bounds checking and NaN handling
-                    # Filter out NaN values before casting to avoid warnings
-                    row_finite_mask = np.isfinite(rowix)
-                    col_finite_mask = np.isfinite(colix)
-                    
-                    # Create bounds check arrays safely
-                    row_bounds_ok = np.zeros_like(rowix, dtype=bool)
-                    col_bounds_ok = np.zeros_like(colix, dtype=bool)
-                    
-                    if np.any(row_finite_mask):
-                        row_bounds_ok[row_finite_mask] = np.abs(rowix[row_finite_mask]).astype(int) < len(sigsqtot)
-                    if np.any(col_finite_mask):
-                        col_bounds_ok[col_finite_mask] = np.abs(colix[col_finite_mask]).astype(int) < len(sigsqtot)
-                    
-                    valid_row_mask = nzrowix & row_finite_mask & row_bounds_ok
-                    valid_col_mask = nzcolix & col_finite_mask & col_bounds_ok
-                    
-                    rowstdgrid[valid_row_mask] = sigsqtot[np.abs(rowix[valid_row_mask].astype(int))]
-                    rowcost[:, 1::4] = rowstdgrid  # sigsq
-                    colstdgrid[valid_col_mask] = sigsqtot[np.abs(colix[valid_col_mask].astype(int))]
-                    colcost[:, 1::4] = colstdgrid  # sigsq
+                        spread = np.round(
+                            (np.abs(spread_raw) * (nshortcycle**2)) / (6 * costscale) * n_edges[:, None]
+                        ).astype(np.int16).ravel()
+                        sigsqtot = sigsq + spread
 
-                    # Calculate offset cycles - standard MATLAB approach
-                    # Extract columns from CSC matrices and convert to numpy arrays
-                    dph_col = dph_space_uw_dense[:, i1]
-                    if issparse(dph_col):
-                        dph_col = dph_col.toarray().flatten()
-                    else:
-                        dph_col = np.asarray(dph_col).flatten()
-                    
-                    dph_smooth_col = dph_smooth[:, i1]
-                    if issparse(dph_smooth_col):
-                        dph_smooth_col = dph_smooth_col.toarray().flatten()
-                    else:
-                        dph_smooth_col = np.asarray(dph_smooth_col).flatten()
-                    
-                    phase_diff = dph_col - dph_smooth_col
-                    offset_cycle = phase_diff / (2 * np.pi)
-                    offset_cycle = np.nan_to_num(offset_cycle, nan=0.0, posinf=0.0, neginf=0.0)
-                    
-                    # Vectorized offset grid calculation
-                    offgrid_row = np.zeros(rowix.shape, dtype=np.int16)
-                    with np.errstate(divide='ignore', invalid='ignore'):
-                        offgrid_row[valid_row_mask] = np.round(
-                            offset_cycle[np.abs(rowix[valid_row_mask].astype(int))] * 
-                            np.sign(rowix[valid_row_mask]) * nshortcycle
-                        ).astype(np.int16)
-                    rowcost[:, 0::4] = -offgrid_row  # offset
-                    
-                    offgrid_col = np.zeros(colix.shape, dtype=np.int16)
-                    with np.errstate(divide='ignore', invalid='ignore'):
-                        offgrid_col[valid_col_mask] = np.round(
-                            offset_cycle[np.abs(colix[valid_col_mask].astype(int))] * 
-                            np.sign(colix[valid_col_mask]) * nshortcycle
-                        ).astype(np.int16)
-                    colcost[:, 0::4] = offgrid_col  # offset
+                        if predef_flag:
+                            predef_col = predef_ix_dense[:, i1]
+                            if issparse(predef_col):
+                                predef_col = predef_col.toarray().flatten().astype(bool)
+                            else:
+                                predef_col = np.asarray(predef_col).flatten().astype(bool)
+                            sigsqtot[predef_col] = 1
 
-                    # Write cost file
-                    with open(f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/step6/snaphu.costinfile', 'wb') as fid:
-                        fid.write(rowcost.astype(np.int16).tobytes())
-                        fid.write(colcost.astype(np.int16).tobytes())
+                        row_finite_mask = np.isfinite(rowix); col_finite_mask = np.isfinite(colix)
+                        row_bounds_ok = np.zeros_like(rowix, dtype=bool); col_bounds_ok = np.zeros_like(colix, dtype=bool)
+                        if np.any(row_finite_mask):
+                            row_bounds_ok[row_finite_mask] = np.abs(rowix[row_finite_mask]).astype(int) < len(sigsqtot)
+                        if np.any(col_finite_mask):
+                            col_bounds_ok[col_finite_mask] = np.abs(colix[col_finite_mask]).astype(int) < len(sigsqtot)
+                        valid_row_mask = nzrowix & row_finite_mask & row_bounds_ok
+                        valid_col_mask = nzcolix & col_finite_mask & col_bounds_ok
 
-                    # Prepare input data
-                    ifgw = ph[Z, i1].reshape(nrow, ncol)
+                        rowstdgrid[valid_row_mask] = sigsqtot[np.abs(rowix[valid_row_mask].astype(int))]
+                        rowcost[:, 1::4] = rowstdgrid
+                        colstdgrid[valid_col_mask] = sigsqtot[np.abs(colix[valid_col_mask].astype(int))]
+                        colcost[:, 1::4] = colstdgrid
 
-                    valid_mask = (Z >= 0) & (Z < ph.shape[0])
-                    phase_grid = np.full(Z.shape, np.nan, dtype=np.float32)
-                    phase_grid[valid_mask] = np.angle(ph[Z[valid_mask], i1]) * self.parms['lambda'] / 4 / np.pi * 1000
+                        dph_col = dph_space_uw_dense[:, i1]
+                        if issparse(dph_col): dph_col = dph_col.toarray().flatten()
+                        else: dph_col = np.asarray(dph_col).flatten()
+                        dph_smooth_col = dph_smooth[:, i1]
+                        if issparse(dph_smooth_col): dph_smooth_col = dph_smooth_col.toarray().flatten()
+                        else: dph_smooth_col = np.asarray(dph_smooth_col).flatten()
+                        offset_cycle = np.nan_to_num((dph_col - dph_smooth_col) / (2 * np.pi))
 
-                    # Only plot points where we have valid lon/lat and phase
-                    plot_mask = (lon_grid != 0) & (lat_grid != 0) & (~np.isnan(phase_grid))
+                        offgrid_row = np.zeros(rowix.shape, dtype=np.int16)
+                        with np.errstate(divide='ignore', invalid='ignore'):
+                            offgrid_row[valid_row_mask] = np.round(
+                                offset_cycle[np.abs(rowix[valid_row_mask].astype(int))] *
+                                np.sign(rowix[valid_row_mask]) * nshortcycle).astype(np.int16)
+                        rowcost[:, 0::4] = -offgrid_row
 
-                    plt.figure(figsize=(12, 6))
-                    plt.scatter(lon_grid[plot_mask], lat_grid[plot_mask], c=phase_grid[plot_mask], cmap='jet', s=0.5)
-                    plt.colorbar(label='Phase (mm)')
-                    plt.xlabel('Longitude')
-                    plt.ylabel('Latitude')
-                    plt.title(f'[BU] {days[i1]}')
-                    plt.grid(True)
-                    plt.tight_layout()
-                    plt.savefig(os.path.join(self.config["processing_parameters"]["current_result"],
-                                            self.patch_dir, f'img_results/6_{days[i1]}_bu.png'),
-                            dpi=150, bbox_inches='tight')
-                    plt.close()
+                        offgrid_col = np.zeros(colix.shape, dtype=np.int16)
+                        with np.errstate(divide='ignore', invalid='ignore'):
+                            offgrid_col[valid_col_mask] = np.round(
+                                offset_cycle[np.abs(colix[valid_col_mask].astype(int))] *
+                                np.sign(colix[valid_col_mask]) * nshortcycle).astype(np.int16)
+                        colcost[:, 0::4] = offgrid_col
 
-                    # self._writecpx(f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/step6/snaphu.in', ifgw)
-                    self._writefloat(f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/step6/snaphu.in', np.angle(ifgw))
+                        with open(f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/step6/snaphu.costinfile', 'wb') as fid:
+                            fid.write(rowcost.astype(np.int16).tobytes())
+                            fid.write(colcost.astype(np.int16).tobytes())
 
-                    output_file = f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/step6/snaphu.out'
-                    # Execute SNAPHU or IRLS Refined
-                    original_dir = os.getcwd()
-                    try:
-                        if unwrap_method.upper() == 'IRLS_REFINED':
-                            s_engine = SNAPHU(_irls_config)
-                            s_engine.unwrap(
-                                infile=f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/step6/snaphu.in',
-                                outfile=output_file,
-                                linelen=ncol,
-                                costinfile=f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/step6/snaphu.costinfile'
-                            )
-                        else:
-                            # Standard binary SNAPHU execution
+                        ifgw = ph[Z, i1].reshape(nrow, ncol)
+                        valid_mask_p = (Z >= 0) & (Z < ph.shape[0])
+                        phase_grid = np.full(Z.shape, np.nan, dtype=np.float32)
+                        phase_grid[valid_mask_p] = np.angle(ph[Z[valid_mask_p], i1]) * self.parms['lambda'] / 4 / np.pi * 1000
+                        plot_mask = (lon_grid != 0) & (lat_grid != 0) & (~np.isnan(phase_grid))
+                        plt.figure(figsize=(12, 6))
+                        plt.scatter(lon_grid[plot_mask], lat_grid[plot_mask], c=phase_grid[plot_mask], cmap='jet', s=0.5)
+                        plt.colorbar(label='Phase (mm)'); plt.xlabel('Longitude'); plt.ylabel('Latitude')
+                        plt.title(f'[BU] {days[i1]}'); plt.grid(True); plt.tight_layout()
+                        plt.savefig(os.path.join(self.config["processing_parameters"]["current_result"],
+                                                self.patch_dir, f'img_results/6_{days[i1]}_bu.png'),
+                                dpi=150, bbox_inches='tight')
+                        plt.close()
+
+                        self._writefloat(f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/step6/snaphu.in', np.angle(ifgw))
+                        output_file = f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/step6/snaphu.out'
+                        original_dir = os.getcwd()
+                        try:
                             os.chdir(f'{self.config["project_definition"]["project_folder"]}/modules/snaphu/bin/')
                             cmdstr = f'snaphu -f {snaphu_config_path} {ncol} > {self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/step6/snaphu.log'
-                            
-                            result = subprocess.run(
-                                cmdstr, 
-                                shell=True, 
-                                capture_output=False, 
-                                text=True,
-                                stdout=subprocess.DEVNULL,
-                                stderr=subprocess.DEVNULL
-                            )
-                            
+                            result = subprocess.run(cmdstr, shell=True, capture_output=False, text=True,
+                                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                             if result.returncode != 0:
                                 raise RuntimeError(f"SNAPHU failed with return code {result.returncode}")
-                            
-                    finally:
-                        for file in os.listdir(f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/step6'):
-                            if file.startswith('snaphu_tiles_'):
-                                shutil.rmtree(os.path.join(f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/step6', file))
-                        os.chdir(original_dir)
-                    # Read and process results
-                    if not os.path.exists(output_file):
-                        raise FileNotFoundError(f"SNAPHU output file not found: {output_file}")
-                        
-                    ifguw = np.fromfile(output_file, dtype=np.float32).reshape((nrow, ncol))
+                        finally:
+                            for file in os.listdir(f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/step6'):
+                                if file.startswith('snaphu_tiles_'):
+                                    shutil.rmtree(os.path.join(f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/step6', file))
+                            os.chdir(original_dir)
 
-                    # Extract ifguw values directly
+                        if not os.path.exists(output_file):
+                            raise FileNotFoundError(f"SNAPHU output file not found: {output_file}")
+                        ifguw = np.fromfile(output_file, dtype=np.float32).reshape((nrow, ncol))
+
+                    # ── Common: extract PS, MSD, after-plot, store ──────────────
                     ps_ifguw = ifguw[row_idx, col_idx].ravel()
-
-                    # Row-wise differences (MATLAB: ifguw(1:end-1,:) - ifguw(2:end,:))
-                    ifg_diff1 = ifguw[:-1, :] - ifguw[1:, :]
-                    ifg_diff1 = ifg_diff1[ifg_diff1 != 0]
-
-                    # Col-wise differences (MATLAB: ifguw(:,1:end-1) - ifguw(:,2:end))
-                    ifg_diff2 = ifguw[:, :-1] - ifguw[:, 1:]
-                    ifg_diff2 = ifg_diff2[ifg_diff2 != 0]
-
-                    # MSD (avoid division by zero)
+                    ifg_diff1 = ifguw[:-1, :] - ifguw[1:, :]; ifg_diff1 = ifg_diff1[ifg_diff1 != 0]
+                    ifg_diff2 = ifguw[:, :-1] - ifguw[:, 1:]; ifg_diff2 = ifg_diff2[ifg_diff2 != 0]
                     if ifg_diff1.size + ifg_diff2.size > 0:
                         msd[i1] = (np.sum(ifg_diff1**2) + np.sum(ifg_diff2**2)) / (ifg_diff1.size + ifg_diff2.size)
                     else:
                         msd[i1] = np.nan
-                    
-                    ifg_std_val = ifgstd['ifg_std'].flatten()[i1] * self.parms['lambda'] / 4 / 180.0 * 1000
 
-                    # Plot
+                    ifg_std_val = ifgstd['ifg_std'].flatten()[i1] * self.parms['lambda'] / 4 / 180.0 * 1000
                     plt.figure(figsize=(12, 6))
                     plot_mask = (lon_grid != 0) & (lat_grid != 0) & (~np.isnan(ifguw))
                     plt.scatter(lon_grid[plot_mask], lat_grid[plot_mask], c=ifguw[plot_mask] * self.parms['lambda'] / 4 / np.pi * 1000, cmap='jet_r', s=0.5)
-                    plt.colorbar(label='Unwrapped Phase (mm)')
-                    plt.xlabel('Longitude'); plt.ylabel('Latitude')
+                    plt.colorbar(label='Unwrapped Phase (mm)'); plt.xlabel('Longitude'); plt.ylabel('Latitude')
                     plt.title(f'[AU] {days[i1]} - Std: {float(ifg_std_val):.2f} mm, MSD: {float(msd[i1][0] * self.parms["lambda"] / 4 / 180.0 * 1000):.2f} mm')
-                    plt.grid(True)
-                    plt.tight_layout()
+                    plt.grid(True); plt.tight_layout()
                     plt.savefig(os.path.join(self.config["processing_parameters"]["current_result"],
                                             self.patch_dir, f'img_results/6_{days[i1]}_au.png'),
                             dpi=150, bbox_inches='tight')
                     plt.close()
-                        
-                    # Store unwrapped phase
+
                     ph_uw[:, i1] = ps_ifguw.ravel()
-                    
-                    # Update progress bar with current MSD
                     pbar.set_postfix({'MSD': f'{msd[i1][0]:.4f}', 'Failed': len(failed_ifgs)})
-                        
+
                 except Exception as e:
                     import traceback
                     error_details = traceback.format_exc()
@@ -6076,6 +6099,10 @@ class StaMPSStep:
                     print(f'\n         -> Warning: IFG {i1} failed: {e}')
                     print(f'         -> Error traceback:\n{error_details}')
                     continue
+
+        # Shutdown CPU thread pool
+        if unwrap_method.upper() == 'IRLS_REFINED':
+            _cpu_pool.shutdown(wait=False)
                     
         if failed_ifgs:
             print(f'         -> Warning: {len(failed_ifgs)} interferograms failed to process')
@@ -6294,13 +6321,19 @@ class StaMPSStep:
         wx[:, :-1] *= (valid[:, :-1] & valid[:, 1:]).to(dtype)
         wy[:-1, :] *= (valid[:-1, :] & valid[1:, :]).to(dtype)
 
-        # Precompute DCT eigenvalues (float64 on CPU for precision then transfer)
-        i_idx = torch.arange(height, dtype=torch.float64)
-        j_idx = torch.arange(width, dtype=torch.float64)
-        cos_i = torch.cos(torch.pi * i_idx / height)
-        cos_j = torch.cos(torch.pi * j_idx / width)
+        # Pad to FFT-friendly size (avoids prime-factor slowdown in cuFFT)
+        from scipy.fft import next_fast_len as _nfl
+        h_pad = _nfl(height)
+        w_pad = _nfl(width)
+
+        # Precompute DCT eigenvalues for padded dimensions (float64 on CPU for precision)
+        i_idx = torch.arange(h_pad, dtype=torch.float64)
+        j_idx = torch.arange(w_pad, dtype=torch.float64)
+        cos_i = torch.cos(torch.pi * i_idx / h_pad)
+        cos_j = torch.cos(torch.pi * j_idx / w_pad)
         eigenvalues = (2 * cos_i.unsqueeze(1) + 2 * cos_j.unsqueeze(0) - 4).to(dtype).to(device)
         eigenvalues[0, 0] = 1.0
+        _prec_buf = torch.zeros((h_pad, w_pad), dtype=dtype, device=device)
 
         # Buffers
         _dx_buf = torch.zeros_like(phi)
@@ -6322,10 +6355,12 @@ class StaMPSStep:
             return _result_buf.neg()
 
         def apply_preconditioner(r):
-            r_dct = dct_2d(r)
+            _prec_buf.zero_()
+            _prec_buf[:height, :width] = r
+            r_dct = dct_2d(_prec_buf)
             r_dct.div_(-eigenvalues + 1e-10)
             r_dct[0, 0] = 0.0
-            return idct_2d(r_dct)
+            return idct_2d(r_dct)[:height, :width]
 
         def conjugate_gradient(b, wx_irls, wy_irls, x0, max_iter_cg, tol_cg):
             x = x0
@@ -6353,17 +6388,18 @@ class StaMPSStep:
                 rz = rz_new
             return x
 
-        # DCT Initialization (L2)
+        # DCT Initialization (L2) — use padded buffer for fast FFT
         rho = torch.zeros_like(phi)
         rho[:, 1:] += wx[:, :-1] * dx_target[:, :-1]
         rho[:, :-1] -= wx[:, :-1] * dx_target[:, :-1]
         rho[1:, :] += wy[:-1, :] * dy_target[:-1, :]
         rho[:-1, :] -= wy[:-1, :] * dy_target[:-1, :]
-        
-        rho_dct = dct_2d(rho)
-        u_dct = rho_dct / (-eigenvalues + 1e-10)
+
+        _prec_buf.zero_()
+        _prec_buf[:height, :width] = rho
+        u_dct = dct_2d(_prec_buf) / (-eigenvalues + 1e-10)
         u_dct[0, 0] = 0.0
-        u = idct_2d(u_dct)
+        u = idct_2d(u_dct)[:height, :width]
 
         if not torch.isfinite(u).all():
              u = torch.where(torch.isfinite(u), u, torch.zeros_like(u))
