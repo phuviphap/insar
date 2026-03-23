@@ -780,8 +780,8 @@ class Download:
             self.total_bytes = sum(self._get_expected_size(str(r.properties['fileID'])) or 0 for r in all_filtered_products)
             
             # Initialize progress bar
-            with tqdm(total=self.total_bytes, unit='B', unit_scale=True, ncols=80,
-                     bar_format='{desc}: {percentage:3.1f}%|{bar:20}| {n_fmt}/{total_fmt}',
+            with tqdm(total=self.total_bytes, unit='B', unit_scale=True,
+                     bar_format='{desc}: {percentage:3.1f}%|{bar}| {n_fmt}/{total_fmt} [{elapsed}<{remaining}, {rate_fmt}]',
                      desc="Downloading products by months (parallel)...", position=0, leave=True) as self.progress_bar:
                 
                 # Process months in parallel using ThreadPoolExecutor
@@ -1852,7 +1852,7 @@ class SLC_Search:
             missing_by_direction[direction].append(date)
         
         for direction, dates in missing_by_direction.items():
-            print(f"   Missing {direction} products: {len(dates)} dates - {sorted(dates)}")
+            print(f"   Missing {direction} products: {len(dates)} dates")
         
         return missing_dates
 
