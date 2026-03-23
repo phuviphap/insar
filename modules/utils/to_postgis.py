@@ -42,6 +42,13 @@ if gdf.crs is None or gdf.crs.to_epsg() != 4326:
     gdf = gdf.to_crs(epsg=4326)
 
 # ========================
+# NORMALIZE COLUMNS
+# ========================
+gdf.columns = [c.lower() for c in gdf.columns]
+gdf = gdf.rename_geometry("geom")
+gdf.index.name = "fid"
+
+# ========================
 # PUSH TO POSTGIS
 # ========================
 gdf.to_postgis(
@@ -49,7 +56,8 @@ gdf.to_postgis(
     con=engine,
     schema=SCHEMA,
     if_exists="replace",   # replace | append
-    index=True
+    index=True,
+    index_label="fid"
 )
 
 print("✅ Import thành công!")
