@@ -50,15 +50,63 @@ class RefinedIRLSSolver:
 
         # 2. IRLS Refinement
         unwrapped, rms = self._irls_core(
-            wrapped_phase, 
-            weights=weights, 
+            wrapped_phase,
+            weights=weights,
             init_guess=init_guess,
             max_iter=max_iter,
             target_rms=target_rms,
             epsilon=epsilon
         )
-        
+
+        # 3. Fix residual 2π streak artifacts (MCF branch-cut offsets along rows/cols)
+        unwrapped = self._fix_streak_artifacts(wrapped_phase, unwrapped)
+
         return unwrapped, rms
+
+    @staticmethod
+    def _fix_streak_artifacts(wrapped_phase, unwrapped, valid_mask=None):
+        """
+        Detect and correct 2π offset errors between horizontally adjacent connected regions.
+        These appear as horizontal bands when MCF branch-cuts are placed along rows.
+
+        Strategy: scan each row boundary — if the median phase difference between two
+        adjacent row-bands is close to a non-zero multiple of 2π, shift the lower band.
+        """
+        TWOPI = 2 * np.pi
+        result = unwrapped.copy()
+        nrow, ncol = result.shape
+
+        if valid_mask is None:
+            valid_mask = ~np.isnan(wrapped_phase)
+
+        # Re-wrap the unwrapped phase and compute per-pixel integer offset
+        rewrapped = np.angle(np.exp(1j * result))
+        residual_cycles = np.where(
+            valid_mask,
+            np.round((result - rewrapped) / TWOPI),
+            np.nan
+        )
+
+        global_ref = np.nanmedian(residual_cycles)
+        if np.isnan(global_ref):
+            return result
+
+        # --- Pass 1: correct horizontal streaks (row-wise offsets) — vectorized ---
+        row_median = np.nanmedian(residual_cycles, axis=1)          # (nrow,)
+        row_delta = np.where(np.isnan(row_median), 0.0, np.round(row_median - global_ref))
+        result -= (row_delta[:, np.newaxis] * TWOPI)                # broadcast over cols
+
+        # Recompute residuals after row correction
+        rewrapped = np.angle(np.exp(1j * result))
+        residual_cycles = np.where(valid_mask, np.round((result - rewrapped) / TWOPI), np.nan)
+        global_ref = np.nanmedian(residual_cycles)
+
+        # --- Pass 2: correct vertical streaks (col-wise offsets) — vectorized ---
+        col_median = np.nanmedian(residual_cycles, axis=0)          # (ncol,)
+        col_delta = np.where(np.isnan(col_median), 0.0, np.round(col_median - global_ref))
+        result -= (col_delta[np.newaxis, :] * TWOPI)                # broadcast over rows
+
+        return result
 
     def _mcf_initialization(self, wrapped_phase, costs=None):
         """Full Cost-Aware Dual-MST residue balancing"""
