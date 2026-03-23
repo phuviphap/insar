@@ -5080,59 +5080,41 @@ class StaMPSStep:
                 K = np.zeros(ui['n_edge'], dtype=np.float32)
                 coh = np.zeros(ui['n_edge'], dtype=np.float32)
                 
-                # Parallel processing function for edge estimation
-                def _process_edge(i):
-                    cpxphase = dph_sub[i, :].reshape(-1, 1)
-                    cpxphase_mat = np.tile(cpxphase, (1, n_trials))
-                    phaser = trial_phase_mat * cpxphase_mat
-                    phaser_sum = np.sum(phaser, axis=0)
-                    coh_trial = np.abs(phaser_sum) / np.sum(np.abs(cpxphase))
-                    coh_max_ix = np.argmax(coh_trial)
-                    coh_max = coh_trial[coh_max_ix]
-                    falling_ix = np.where(np.diff(coh_trial[:coh_max_ix]) < 0)[0]
-                    if falling_ix.shape[0] > 0:
-                        peak_start_ix = falling_ix[-1] + 1
-                    else:
-                        peak_start_ix = 0
-                    rising_ix = np.where(np.diff(coh_trial[coh_max_ix:]) > 0)[0]
-                    if rising_ix.shape[0] > 0:
-                        peak_end_ix = rising_ix[0] + coh_max_ix-1
-                    else:
-                        peak_end_ix = n_trials
-                    coh_trial[peak_start_ix:peak_end_ix + 1] = 0
-                    if coh_max - np.amax(coh_trial) > 0.1:
-                        K0 = np.pi / 4 / bperp_range_sub * trial_mult[coh_max_ix]
-                        resphase = cpxphase.ravel() * np.exp(-1j * (K0 * bperp_sub))
-                        offset_phase = np.sum(resphase)
-                        resphase = np.angle(resphase * np.conj(offset_phase))
-                        weighting = np.abs(cpxphase).ravel()
-                        mopt = np.linalg.lstsq((weighting * bperp_sub).reshape(-1, 1), weighting * resphase, rcond=None)[0]
-                        K_val = K0 + mopt.item()
-                        phase_residual = cpxphase.ravel() * np.exp(-1j * (K_val * bperp_sub))
-                        mean_phase_residual = np.sum(phase_residual)
-                        coh_val = np.abs(mean_phase_residual) / np.sum(np.abs(phase_residual))
-                        return i, K_val, coh_val
-                    else:
-                        return i, 0.0, 0.0
-                
-                # Parallel execution
-                max_workers = self.clap_parallel_workers
-                if not max_workers or max_workers < 1:
-                    max_workers = os.cpu_count() or 1
-                max_workers = min(int(max_workers), ui['n_edge'])
-                
-                if max_workers > 1 and ui['n_edge'] > 1:
-                    with ThreadPoolExecutor(max_workers=max_workers) as executor:
-                        futures = {executor.submit(_process_edge, i): i for i in range(ui['n_edge'])}
-                        for future in tqdm(as_completed(futures), total=ui['n_edge'], desc='         -> Reestimating edges info', unit="edges"):
-                            i, K_val, coh_val = future.result()
-                            K[i] = K_val
-                            coh[i] = coh_val
-                else:
-                    for i in tqdm(range(ui['n_edge']), desc='         -> Reestimating edges info', unit="edges"):
-                        _, K_val, coh_val = _process_edge(i)
-                        K[i] = K_val
-                        coh[i] = coh_val
+                # Vectorized batch computation for all edges (replaces per-edge loop)
+                _n_edge = ui['n_edge']
+                print(f'         -> Reestimating edges info (vectorized, {_n_edge} edges)...', end='', flush=True)
+                # Phase matching via single matmul: (n_edge, n_sub) @ (n_sub, n_trials)
+                _phaser_sums = dph_sub @ trial_phase_mat          # (n_edge, n_trials) complex
+                _abs_sums = np.abs(dph_sub).sum(axis=1, keepdims=True).clip(1e-10)
+                _coh_all = np.abs(_phaser_sums) / _abs_sums       # (n_edge, n_trials)
+                _cmx_ix = np.argmax(_coh_all, axis=1)             # (n_edge,)
+                _coh_max = _coh_all[np.arange(_n_edge), _cmx_ix]  # (n_edge,)
+                # Suppress peak region to find second-best (vectorized)
+                _pw = max(3, n_trials // 20)
+                _ir = np.arange(n_trials)
+                _in_peak = ((_ir[np.newaxis, :] >= np.maximum(0, _cmx_ix[:, np.newaxis] - _pw)) &
+                            (_ir[np.newaxis, :] <= np.minimum(n_trials - 1, _cmx_ix[:, np.newaxis] + _pw)))
+                _second_max = np.where(_in_peak, 0.0, _coh_all).max(axis=1)
+                _valid = (_coh_max - _second_max) > 0.1
+                _K0_all = (np.pi / 4 / bperp_range_sub) * trial_mult[_cmx_ix].astype(np.float64)
+                if _valid.any():
+                    _vi = np.where(_valid)[0]
+                    _dph_v = dph_sub[_vi]                          # (n_valid, n_sub)
+                    _K0_v = _K0_all[_vi]
+                    _rph = _dph_v * np.exp(-1j * _K0_v[:, np.newaxis] * bperp_sub[np.newaxis, :])
+                    _off = _rph.sum(axis=1, keepdims=True)
+                    _rph_ang = np.angle(_rph * np.conj(_off))      # (n_valid, n_sub)
+                    _wt = np.abs(_dph_v)
+                    _wb = _wt * bperp_sub[np.newaxis, :]
+                    _wr = _wt * _rph_ang
+                    _denom = (_wb * _wb).sum(axis=1)
+                    _mopt = np.where(_denom > 0, (_wb * _wr).sum(axis=1) / _denom, 0.0)
+                    _Kv = (_K0_v + _mopt).astype(np.float32)
+                    _pr = _dph_v * np.exp(-1j * _Kv[:, np.newaxis] * bperp_sub[np.newaxis, :])
+                    _coh_v = (np.abs(_pr.sum(axis=1)) / np.abs(_pr).sum(axis=1).clip(1e-10)).astype(np.float32)
+                    K[_vi] = _Kv
+                    coh[_vi] = _coh_v
+                print(f' done ({_valid.sum()} valid / {_n_edge} edges)')
                 
                 # Save checkpoint after computing K and coh
                 try:
@@ -5279,23 +5261,20 @@ class StaMPSStep:
                     dph_space_angle[predef_ix] = dph_space_uw
                     dph_space_series = np.zeros((n, n_dph))
                     
-                    for i in range(n_dph):
-                        # Give more weight to predefined unwrapped
-                        # weights (n_obs,)
-                        W = predef_ix[i, :] + 0.01
-                        # design matrix
-                        A = G[:, 1:].astype(np.float64)          # (n_obs, n_param)
-                        # observations
-                        b = dph_space_angle[i, :].astype(np.float64)[:, None]  # (n_obs, 1)
-                        # diagonal weight matrix
-                        Wmat = np.diag(W)                        # (n_obs, n_obs)
-                        # weighted least squares solution
-                        x = np.linalg.solve(
-                            A.T @ Wmat @ A,
-                            A.T @ Wmat @ b
-                        )
-                        # store result
-                        dph_space_series[1:, i] = x.ravel()
+                    # Vectorized batched WLS (replaces per-edge loop over n_dph)
+                    _A = G[:, 1:].astype(np.float64)                    # (n_obs, n_param)
+                    _W = predef_ix.astype(np.float64) + 0.01            # (n_dph, n_obs)
+                    # RHS batched: A.T @ diag(W_i) @ b_i = (W_i * b_i) @ A
+                    _ATWb = (_W * dph_space_angle.astype(np.float64)) @ _A  # (n_dph, n_param)
+                    # LHS batched in chunks to control memory
+                    _CHUNK = 2000
+                    for _c in range(0, n_dph, _CHUNK):
+                        _sl = slice(_c, min(_c + _CHUNK, n_dph))
+                        _Wc = _W[_sl]                                    # (C, n_obs)
+                        _WA = _Wc[:, :, np.newaxis] * _A[np.newaxis, :, :]   # (C, n_obs, n_param)
+                        _ATA = _WA.transpose(0, 2, 1) @ _A[np.newaxis, :, :] # (C, n_param, n_param)
+                        _xc = np.linalg.solve(_ATA, _ATWb[_sl, :, np.newaxis])  # (C, n_param, 1)
+                        dph_space_series[1:, _sl] = _xc[:, :, 0].T
                 else:
                     # Stack zeros with least squares solution
                     dph_space_series = np.vstack([
@@ -5303,13 +5282,12 @@ class StaMPSStep:
                         np.linalg.solve(G[:,1:].astype(np.float64), np.angle(dph_space).T.astype(np.float64))
                     ])
 
-                dph_smooth_series = np.zeros((G.shape[1], ui['n_edge']), dtype=np.float32)
-
-                for i1 in range(n):
-                    time_diff_sq = (day[i1] - day)**2
-                    weight_factor = np.exp(-time_diff_sq / (2 * options['time_win']**2))
-                    weight_factor = weight_factor / np.sum(weight_factor)
-                    dph_smooth_series[i1,:] = np.sum(dph_space_series * weight_factor[:,np.newaxis], axis=0)
+                # Vectorized Gaussian temporal smoothing: single matrix multiply
+                _tw2 = 2.0 * options['time_win'] ** 2
+                _td = (day[:, np.newaxis] - day[np.newaxis, :]) ** 2   # (n, n)
+                _wm = np.exp(-_td / _tw2)
+                _wm /= _wm.sum(axis=1, keepdims=True)
+                dph_smooth_series = (_wm @ dph_space_series).astype(np.float32)  # (n, n_edge)
 
                 dph_smooth_ifg = (G @ dph_smooth_series).T
                 dph_noise = np.angle(dph_space * np.exp(-1j * dph_smooth_ifg))
@@ -6090,12 +6068,14 @@ class StaMPSStep:
 
                     ph_uw[:, i1] = ps_ifguw.ravel()
                     pbar.set_postfix({'MSD': f'{msd[i1][0]:.4f}', 'Failed': len(failed_ifgs)})
+                    pbar.update(1)
 
                 except Exception as e:
                     import traceback
                     error_details = traceback.format_exc()
                     failed_ifgs.append((i1, str(e)))
                     pbar.set_postfix({'Failed': len(failed_ifgs), 'Last_Error': str(e)[:30]})
+                    pbar.update(1)
                     print(f'\n         -> Warning: IFG {i1} failed: {e}')
                     print(f'         -> Error traceback:\n{error_details}')
                     continue

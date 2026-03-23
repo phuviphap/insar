@@ -196,9 +196,15 @@ class RefinedIRLSSolver:
         TWOPI = 2 * PI
         
         # 1. Prepare target gradients with integer jumps
+        # Mask NaN pixels (background/no-data) so they don't corrupt the integration
+        valid = np.isfinite(wrapped_phase)
+        wp_safe = np.where(valid, wrapped_phase, 0.0)
+        valid_x = valid[:, :-1] & valid[:, 1:]
+        valid_y = valid[:-1, :] & valid[1:, :]
+
         # dx is horizontal, dy is vertical
-        dx_target = ((wrapped_phase[:, 1:] - wrapped_phase[:, :-1] + PI) % TWOPI) - PI + col_jumps * TWOPI
-        dy_target = ((wrapped_phase[1:, :] - wrapped_phase[:-1, :] + PI) % TWOPI) - PI + row_jumps * TWOPI
+        dx_target = (((wp_safe[:, 1:] - wp_safe[:, :-1] + PI) % TWOPI) - PI + col_jumps * TWOPI) * valid_x
+        dy_target = (((wp_safe[1:, :] - wp_safe[:-1, :] + PI) % TWOPI) - PI + row_jumps * TWOPI) * valid_y
 
         # 2. Transfer to Torch for DCT solving
         dx = torch.from_numpy(dx_target.astype(np.float32)).to(self.device).view(nrow, ncol-1)
@@ -260,9 +266,20 @@ class RefinedIRLSSolver:
             wx_init = torch.ones((h, w-1), device=self.device)
             wy_init = torch.ones((h-1, w), device=self.device)
 
+        # Mask NaN pixels (background/no-data) — zero out edges where either endpoint is NaN
+        # so the solver treats them as "don't care" and interpolates smoothly through gaps
+        nan_mask = ~torch.isfinite(phi)
+        valid_x = ~(nan_mask[:, :-1] | nan_mask[:, 1:])   # (h, w-1)
+        valid_y = ~(nan_mask[:-1, :] | nan_mask[1:, :])   # (h-1, w)
+        phi_safe = torch.where(torch.isfinite(phi), phi, torch.zeros_like(phi))
+
         # Target gradients (wrapped)
-        dx_t = torch.atan2(torch.sin(phi[:, 1:] - phi[:, :-1]), torch.cos(phi[:, 1:] - phi[:, :-1]))
-        dy_t = torch.atan2(torch.sin(phi[1:, :] - phi[:-1, :]), torch.cos(phi[1:, :] - phi[:-1, :]))
+        dx_t = torch.atan2(torch.sin(phi_safe[:, 1:] - phi_safe[:, :-1]), torch.cos(phi_safe[:, 1:] - phi_safe[:, :-1]))
+        dy_t = torch.atan2(torch.sin(phi_safe[1:, :] - phi_safe[:-1, :]), torch.cos(phi_safe[1:, :] - phi_safe[:-1, :]))
+        dx_t = dx_t * valid_x
+        dy_t = dy_t * valid_y
+        wx_init = wx_init * valid_x
+        wy_init = wy_init * valid_y
 
         # Pad to FFT-friendly size for fast DCT (avoids prime-factor slowdown)
         h_pad = next_fast_len(h)
@@ -291,6 +308,7 @@ class RefinedIRLSSolver:
         # Initial solution
         if init_guess is not None:
             u = torch.from_numpy(init_guess.astype(np.float32)).to(self.device).view_as(phi)
+            u = torch.nan_to_num(u, nan=0.0)  # sanitize NaN from init_guess (background pixels)
         else:
             u = torch.zeros_like(phi)
         
