@@ -71,77 +71,72 @@ class RefinedIRLSSolver:
         d3 = ((wrapped_phase[1:, :-1] - wrapped_phase[1:, 1:] + PI) % TWOPI) - PI
         d4 = ((wrapped_phase[:-1, :-1] - wrapped_phase[1:, :-1] + PI) % TWOPI) - PI
         residues = np.round((d1 + d2 + d3 + d4) / TWOPI).astype(np.int32)
-        
+
         if not np.any(residues):
             return np.zeros((nrow-1, ncol), dtype=np.int16), np.zeros((nrow, ncol - 1), dtype=np.int16)
 
-        # 2. Build Dual Graph with Costs
+        # 2. Build Dual Graph with Costs (fully vectorized — no Python loops)
         num_loops = (nrow - 1) * (ncol - 1)
         sink_idx = num_loops
-        
-        def get_loop_idx(i, j):
-            if 0 <= i < nrow - 1 and 0 <= j < ncol - 1:
-                return i * (ncol - 1) + j
-            return sink_idx
+        ncol1 = ncol - 1
 
-        dual_u, dual_v, dual_w = [], [], []
+        row_c = costs['row_costs'] if costs is not None else np.ones((nrow-1, ncol))
+        col_c = costs['col_costs'] if costs is not None else np.ones((nrow, ncol1))
 
         # Primal vertical edges (row_costs) cross dual horizontal edges
-        # row_jumps[i, j] is the jump between wrapped[i, j] and wrapped[i+1, j]
-        row_c = costs['row_costs'] if costs is not None else np.ones((nrow-1, ncol))
-        for i in range(nrow - 1):
-            for j in range(ncol):
-                u, v = get_loop_idx(i, j-1), get_loop_idx(i, j)
-                if u != v:
-                    dual_u.append(u); dual_v.append(v)
-                    # Use provided cost. High cost = high weight for MST = jump avoided here.
-                    dual_w.append(float(row_c[i, j]))
+        # For (i,j): u=loop(i,j-1), v=loop(i,j)
+        i_r, j_r = np.mgrid[0:nrow-1, 0:ncol]
+        u_r = np.where((j_r - 1 >= 0) & (j_r - 1 < ncol1), i_r * ncol1 + (j_r - 1), sink_idx)
+        v_r = np.where(j_r < ncol1, i_r * ncol1 + j_r, sink_idx)
+        mask_r = u_r != v_r
 
         # Primal horizontal edges (col_costs) cross dual vertical edges
-        # col_jumps[i, j] is the jump between wrapped[i, j] and wrapped[i, j+1]
-        col_c = costs['col_costs'] if costs is not None else np.ones((nrow, ncol-1))
-        for i in range(nrow):
-            for j in range(ncol - 1):
-                u, v = get_loop_idx(i, j), get_loop_idx(i - 1, j)
-                if u != v:
-                    dual_u.append(u); dual_v.append(v)
-                    dual_w.append(float(col_c[i, j]))
+        # For (i,j): u=loop(i,j), v=loop(i-1,j)
+        i_c, j_c = np.mgrid[0:nrow, 0:ncol1]
+        u_c = np.where(i_c < nrow - 1, i_c * ncol1 + j_c, sink_idx)
+        v_c = np.where(i_c - 1 >= 0, (i_c - 1) * ncol1 + j_c, sink_idx)
+        mask_c = u_c != v_c
+
+        dual_u = np.concatenate([u_r[mask_r], u_c[mask_c]])
+        dual_v = np.concatenate([v_r[mask_r], v_c[mask_c]])
+        dual_w = np.concatenate([row_c[i_r[mask_r], j_r[mask_r]], col_c[i_c[mask_c], j_c[mask_c]]])
 
         # 3. Solve MST and calculate flows on Tree
         adj = csr_matrix((dual_w, (dual_u, dual_v)), shape=(num_loops + 1, num_loops + 1))
         mst = minimum_spanning_tree(adj)
         tree_adj = mst + mst.T
-        
+
         order, predecessors = breadth_first_order(tree_adj, sink_idx, directed=False)
-        
+
+        # Vectorized subtree residue init: residues[i,j] → subtree_res[i*(ncol-1)+j]
         subtree_res = np.zeros(num_loops + 1, dtype=np.float64)
-        for i in range(nrow - 1):
-            for j in range(ncol - 1):
-                subtree_res[get_loop_idx(i, j)] = residues[i, j]
-                
-        edge_flows = {}
+        subtree_res[:num_loops] = residues.ravel()
+
+        # Build node_flow array (avoids dict): node_flow[v] = flow from v to parent
+        node_flow = np.zeros(num_loops + 1, dtype=np.float64)
         for v in reversed(order[1:]):
             u = predecessors[v]
-            k = int(np.round(subtree_res[v]))
-            edge_flows[(v, u)] = k
-            edge_flows[(u, v)] = -k
+            k = subtree_res[v]
+            node_flow[v] = k
             subtree_res[u] += k
 
-        # 4. Map back to primal jumps
-        row_jumps = np.zeros((nrow-1, ncol), dtype=np.int16)
-        col_jumps = np.zeros((nrow, ncol-1), dtype=np.int16)
-        
-        for i in range(nrow - 1):
-            for j in range(ncol):
-                # row_jump crosses dual edge(L_i,j-1, L_i,j)
-                k = edge_flows.get((get_loop_idx(i, j), get_loop_idx(i, j-1)), 0)
-                row_jumps[i, j] = k
-        for i in range(nrow):
-            for j in range(ncol - 1):
-                # col_jump crosses dual edge(L_i-1,j, L_i,j)
-                k = edge_flows.get((get_loop_idx(i - 1, j), get_loop_idx(i, j)), 0)
-                col_jumps[i, j] = k
-                
+        # 4. Map back to primal jumps (vectorized lookup via predecessors array)
+        # row_jumps[i,j] = flow from loop(i,j) → loop(i,j-1)
+        a_r = np.where(j_r < ncol1, i_r * ncol1 + j_r, sink_idx)          # loop(i,j)
+        b_r = np.where((j_r - 1 >= 0) & (j_r - 1 < ncol1), i_r * ncol1 + (j_r - 1), sink_idx)  # loop(i,j-1)
+        cond1_r = predecessors[a_r] == b_r
+        cond2_r = predecessors[b_r] == a_r
+        row_jumps = np.where(cond1_r, node_flow[a_r],
+                             np.where(cond2_r, -node_flow[b_r], 0.0)).astype(np.int16)
+
+        # col_jumps[i,j] = flow from loop(i-1,j) → loop(i,j)
+        a_c2 = np.where(i_c - 1 >= 0, (i_c - 1) * ncol1 + j_c, sink_idx)  # loop(i-1,j)
+        b_c2 = np.where(i_c < nrow - 1, i_c * ncol1 + j_c, sink_idx)       # loop(i,j)
+        cond1_c = predecessors[a_c2] == b_c2
+        cond2_c = predecessors[b_c2] == a_c2
+        col_jumps = np.where(cond1_c, node_flow[a_c2],
+                             np.where(cond2_c, -node_flow[b_c2], 0.0)).astype(np.int16)
+
         return row_jumps, col_jumps
 
     def _integrate_phase(self, wrapped_phase, jumps):
@@ -182,9 +177,6 @@ class RefinedIRLSSolver:
 
     def _irls_core(self, phase, weights=None, init_guess=None, max_iter=30, target_rms=0.03, epsilon=0.01):
         """Standard Preconditioned Conjugate Gradient (PCG) IRLS Solver with SNAPHU Cost Integration"""
-        import torch
-        from torch_dct import dct_2d, idct_2d
-
         h, w = phase.shape
         phi = torch.from_numpy(phase.astype(np.float32)).to(self.device)
         
