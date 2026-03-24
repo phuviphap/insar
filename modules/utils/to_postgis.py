@@ -46,7 +46,26 @@ if gdf.crs is None or gdf.crs.to_epsg() != 4326:
 # ========================
 gdf.columns = [c.lower() for c in gdf.columns]
 gdf = gdf.rename_geometry("geom")
-gdf.index.name = "fid"
+
+# ========================
+# ENSURE fid AND id COLUMNS
+# ========================
+gdf = gdf.reset_index(drop=True)
+if "fid" not in gdf.columns:
+    gdf.insert(0, "fid", gdf.index + 1)
+if "id" not in gdf.columns:
+    gdf.insert(1, "id", gdf["fid"])
+
+# ========================
+# ENSURE lon, lat COLUMNS (only for tables with "vlos" in name)
+# ========================
+if "vlos" in TABLE_NAME.lower():
+    if "lon" not in gdf.columns or "lat" not in gdf.columns:
+        centroids = gdf["geom"].centroid
+        if "lon" not in gdf.columns:
+            gdf["lon"] = centroids.x
+        if "lat" not in gdf.columns:
+            gdf["lat"] = centroids.y
 
 # ========================
 # PUSH TO POSTGIS
@@ -56,8 +75,7 @@ gdf.to_postgis(
     con=engine,
     schema=SCHEMA,
     if_exists="replace",   # replace | append
-    index=True,
-    index_label="fid"
+    index=False,
 )
 
 print("✅ Import thành công!")
