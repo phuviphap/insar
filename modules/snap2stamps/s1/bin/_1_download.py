@@ -1303,9 +1303,7 @@ class Download:
                     return file_name, d_str
 
                 with tqdm(total=len(unique_results), unit='file',
-                          bar_format='{desc} {n_fmt}/{total_fmt} [ok={postfix[ok]} fail={postfix[fail]}] [{elapsed}<{remaining}]',
-                          desc="Re-downloading", postfix={'ok': 0, 'fail': 0},
-                          position=0, leave=True) as redownload_bar:
+                          desc="Re-downloading", position=0, leave=True) as redownload_bar:
                     with concurrent.futures.ThreadPoolExecutor(max_workers=4) as executor:
                         future_to_r = {executor.submit(_redownload_one, r): r for r in unique_results}
                         for future in concurrent.futures.as_completed(future_to_r):
@@ -1318,13 +1316,12 @@ class Download:
                                     else:
                                         redownload_fail += 1
                                         print(f"-> FAIL: {d_str}")
-                                    redownload_bar.postfix['ok'] = redownload_ok
-                                    redownload_bar.postfix['fail'] = redownload_fail
+                                    redownload_bar.set_postfix(ok=redownload_ok, fail=redownload_fail)
                                     redownload_bar.update(1)
                             except Exception as e:
                                 with redownload_lock:
                                     redownload_fail += 1
-                                    redownload_bar.postfix['fail'] = redownload_fail
+                                    redownload_bar.set_postfix(ok=redownload_ok, fail=redownload_fail)
                                     redownload_bar.update(1)
                                 print(f"-> Error during re-download: {str(e)}")
 
