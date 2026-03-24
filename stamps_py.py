@@ -142,7 +142,7 @@ class StaMPSEXE:
         # current_result_base is already the absolute path to the main result folder
         main_result_path = self.current_result_base
 
-        if os.path.exists(main_result_path):
+        if main_result_path and os.path.exists(main_result_path):
             try:
                 # Check for PART subfolders
                 subfolders = [f for f in os.listdir(main_result_path) if os.path.isdir(os.path.join(main_result_path, f)) and f.startswith('PART')]

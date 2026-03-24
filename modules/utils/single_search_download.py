@@ -124,6 +124,7 @@ class Search_Download:
             else:
                 self.token = in_config["TOKEN"]
         self.project_name = project_name
+        self.logger = logging.getLogger()
         self.session = asf.ASFSession()
         self.session.auth_with_token(self.token)
 
