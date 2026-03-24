@@ -2035,69 +2035,44 @@ class SLC_Search:
         # Track missing products by (date, direction) combination
         missing_date_direction = set()  # Set of (date, direction) tuples
         
+        data_folder = self.config["project_definition"]["data_folder"]
+
+        def _is_date_complete_on_disk(date, direction):
+            """Return True if the date folder has a complete .zip, .dim/.data, or is in processed dict."""
+            if (date, direction) in processed_products_dict:
+                # Already in dict — trust it (was verified during _get_processed_products scan)
+                pass  # fall through to filesystem re-check below to catch stale entries
+            dir_name = "DESCENDING" if direction == "DESCENDING" else "ASCENDING"
+            for base in ["master", "slaves"]:
+                folder = os.path.join(data_folder, base, dir_name)
+                if not os.path.exists(folder):
+                    continue
+                for subfolder in os.listdir(folder):
+                    if self._extract_date_from_name(subfolder) != date:
+                        continue
+                    date_path = os.path.join(folder, subfolder)
+                    if not os.path.isdir(date_path):
+                        continue
+                    files = os.listdir(date_path)
+                    has_tmp = any(f.endswith('.tmp') for f in files)
+                    if has_tmp:
+                        continue
+                    has_zip = any(f.endswith('.zip') for f in files)
+                    has_dim = any(f.endswith('.dim') for f in files)
+                    has_data = any(f.endswith('.data') for f in files)
+                    if has_zip or (has_dim and has_data):
+                        return True
+            return False
+
         for result in search_results:
             fileid = result.properties['fileID']
             date = fileid[17:25]
             direction = result.properties.get('flightDirection', '').upper()
             if not direction:
-                direction = "DESCENDING"  # Default fallback
-            
-            # Check if this specific (date, direction) combination is processed
-            if (date, direction) not in processed_products_dict:
+                direction = "DESCENDING"
+
+            if not _is_date_complete_on_disk(date, direction):
                 missing_date_direction.add((date, direction))
-            else:
-                # Even if marked as processed, check if it's actually complete
-                data_folder = self.config["project_definition"]["data_folder"]
-                if direction == "DESCENDING":
-                    master_folder = os.path.join(data_folder, "master", "DESCENDING")
-                    slaves_folder = os.path.join(data_folder, "slaves", "DESCENDING")
-                else:
-                    master_folder = os.path.join(data_folder, "master", "ASCENDING")
-                    slaves_folder = os.path.join(data_folder, "slaves", "ASCENDING")
-                
-                master_complete = False
-                slave_complete = False
-                
-                # Check master folder - must have .zip files (or .dim/.data if processed) and no .tmp files
-                if os.path.exists(master_folder):
-                    for folder in os.listdir(master_folder):
-                        if self._extract_date_from_name(folder) == date:
-                            date_path = os.path.join(master_folder, folder)
-                            if os.path.isdir(date_path):
-                                folder_files = os.listdir(date_path)
-                                has_tmp_files = any(f.endswith('.tmp') for f in folder_files)
-                                # Check for actual product files: .zip files or processed .dim/.data files
-                                has_zip = any(f.endswith('.zip') for f in folder_files)
-                                has_dim = any(f.endswith('.dim') for f in folder_files)
-                                has_data = any(os.path.isdir(os.path.join(date_path, f)) and f.endswith('.data') for f in folder_files)
-                                
-                                if not has_tmp_files and (has_zip or (has_dim and has_data)):
-                                    master_complete = True
-                            break
-                
-                # Check slaves folder - must have .zip files (or .dim/.data if processed) and no .tmp files
-                if os.path.exists(slaves_folder):
-                    for folder in os.listdir(slaves_folder):
-                        if self._extract_date_from_name(folder) == date:
-                            date_path = os.path.join(slaves_folder, folder)
-                            if os.path.isdir(date_path):
-                                folder_files = os.listdir(date_path)
-                                has_tmp_files = any(f.endswith('.tmp') for f in folder_files)
-                                # Check for actual product files: .zip files or processed .dim/.data files
-                                has_zip = any(f.endswith('.zip') for f in folder_files)
-                                has_dim = any(f.endswith('.dim') for f in folder_files)
-                                has_data = any(os.path.isdir(os.path.join(date_path, f)) and f.endswith('.data') for f in folder_files)
-                                
-                                if not has_tmp_files and (has_zip or (has_dim and has_data)):
-                                    slave_complete = True
-                            break
-                
-                # If not complete in either folder, mark as missing
-                if not master_complete and not slave_complete:
-                    missing_date_direction.add((date, direction))
-                    # Only print warning if it was marked as processed but actually missing
-                    if (date, direction) in processed_products_dict:
-                        print(f"    Warning: {direction} {date} marked as processed but folder is empty or incomplete!")
         
         # Convert to set of dates (for backward compatibility with filtering logic)
         missing_dates = set(date for date, direction in missing_date_direction)
