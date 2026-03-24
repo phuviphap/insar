@@ -1245,39 +1245,63 @@ class Download:
                         print(f"-> Error: Could not set up config for {direction} direction")
                         continue
                 
-                # Download each missing product
-                for date_str, file_id in products:
+                # Phase 1: Search all missing dates in parallel
+                search_instance = Search_Download(project_name)
+                all_found_results = []
+                search_result_lock = threading.Lock()
+
+                def _search_one_date(date_fid):
+                    d_str, _fid = date_fid
                     try:
-                        product_date = datetime.strptime(date_str, "%Y%m%d")
-                        start = product_date - timedelta(days=2)
-                        end = product_date + timedelta(days=2)
-                        
-                        # Determine target folder: use imagery_root canonical path if configured,
-                        # otherwise fall back to data/slaves/DIRECTION/date_str
-                        target_folder = self._get_download_folder(direction, date_str)
-                        os.makedirs(target_folder, exist_ok=True)
-                        
-                        search_instance = Search_Download(project_name)
-                        results = search_instance.search(start, end, direction)
-                        
+                        product_date = datetime.strptime(d_str, "%Y%m%d")
+                        results = search_instance.search(
+                            product_date - timedelta(days=2),
+                            product_date + timedelta(days=2),
+                            direction
+                        )
                         if results:
-                            print(f"-> Found {len(results)} product(s) for {date_str}. Downloading...")
-                            search_instance.download(results, target_folder)
-                            
-                            # Verify download succeeded
-                            files_after = glob.glob(os.path.join(target_folder, '*.zip'))
-                            if files_after:
-                                print(f"-> Successfully re-downloaded {date_str}")
-                            else:
-                                print(f"-> WARNING: Re-download completed but no files found for {date_str}")
+                            print(f"-> Found {len(results)} product(s) for {d_str}")
+                            with search_result_lock:
+                                all_found_results.extend(results)
                         else:
-                            print(f"-> No products found for {date_str}. May not be available.")
-                        
-                        time.sleep(1)
+                            print(f"-> No products found for {d_str}. May not be available.")
                     except Exception as e:
-                        print(f"-> Error re-downloading {date_str}: {str(e)}")
+                        print(f"-> Error searching {d_str}: {str(e)}")
                         import traceback
                         traceback.print_exc()
+
+                print(f"-> Searching {len(products)} dates in parallel...")
+                with concurrent.futures.ThreadPoolExecutor(max_workers=8) as executor:
+                    list(executor.map(_search_one_date, products))
+
+                if not all_found_results:
+                    print(f"-> No products found for re-download in {direction}")
+                    continue
+
+                # Deduplicate by fileID
+                seen_fids = set()
+                unique_results = []
+                for r in all_found_results:
+                    fid = r.properties.get('fileID', '')
+                    if fid and fid not in seen_fids:
+                        seen_fids.add(fid)
+                        unique_results.append(r)
+
+                # Phase 2: Download all found results in parallel
+                print(f"-> Downloading {len(unique_results)} product(s) in parallel...")
+                self._download_products(unique_results)
+
+                # Verify
+                for r in unique_results:
+                    fid = str(r.properties['fileID'])
+                    d_str = fid[17:25]
+                    r_direction = r.properties.get('flightDirection', direction).upper()
+                    target_folder = self._get_download_folder(r_direction, d_str)
+                    files_after = glob.glob(os.path.join(target_folder, '*.zip'))
+                    if files_after:
+                        print(f"-> Successfully re-downloaded {d_str}")
+                    else:
+                        print(f"-> WARNING: No files found for {d_str} after re-download")
             
             print(f"\n-> Re-download verification complete.")
         else:
