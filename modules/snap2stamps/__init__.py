@@ -123,7 +123,7 @@ def run():
     process_range = snap.get("process_range") or in_config.get("PROCESS_RANGE") or [None, None]
     stamps_flag = stamps.get("mode") or in_config.get("STAMPS") or "NORMAL"
     ptype = tomo.get("type") if tomo.get("type") is not None else in_config.get("TOMO_TYPE")
-    stack_size = snap.get("ministack_size") or in_config.get("MSIZE") or 5
+    stack_size = tomo.get("ministack_size") or in_config.get("MSIZE") or 5
     uni = tomo.get("unified") if tomo.get("unified") is not None else in_config.get("UNIFIED", 0)
     project_name = project.get("name") or in_config.get("PROJECT_NAME") or "default"
     itype = project.get("itype") if project.get("itype") is not None else in_config.get("ITYPE", 1)
