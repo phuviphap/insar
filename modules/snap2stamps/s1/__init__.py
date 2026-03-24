@@ -104,7 +104,7 @@ class S1Manager:
             with open("control.json", "r") as control_file:
                 control = json.load(control_file)
             mgr = control["manager_run"]
-            if mgr["initialize_run"]:
+            if mgr.get("initialize_run", False):
                 print(f"############## Running: Step 1: Gather project structure ##############")
                 Initialize(self.bbox, None, self.frame, self.max_perp, self.ptype,
                         self.stack_size, self.uni, self.project_name)
@@ -112,7 +112,7 @@ class S1Manager:
                 time.sleep(2)
 
             # Download all products
-            if mgr["download_run"]:
+            if mgr.get("download_run", False):
                 print("\n>>> Launching Download <<<")
                 self.config_parser.reload_config()
                 verify_config = self.config_parser.get_project_config(self.project_name)
@@ -139,26 +139,26 @@ class S1Manager:
                 self.config_parser.update_project_config(p_name, p_config)
 
             # Split all data (no master/slave distinction until master selection)
-            if mgr["split_run"]:
+            if mgr.get("split_run", False):
                 SlavesSplitter(self.project_name).process()
 
             # Select master
-            if mgr["master_select_run"]:
+            if mgr.get("master_select_run", False):
                 MasterSelect(self.reest_flag, self.identity_master, False, self.project_name).select_master()
 
             # Run coreg/ifg
-            if mgr["coreg_ifg_run"]:
+            if mgr.get("coreg_ifg_run", False):
                 if bool(self.renew_flag):
                     if os.path.exists(self.config['cache_files']['baseline_cache']):
                         with open(self.config['cache_files']['baseline_cache'], 'w') as f: pass
                 CoregIFG(self.max_perp, self.process_range, self.project_name).process()
 
             # Run StaMPS export
-            if mgr["export_data"]:
+            if mgr.get("export_data", False):
                 StaMPSExporter(self.stamps_flag, self.result_folder, self.renew_flag, None, self.project_name).process()
 
             # Run StaMPS prep
-            if mgr["prep_run"]:
+            if mgr.get("prep_run", False):
                 get_stamps_prep()(self.stamps_flag, self.da_threshold, None, self.project_name).process()
             
             # Launch sub-project chains (this might be recursive, careful)
@@ -169,11 +169,11 @@ class S1Manager:
         with open("control.json", "r") as control_file:
             control = json.load(control_file)
         mgr = control["manager_run"]
-        if mgr["initialize_run"]:
+        if mgr.get("initialize_run", False):
             Initialize(self.bbox, self.direction, self.frame, self.max_perp, self.ptype,
                     self.stack_size, self.uni, self.project_name)
 
-        if mgr["download_run"]:
+        if mgr.get("download_run", False):
             results = SLC_Search(self.max_date, self.download_on, self.project_name).search()
             downloader = Download(results, self.download_on, self.project_name)
             if results:
@@ -183,17 +183,17 @@ class S1Manager:
             frame_asc = self.frame[1] if isinstance(self.frame, list) else self.frame
             downloader.verify_and_redownload_missing_products(frame_desc, frame_asc)
 
-        if mgr["split_run"]:
+        if mgr.get("split_run", False):
             SlavesSplitter(self.project_name).process()
-        if mgr["master_select_run"]:
+        if mgr.get("master_select_run", False):
             MasterSelect(self.reest_flag, self.identity_master, False, self.project_name).select_master()
-        if mgr["coreg_ifg_run"]:
+        if mgr.get("coreg_ifg_run", False):
             CoregIFG(self.max_perp, self.process_range, self.project_name).process()
-        if mgr["tiling_run"]:
+        if mgr.get("tiling_run", False):
             ImageTiler(self.project_name).process()
-        if mgr["export_data"]:
+        if mgr.get("export_data", False):
             StaMPSExporter(self.stamps_flag, self.result_folder, self.renew_flag, None, self.project_name).process()
-        if mgr["prep_run"]:
+        if mgr.get("prep_run", False):
             get_stamps_prep()(self.stamps_flag, self.da_threshold, None, self.project_name).process()
             
         return True

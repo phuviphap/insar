@@ -725,9 +725,25 @@ class Download:
         product_direction = result.properties.get('flightDirection', '').upper()
         if not product_direction:
             product_direction = "DESCENDING"  # Default fallback
-        
+
         # Get direction-specific folders
         master_folder_dir, slave_folder_dir = self._get_direction_folders(product_direction)
+
+        # Check if product was already split by interim splitting (zip deleted, .dim/.data present)
+        for check_folder in [os.path.join(slave_folder_dir, date_str), os.path.join(master_folder_dir, date_str)]:
+            if os.path.exists(check_folder):
+                folder_files = os.listdir(check_folder)
+                has_dim = any(f.endswith('.dim') for f in folder_files)
+                has_data = any(f.endswith('.data') for f in folder_files)
+                if has_dim and has_data:
+                    self._log_status(f"-> {file_name} already split. Counting as complete.")
+                    with self.progress_lock:
+                        self.downloaded_bytes += expected_size
+                        if self.progress_bar:
+                            self.progress_bar.update(expected_size)
+                            self.download_status[file_name] = "Skipped (Already Split)"
+                            self.progress_bar.set_description(f"Downloaded: {len([s for s in self.download_status.values() if s == 'Complete'])}/{len(self.search_result)}")
+                    return file_name
         
         # Check if file exists in direction-specific master folder
         master_folder = os.path.join(master_folder_dir, date_str)
@@ -1064,9 +1080,20 @@ class Download:
                             failed_downloads.append(file_name)
                             self._log_status(f"Verification failed for {file_name}: {verification_msg}")
                 else:
-                    if file_name not in failed_downloads:
-                        failed_downloads.append(file_name)
-                        self._log_status(f"File not found: {file_name}")
+                    # zip may have been deleted by interim splitting — check for .dim/.data
+                    master_dir, slave_dir = self._get_direction_folders(product_direction)
+                    split_found = False
+                    for check_dir in [os.path.join(slave_dir, date_str), os.path.join(master_dir, date_str)]:
+                        if os.path.exists(check_dir):
+                            folder_files = os.listdir(check_dir)
+                            if any(f.endswith('.dim') for f in folder_files) and any(f.endswith('.data') for f in folder_files):
+                                verified_count += 1
+                                split_found = True
+                                break
+                    if not split_found:
+                        if file_name not in failed_downloads:
+                            failed_downloads.append(file_name)
+                            self._log_status(f"File not found: {file_name}")
         
         # Final status report - only success if ALL downloads completed
         download_success = (verified_count == total_items)
@@ -2075,17 +2102,7 @@ class SLC_Search:
         # Convert to set of dates (for backward compatibility with filtering logic)
         missing_dates = set(date for date, direction in missing_date_direction)
         
-        # Debug output
-        missing_by_direction = {}
-        for date, direction in missing_date_direction:
-            if direction not in missing_by_direction:
-                missing_by_direction[direction] = []
-            missing_by_direction[direction].append(date)
-        
-        for direction, dates in missing_by_direction.items():
-            print(f"   Missing {direction} products: {len(dates)} dates")
-        
-        return missing_dates
+        return missing_dates, missing_date_direction
 
     def _search_for_product(self, date):
         """Search for a specific product by date. If direction is not specified, searches both DESCENDING and ASCENDING."""
@@ -2303,7 +2320,7 @@ class SLC_Search:
             self.logger.info(f"After baseline filtering: {len(all_results)} products remain")
         
         # Step 5: Analyze what's actually missing (using direction-specific tracking)
-        missing_dates = self._analyze_missing_products(all_results, processed_products_dict)
+        missing_dates, missing_date_direction = self._analyze_missing_products(all_results, processed_products_dict)
         
         # Step 6: Filter results
         scheduled_fileids = set()
@@ -2397,7 +2414,16 @@ class SLC_Search:
             if month_key not in self.monthly_data:
                 self.monthly_data[month_key] = {'processed': [], 'incomplete': []}
             self.monthly_data[month_key]['incomplete'].append(date)
-        
+
+        # Print accurate download count per direction (after monthly filter applied)
+        scheduled_by_direction = {}
+        for result in final_results:
+            if result not in tmp_results and result not in incomplete_results:
+                d = result.properties.get('flightDirection', 'DESCENDING').upper()
+                scheduled_by_direction[d] = scheduled_by_direction.get(d, 0) + 1
+        for direction, count in scheduled_by_direction.items():
+            print(f"   Missing {direction} products: {count} dates")
+
         # Step 7: Update lake data
         try:
             with open(self.config["search_parameters"]["datalake"], "r") as file:

@@ -326,7 +326,8 @@ class CoregIFG:
             has_asc = direction_from_config == 'ASCENDING'
 
         _in_json = os.path.join(project_path, "in.json")
-        _in_direction = json.load(open(_in_json)).get("DIRECTION") or None if os.path.exists(_in_json) else None
+        _in_cfg = json.load(open(_in_json)) if os.path.exists(_in_json) else {}
+        _in_direction = _in_cfg.get("search", {}).get("direction") or _in_cfg.get("DIRECTION") or None
 
         if has_desc and has_asc and not _in_direction:
             # Dual direction mode: process both directions separately

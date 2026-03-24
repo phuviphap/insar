@@ -152,7 +152,8 @@ class StaMPSPrep:
         
         # Check if we're in dual direction mode (base project name without _DESC/_ASC suffix)
         _in_json = os.path.join(project_path, "in.json")
-        _in_direction = json.load(open(_in_json)).get("DIRECTION") or None if os.path.exists(_in_json) else None
+        _in_cfg = json.load(open(_in_json)) if os.path.exists(_in_json) else {}
+        _in_direction = _in_cfg.get("search", {}).get("direction") or _in_cfg.get("DIRECTION") or None
         self.is_dual_mode = (
             not self.project_name.endswith("_DESC") and
             not self.project_name.endswith("_ASC") and

@@ -1243,7 +1243,8 @@ class MasterSelect:
         
         if is_base_project:
             _in_json = os.path.join(project_path, "in.json")
-            _in_direction = json.load(open(_in_json)).get("DIRECTION") or None if os.path.exists(_in_json) else None
+            _in_cfg = json.load(open(_in_json)) if os.path.exists(_in_json) else {}
+            _in_direction = _in_cfg.get("search", {}).get("direction") or _in_cfg.get("DIRECTION") or None
             if _in_direction:
                 print(f"-> Single direction from in.json: {_in_direction}")
                 return self._select_master_direction(None)
