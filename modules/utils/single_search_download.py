@@ -173,7 +173,7 @@ class Search_Download:
                 continue
             
             # Log the search parameters being used
-            print(f"-> Single Search: Using project '{self.project_name}', direction='{search_direction}', frame={frame_to_use}")
+            self.logger.info(f"-> Single Search: Using project '{self.project_name}', direction='{search_direction}', frame={frame_to_use}")
             
             search_params = {
                 "platform": ["Sentinel-1A", "Sentinel-1C"],

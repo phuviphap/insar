@@ -85,7 +85,7 @@ class Download:
             os.makedirs(folder, exist_ok=True)
 
         # Setup ImageryDB if imagery root_folder is configured in imagery section
-        self.imagery_root = self.config.get('imagery', {}).get('root_folder', '').strip()
+        self.imagery_root = (self.config.get('imagery', {}).get('root_folder') or '').strip()
         self.frame = self.config.get('search_parameters', {}).get('frame')
         self.idb = None
         if self.imagery_root:
@@ -145,32 +145,65 @@ class Download:
         _, slaves_folder = self._get_direction_folders(direction)
         return os.path.join(slaves_folder, date_str)
 
+    def _is_local_date_complete(self, subfolder_path):
+        """Check if a local date folder has complete data (split output or complete ZIP)."""
+        try:
+            files = os.listdir(subfolder_path)
+        except Exception:
+            return False
+        # Fully split (.dim + .data) → complete
+        has_dim = any(f.endswith('.dim') for f in files)
+        has_data = any(f.endswith('.data') for f in files)
+        if has_dim and has_data:
+            return True
+        # Complete ZIP (> 1 GB) → downloaded and awaiting split
+        for f in files:
+            if f.endswith('.zip'):
+                fpath = os.path.join(subfolder_path, f)
+                if os.path.isfile(fpath) and os.path.getsize(fpath) > 1 * 1024 * 1024 * 1024:
+                    return True
+        return False
+
     def _initialize_monthly_data(self):
         """Initialize monthly data tracking from existing processed data, organized by direction."""
-        # Get list of already processed images from all direction-specific folders
         for master_folder, slaves_folder in [
             (self.master_desc_folder, self.slaves_desc_folder),
             (self.master_asc_folder, self.slaves_asc_folder)
         ]:
+            # Master folder: track by existence (master date = already selected)
             if os.path.exists(master_folder):
                 for folder in os.listdir(master_folder):
                     date = self._extract_date_from_name(folder)
                     if date:
-                        month_key = date[0:6]  # YYYYMM
+                        month_key = date[0:6]
                         if month_key not in self.monthly_data:
                             self.monthly_data[month_key] = {'processed': [], 'incomplete': []}
                         if date not in self.monthly_data[month_key]['processed']:
                             self.monthly_data[month_key]['processed'].append(date)
-                
+
+            # Slaves folder: when imagery_root is not set, verify actual file completeness
             if os.path.exists(slaves_folder):
-                for folder in os.listdir(slaves_folder):
-                    date = self._extract_date_from_name(folder)
-                    if date:
-                        month_key = date[0:6]  # YYYYMM
-                        if month_key not in self.monthly_data:
-                            self.monthly_data[month_key] = {'processed': [], 'incomplete': []}
+                for subfolder in os.listdir(slaves_folder):
+                    date = self._extract_date_from_name(subfolder)
+                    if not date:
+                        continue
+                    month_key = date[0:6]
+                    if month_key not in self.monthly_data:
+                        self.monthly_data[month_key] = {'processed': [], 'incomplete': []}
+
+                    if self.imagery_root:
+                        # imagery_root configured: trust the imagery_root scan below
                         if date not in self.monthly_data[month_key]['processed']:
                             self.monthly_data[month_key]['processed'].append(date)
+                    else:
+                        # No imagery_root: check actual content so incomplete/empty
+                        # folders are not mistakenly counted as processed
+                        subfolder_path = os.path.join(slaves_folder, subfolder)
+                        if os.path.isdir(subfolder_path) and self._is_local_date_complete(subfolder_path):
+                            if date not in self.monthly_data[month_key]['processed']:
+                                self.monthly_data[month_key]['processed'].append(date)
+                        # else: empty folder / partial ZIP / .tmp only → not counted,
+                        # so _organize_by_months will include it in the download queue
 
         # Also scan imagery_root so already-archived data is not re-downloaded
         if self.imagery_root and os.path.exists(self.imagery_root):
@@ -1313,17 +1346,17 @@ class Download:
                             direction
                         )
                         if results:
-                            print(f"-> Found {len(results)} product(s) for {d_str}")
+                            self.logger.info(f"-> Found {len(results)} product(s) for {d_str}")
                             with search_result_lock:
                                 all_found_results.extend(results)
                         else:
-                            print(f"-> No products found for {d_str}. May not be available.")
+                            self.logger.info(f"-> No products found for {d_str}. May not be available.")
                     except Exception as e:
-                        print(f"-> Error searching {d_str}: {str(e)}")
+                        self.logger.error(f"-> Error searching {d_str}: {str(e)}")
                         import traceback
                         traceback.print_exc()
 
-                print(f"-> Searching {len(products)} dates in parallel...")
+                self.logger.info(f"-> Searching {len(products)} dates in parallel...")
                 with concurrent.futures.ThreadPoolExecutor(max_workers=8) as executor:
                     list(executor.map(_search_one_date, products))
 
