@@ -1,79 +1,98 @@
 {
-    "ITYPE": 1,
-    "PROJECT_NAME": "london",
-    "TOKEN": "eyJ0eXAiOiJKV1QiLCJvcmlnaW4iOiJFYXJ0aGRhdGEgTG9naW4iLCJzaWciOiJlZGxqd3RwdWJrZXlfb3BzIiwiYWxnIjoiUlMyNTYifQ.eyJ0eXBlIjoiVXNlciIsInVpZCI6InRuZHZpcGhhcCIsImV4cCI6MTc3Mjk1OTgyMSwiaWF0IjoxNzY3Nzc1ODIxLCJpc3MiOiJodHRwczovL3Vycy5lYXJ0aGRhdGEubmFzYS5nb3YiLCJpZGVudGl0eV9wcm92aWRlciI6ImVkbF9vcHMiLCJhY3IiOiJlZGwiLCJhc3N1cmFuY2VfbGV2ZWwiOjN9.hvbBI42ePEWh4fzd1zFk17Vj5FtbxDTmoXdJNXSJHbtOcmjYQQkTuMhu-AOgDEzXY4iIKTdoWs-qqJCUrZF4hzrnqdSGNxTQ5eEESRhA-8u4vArSegD8RI4ZqEaKe0NiRDs3_b_B_qlsg0pMMV_jaCfO4I64Rg5iBOKDHl5J2S2z5JeSr_4BqOp-G-Es2JOgUkeLN0dKxWKqWv9Pf043Zaje-likJGKva9tbx20UnPExvSYOKJPj6dXFBSfcQuuGAWuPYd7IpQrYQDy8pIPZ5ee_T-laF4nYkI0T0bnBGYG68lE0rKZWA_tvv12K7FpYM7VG5tgRDfiphipMCLf5xA",
-    "BBOX": [
-        -0.0687, 51.4683, 0.0451, 51.5334
-    ],
-    "DIRECTION": "",
-    "FRAME": [
-        422, 163
-    ],
-    "MAX_DATE": 4,
-    "DOWNLOAD_RANGE": [
-        "20200901", "20201231"
-    ],
-    "REEST": 1,
-    "MASTER": "",
-    "MAX_PERP": 150.0,
-    "DA": 0.4,
-    "MASK": "",
-    "FORCED_POINTS": "D:/projects/insar/data/geom/points.csv",
-    "RENEW": 1,
-    "PROCESS_RANGE": [],
-    "STAMPS": "NORMAL",
-    "TOMO_TYPE": 0,
-    "UNIFIED": 0,
-    "MSIZE": 5,
-    "OOBJ": "normal",
-    "NROVERS": 2,
-    "ENGINE": "PYTHON",
-    "imagery": {
-        "root_folder": ""
+    "project": {
+        "name": "london",
+        "itype": 1,
+        "engine": "PYTHON"
     },
-    "tomo_phase_linking_method": "pta",
-    "tomo_shp_test": "ad",
-    "gamma_change_convergence": 0.005,
-    "filter_grid_size": 10,
-    "clap_win": 32,
-    "clap_low_pass_wavelength": 800,
-    "clap_alpha": 1,
-    "clap_beta": 0.3,
-    "select_method": "PERCENT",
-    "percent_rand": 80,
-    "quick_est_gamma_flag": "y",
-    "reest_smoothing_flag": "y",
-    "reest_gamma_flag": "y",
-    "weed_zero_elevation": "n",
-    "weed_neighbours": "n",
-    "merge_resample_size": 10,
-    "temporal_irls_lambda": 1.0,
-    "temporal_irls_max_iter": 10,
-    "temporal_irls_tol": 1e-3,
-    "goldfilt_flag": false,
-    "unwrap_snaphu": false,
-    "unwrap_method": "IRLS_REFINED",
-    "unwrap_irls_iter": 50,
-    "unwrap_irls_target_rms": 0.01,
-    "unwrap_irls_epsilon": 0.001,
-    "unwrap_prefilter_flag": "n",
-    "unwrap_lowfilt_flag": "y",
-    "unwrap_grid_size": 10,
-    "unwrap_patch_phase": "n",
-    "unwrap_time_win": 365,
-    "unwrap_gold_n_win": 8,
-    "unwrap_parallel": true,
-    "scla_deramp": "y",
-    "subtr_tropo": "y",
-    "scn_time_win": 365,
-    "VSAR_ENABLED": false,
-    "vsar_phase_linking_method": "emi",
-    "vsar_shp_test": "bws",
-    "vsar_calwin": [15, 15],
-    "vsar_alpha": 0.05,
-    "vsar_bronum_min": 5,
-    "vsar_coh_min": 0.4,
-    "vsar_tile_size": 512,
-    "vsar_reference_idx": 0,
-    "vsar_exclude_ps": true
+    "search": {
+        "token": "eyJ0eXAiOiJKV1QiLCJvcmlnaW4iOiJFYXJ0aGRhdGEgTG9naW4iLCJzaWciOiJlZGxqd3RwdWJrZXlfb3BzIiwiYWxnIjoiUlMyNTYifQ.eyJ0eXBlIjoiVXNlciIsInVpZCI6InRuZHZpcGhhcCIsImV4cCI6MTc3Mjk1OTgyMSwiaWF0IjoxNzY3Nzc1ODIxLCJpc3MiOiJodHRwczovL3Vycy5lYXJ0aGRhdGEubmFzYS5nb3YiLCJpZGVudGl0eV9wcm92aWRlciI6ImVkbF9vcHMiLCJhY3IiOiJlZGwiLCJhc3N1cmFuY2VfbGV2ZWwiOjN9.hvbBI42ePEWh4fzd1zFk17Vj5FtbxDTmoXdJNXSJHbtOcmjYQQkTuMhu-AOgDEzXY4iIKTdoWs-qqJCUrZF4hzrnqdSGNxTQ5eEESRhA-8u4vArSegD8RI4ZqEaKe0NiRDs3_b_B_qlsg0pMMV_jaCfO4I64Rg5iBOKDHl5J2S2z5JeSr_4BqOp-G-Es2JOgUkeLN0dKxWKqWv9Pf043Zaje-likJGKva9tbx20UnPExvSYOKJPj6dXFBSfcQuuGAWuPYd7IpQrYQDy8pIPZ5ee_T-laF4nYkI0T0bnBGYG68lE0rKZWA_tvv12K7FpYM7VG5tgRDfiphipMCLf5xA",
+        "bbox": [
+            -0.0687, 51.4683, 0.0451, 51.5334
+        ],
+        "direction": "",
+        "frame": [
+            422, 163
+        ],
+        "max_date": 4,
+        "download_range": [
+            "20200901", "20201231"
+        ],
+        "imagery_root": ""
+    },
+    "snap": {
+        "subswath": "IW1",
+        "master": "",
+        "max_perp": 150.0,
+        "ministack_size": 5,
+        "reestimate": 1,
+        "renew": 1,
+        "process_range": []
+    },
+    "stamps": {
+        "mode": "NORMAL",
+        "output_object": "normal",
+        "da_threshold": 0.4,
+        "mask": "",
+        "forced_points": "D:/projects/insar/data/geom/points.csv",
+        "tile_overlap_rate": 0.2,
+        "result_folder": "",
+        "ps_parms": {
+            "gamma_change_convergence": 0.005,
+            "filter_grid_size": 10,
+            "clap_win": 32,
+            "clap_low_pass_wavelength": 800,
+            "clap_alpha": 1,
+            "clap_beta": 0.3,
+            "select_method": "PERCENT",
+            "percent_rand": 80,
+            "quick_est_gamma_flag": "y",
+            "reest_smoothing_flag": "y",
+            "reest_gamma_flag": "y",
+            "weed_zero_elevation": "n",
+            "weed_neighbours": "n",
+            "merge_resample_size": 10,
+            "max_topo_err": 20.0,
+            "temporal_irls_lambda": 1.0,
+            "temporal_irls_max_iter": 10,
+            "temporal_irls_tol": 0.001,
+            "goldfilt_flag": false,
+            "unwrap_snaphu": false,
+            "unwrap_method": "IRLS_REFINED",
+            "unwrap_irls_iter": 50,
+            "unwrap_irls_target_rms": 0.01,
+            "unwrap_irls_epsilon": 0.001,
+            "unwrap_prefilter_flag": "n",
+            "unwrap_lowfilt_flag": "y",
+            "unwrap_grid_size": 10,
+            "unwrap_patch_phase": "n",
+            "unwrap_time_win": 365,
+            "unwrap_gold_n_win": 8,
+            "unwrap_gold_alpha": 0.3,
+            "unwrap_parallel": true,
+            "scla_deramp": "y",
+            "subtr_tropo": "y",
+            "scn_time_win": 365
+        }
+    },
+    "tomo": {
+        "type": 0,
+        "unified": 0,
+        "phase_linking_method": "pta",
+        "shp_test": "ad"
+    },
+    "vsar": {
+        "enabled": false,
+        "phase_linking_method": "emi",
+        "shp_test": "bws",
+        "calwin": [15, 15],
+        "alpha": 0.05,
+        "bronum_min": 5,
+        "coh_min": 0.4,
+        "tile_size": 512,
+        "reference_idx": 0,
+        "exclude_ps": true
+    },
+    "crlink": {
+        "n_rovers": 2
+    }
 }
