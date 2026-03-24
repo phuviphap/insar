@@ -170,7 +170,8 @@ cython_debug/
 # PyPI configuration file
 .pypirc
 
-# Project config
+# Project config (user-specific settings — never commit)
+/config.json
 master/
 slaves/
 target.data/

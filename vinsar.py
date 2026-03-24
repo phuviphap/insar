@@ -59,7 +59,7 @@ if __name__ == "__main__":
     with open("control.json", "r") as control_file:
         control = json.load(control_file)
 
-    if control["mamanger_run"]:
+    if any(control["manager_run"].values()):
         # Delegate SNAP2STAMPS phase to unified dispatcher (handles ITYPE from in.json)
         run_snap2stamps()
         time.sleep(1)

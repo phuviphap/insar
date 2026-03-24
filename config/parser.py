@@ -18,8 +18,15 @@ except ImportError:
 
 class ConfigParser:
     def __init__(self, config_path: str, readonly: bool = False):
-        # Normalize config_path to absolute path using actual file system
-        self.config_path = os.path.abspath(config_path).replace('\\', '/')
+        # If the caller passes config/config.json but a root-level config.json exists,
+        # prefer the root one (user-specific, gitignored, never committed).
+        abs_path = os.path.abspath(config_path)
+        if (os.path.basename(abs_path) == 'config.json'
+                and os.path.basename(os.path.dirname(abs_path)) == 'config'):
+            root_config = os.path.join(os.path.dirname(os.path.dirname(abs_path)), 'config.json')
+            if os.path.exists(root_config):
+                abs_path = root_config
+        self.config_path = abs_path.replace('\\', '/')
         self.readonly = readonly
         self.config = self._load_config()
         # Derive project_path from config.json location: config.json is at project_path/config/config.json

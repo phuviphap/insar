@@ -15,7 +15,6 @@ from config.parser import ConfigParser, Initialize
 from modules.snap2stamps.s1.bin._1_download import Download, SLC_Search
 from modules.snap2stamps.s1.bin._2_master_sel import MasterSelect
 from modules.snap2stamps.s1.bin._3_find_bursts import Burst
-from modules.snap2stamps.s1.bin._4_splitting_master import MasterSplitter
 from modules.snap2stamps.s1.bin._5_splitting_slaves import SlavesSplitter
 from modules.snap2stamps.s1.bin._6_coreg_ifg_topsar import CoregIFG
 from modules.snap2stamps.s1.bin._6b_coreg_ifg_topsar import ImageTiler
@@ -104,15 +103,16 @@ class S1Manager:
             # Initialize base project configuration
             with open("control.json", "r") as control_file:
                 control = json.load(control_file)
-            if control["initialize_run"]:
+            mgr = control["manager_run"]
+            if mgr["initialize_run"]:
                 print(f"############## Running: Step 1: Gather project structure ##############")
-                Initialize(self.bbox, None, self.frame, self.max_perp, self.ptype, 
+                Initialize(self.bbox, None, self.frame, self.max_perp, self.ptype,
                         self.stack_size, self.uni, self.project_name)
                 print("\n")
                 time.sleep(2)
-            
+
             # Download all products
-            if control["download_run"]:
+            if mgr["download_run"]:
                 print("\n>>> Launching Download <<<")
                 self.config_parser.reload_config()
                 verify_config = self.config_parser.get_project_config(self.project_name)
@@ -120,15 +120,15 @@ class S1Manager:
                 verify_config['search_parameters']['frame_asc'] = frame_asc
                 if 'direction' not in verify_config.get('search_parameters', {}):
                     verify_config.setdefault('search_parameters', {})['direction'] = 'DESCENDING'
-                
+
                 self.config_parser.update_project_config(self.project_name, verify_config)
                 results = SLC_Search(self.max_date, self.download_on, self.project_name).search()
                 downloader = Download(results, self.download_on, self.project_name)
                 if results:
                     downloader.download()
-                
+
                 downloader.verify_and_redownload_missing_products(frame_desc, frame_asc)
-            
+
             # Update sub-project configs
             self.config_parser.reload_config()
             for suffix, f in [("_DESC", frame_desc), ("_ASC", frame_asc)]:
@@ -137,30 +137,28 @@ class S1Manager:
                 p_config['search_parameters']['direction'] = 'DESCENDING' if suffix == "_DESC" else 'ASCENDING'
                 p_config['search_parameters']['frame'] = f
                 self.config_parser.update_project_config(p_name, p_config)
-            
-            # Split master and slaves
-            if control["master_split_run"]:
-                MasterSplitter(self.project_name).process()
-            if control["slave_split_run"]:
+
+            # Split all data (no master/slave distinction until master selection)
+            if mgr["split_run"]:
                 SlavesSplitter(self.project_name).process()
-            
+
             # Select master
-            if control["master_select_run"]:
+            if mgr["master_select_run"]:
                 MasterSelect(self.reest_flag, self.identity_master, False, self.project_name).select_master()
-            
+
             # Run coreg/ifg
-            if control["coreg_ifg_run"]:
+            if mgr["coreg_ifg_run"]:
                 if bool(self.renew_flag):
                     if os.path.exists(self.config['cache_files']['baseline_cache']):
                         with open(self.config['cache_files']['baseline_cache'], 'w') as f: pass
                 CoregIFG(self.max_perp, self.process_range, self.project_name).process()
-            
+
             # Run StaMPS export
-            if control["stamps_export_run"]:
+            if mgr["export_data"]:
                 StaMPSExporter(self.stamps_flag, self.result_folder, self.renew_flag, None, self.project_name).process()
-            
+
             # Run StaMPS prep
-            if control["stamps_prep_run"]:
+            if mgr["prep_run"]:
                 get_stamps_prep()(self.stamps_flag, self.da_threshold, None, self.project_name).process()
             
             # Launch sub-project chains (this might be recursive, careful)
@@ -170,33 +168,32 @@ class S1Manager:
         # Single direction mode
         with open("control.json", "r") as control_file:
             control = json.load(control_file)
-        if control["initialize_run"]:
-            Initialize(self.bbox, self.direction, self.frame, self.max_perp, self.ptype, 
+        mgr = control["manager_run"]
+        if mgr["initialize_run"]:
+            Initialize(self.bbox, self.direction, self.frame, self.max_perp, self.ptype,
                     self.stack_size, self.uni, self.project_name)
 
-        if control["download_run"]:
+        if mgr["download_run"]:
             results = SLC_Search(self.max_date, self.download_on, self.project_name).search()
             downloader = Download(results, self.download_on, self.project_name)
             if results:
                 downloader.download()
-            
+
             frame_desc = self.frame[0] if isinstance(self.frame, list) else self.frame
             frame_asc = self.frame[1] if isinstance(self.frame, list) else self.frame
             downloader.verify_and_redownload_missing_products(frame_desc, frame_asc)
-            
-        if control["master_split_run"]:
-            MasterSplitter(self.project_name).process()
-        if control["slave_split_run"]:
+
+        if mgr["split_run"]:
             SlavesSplitter(self.project_name).process()
-        if control["master_select_run"]:
+        if mgr["master_select_run"]:
             MasterSelect(self.reest_flag, self.identity_master, False, self.project_name).select_master()
-        if control["coreg_ifg_run"]:
+        if mgr["coreg_ifg_run"]:
             CoregIFG(self.max_perp, self.process_range, self.project_name).process()
-        if control["tiling_run"]:
+        if mgr["tiling_run"]:
             ImageTiler(self.project_name).process()
-        if control["stamps_export_run"]:
+        if mgr["export_data"]:
             StaMPSExporter(self.stamps_flag, self.result_folder, self.renew_flag, None, self.project_name).process()
-        if control["stamps_prep_run"]:
+        if mgr["prep_run"]:
             get_stamps_prep()(self.stamps_flag, self.da_threshold, None, self.project_name).process()
             
         return True
