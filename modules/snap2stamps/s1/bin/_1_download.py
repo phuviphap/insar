@@ -1287,21 +1287,48 @@ class Download:
                         seen_fids.add(fid)
                         unique_results.append(r)
 
-                # Phase 2: Download all found results in parallel
-                print(f"-> Downloading {len(unique_results)} product(s) in parallel...")
-                self._download_products(unique_results)
+                # Phase 2: Download 4 at a time with per-file progress tracking
+                print(f"-> Downloading {len(unique_results)} product(s) (4 at a time)...")
+                redownload_ok = 0
+                redownload_fail = 0
+                redownload_lock = threading.Lock()
 
-                # Verify
-                for r in unique_results:
+                def _redownload_one(r):
                     fid = str(r.properties['fileID'])
                     d_str = fid[17:25]
-                    r_direction = r.properties.get('flightDirection', direction).upper()
-                    target_folder = self._get_download_folder(r_direction, d_str)
-                    files_after = glob.glob(os.path.join(target_folder, '*.zip'))
-                    if files_after:
-                        print(f"-> Successfully re-downloaded {d_str}")
-                    else:
-                        print(f"-> WARNING: No files found for {d_str} after re-download")
+                    r_dir = r.properties.get('flightDirection', direction).upper()
+                    target_folder = self._get_download_folder(r_dir, d_str)
+                    os.makedirs(target_folder, exist_ok=True)
+                    file_name = self._resume_download(r, target_folder)
+                    return file_name, d_str
+
+                with tqdm(total=len(unique_results), unit='file',
+                          bar_format='{desc} {n_fmt}/{total_fmt} [ok={postfix[ok]} fail={postfix[fail]}] [{elapsed}<{remaining}]',
+                          desc="Re-downloading", postfix={'ok': 0, 'fail': 0},
+                          position=0, leave=True) as redownload_bar:
+                    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as executor:
+                        future_to_r = {executor.submit(_redownload_one, r): r for r in unique_results}
+                        for future in concurrent.futures.as_completed(future_to_r):
+                            try:
+                                file_name, d_str = future.result()
+                                with redownload_lock:
+                                    if file_name:
+                                        redownload_ok += 1
+                                        print(f"-> OK: {d_str} ({file_name})")
+                                    else:
+                                        redownload_fail += 1
+                                        print(f"-> FAIL: {d_str}")
+                                    redownload_bar.postfix['ok'] = redownload_ok
+                                    redownload_bar.postfix['fail'] = redownload_fail
+                                    redownload_bar.update(1)
+                            except Exception as e:
+                                with redownload_lock:
+                                    redownload_fail += 1
+                                    redownload_bar.postfix['fail'] = redownload_fail
+                                    redownload_bar.update(1)
+                                print(f"-> Error during re-download: {str(e)}")
+
+                print(f"-> Re-download summary for {direction}: {redownload_ok} OK, {redownload_fail} failed")
             
             print(f"\n-> Re-download verification complete.")
         else:
