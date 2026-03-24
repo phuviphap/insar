@@ -67,6 +67,15 @@ class Download:
         self.download_semaphore = threading.Semaphore(4)  # Limit to 4 concurrent downloads
         self.split_counter = 0
         self.split_lock = threading.Lock()  # Serialize interim splitting
+        self.disk_pressure_lock = threading.Lock()  # One thread handles low-disk at a time
+
+        # Build size cache from search results — avoids re-reading datalake.json per file
+        self._size_cache = {
+            str(r.properties['fileID']): r.properties.get('bytes')
+            for r in self.search_result
+            if r.properties.get('bytes') is not None
+        }
+        self._datalake_cache = None  # Lazy-loaded fallback for IDs not in search results
         
         # Get base data folder path
         data_folder = self.config["project_definition"]["data_folder"]
@@ -457,17 +466,26 @@ class Download:
         return filtered_monthly_products
 
     def _get_expected_size(self, file_id):
-        """Retrieve expected file size from lake.json."""
-        try:
-            with open(self.config["search_parameters"]["datalake"], "r") as file:
-                self.data = json.load(file)
-                for entry in self.data:
-                    if isinstance(entry, dict) and "properties" in entry:
-                        properties = entry["properties"]
-                        if isinstance(properties, dict) and properties.get("fileID") == file_id:
-                            return properties.get("bytes")
-        except (FileNotFoundError, json.JSONDecodeError) as e:
-            self.logger.error(f"Error reading datalake: {str(e)}")
+        """Return expected file size. Uses in-memory cache built from search results;
+        falls back to datalake.json (loaded once) for IDs not in the search batch."""
+        # Fast path: size from initial ASF search results
+        if file_id in self._size_cache:
+            return self._size_cache[file_id]
+        # Slow path: read datalake.json once and cache it
+        if self._datalake_cache is None:
+            try:
+                with open(self.config["search_parameters"]["datalake"], "r") as f:
+                    self._datalake_cache = json.load(f)
+            except (FileNotFoundError, json.JSONDecodeError) as e:
+                self.logger.error(f"Error reading datalake: {str(e)}")
+                self._datalake_cache = []
+        for entry in self._datalake_cache:
+            if isinstance(entry, dict) and "properties" in entry:
+                props = entry["properties"]
+                if isinstance(props, dict) and props.get("fileID") == file_id:
+                    size = props.get("bytes")
+                    self._size_cache[file_id] = size  # Cache for next call
+                    return size
         return None
 
     def _get_total_download_size(self):
@@ -619,6 +637,11 @@ class Download:
                     # .tmp file exists but incomplete, resume from it
                     self._log_status(f"Found incomplete .tmp file for {file_name} ({tmp_size}/{expected_size} bytes). Resuming download...")
 
+            # When imagery_root is not set, check disk space before starting the download.
+            # If space is low, block here until splitting frees enough room.
+            if not self.imagery_root:
+                self._ensure_disk_space(slave_folder, expected_size or 0)
+
             # Resume or start download — acquire semaphore to limit 4 concurrent downloads
             with self.download_semaphore:
                 downloaded_file = self._resume_download(result, slave_folder)
@@ -662,19 +685,27 @@ class Download:
                     self.progress_bar.set_description(f"Downloaded: {len([s for s in self.download_status.values() if s == 'Complete'])}/{len(self.search_result)}")
             return None
         # Check both the main file and temporary file
-        # Prefer .tmp file if it has more progress than .zip file
+        # Always keep in-progress downloads as .tmp so SlavesSplitter only sees complete .zip files.
         current_size = 0
         download_path = None
         zip_size = os.path.getsize(file_path) if os.path.exists(file_path) else 0
         tmp_size = os.path.getsize(temp_file_path) if os.path.exists(temp_file_path) else 0
-        
-        # Use the file with more progress (prefer .tmp if sizes are equal or .tmp is larger)
+
         if tmp_size > 0 and tmp_size >= zip_size:
+            # Already using .tmp — keep it
             current_size = tmp_size
             download_path = temp_file_path
         elif zip_size > 0:
-            current_size = zip_size
-            download_path = file_path
+            # Partial .zip exists: rename to .tmp before resuming so the incomplete
+            # file is invisible to SlavesSplitter (which only processes .zip files).
+            try:
+                os.rename(file_path, temp_file_path)
+                current_size = zip_size
+                download_path = temp_file_path
+            except Exception:
+                # Fallback: keep writing to .zip if rename fails
+                current_size = zip_size
+                download_path = file_path
         # If file is already complete, do not process here (processing is handled in download())
         if current_size == expected_size:
             # If temp file is complete, rename it
@@ -818,21 +849,66 @@ class Download:
             self.logger.error(f"Error updating download cache: {str(e)}")
 
     def _get_disk_space(self, path):
-        """Get disk space information for Windows."""
+        """Get free disk space as a percentage for the drive containing path."""
         if platform.system() == "Windows":
             import ctypes
             free_bytes = ctypes.c_ulonglong(0)
             total_bytes = ctypes.c_ulonglong(0)
             ctypes.windll.kernel32.GetDiskFreeSpaceExW(
-                ctypes.c_wchar_p(path), None, ctypes.pointer(total_bytes), ctypes.pointer(free_bytes)
+                ctypes.c_wchar_p(str(path)),
+                ctypes.pointer(free_bytes), ctypes.pointer(total_bytes), None
             )
-            return (free_bytes.value / total_bytes.value) * 100
+            return (free_bytes.value / total_bytes.value) * 100 if total_bytes.value else 0
         else:
-            stat = os.statvfs("/")
-            total = stat.f_blocks * stat.f_frsize
-            free = stat.f_bfree * stat.f_frsize
-            percentage = float(free) / float(total) * 100
-            return percentage
+            stat = os.statvfs(path)
+            return float(stat.f_bfree) / float(stat.f_blocks) * 100 if stat.f_blocks else 0
+
+    def _get_free_bytes(self, path):
+        """Return free disk space in bytes for the drive containing path."""
+        if platform.system() == "Windows":
+            import ctypes
+            free_bytes = ctypes.c_ulonglong(0)
+            ctypes.windll.kernel32.GetDiskFreeSpaceExW(
+                ctypes.c_wchar_p(str(path)),
+                ctypes.pointer(free_bytes), None, None
+            )
+            return free_bytes.value
+        else:
+            stat = os.statvfs(path)
+            return stat.f_bfree * stat.f_frsize
+
+    def _ensure_disk_space(self, path, required_bytes=0):
+        """Block the calling download thread until there is enough free space.
+
+        When space is low, runs SlavesSplitter (which deletes ZIPs after splitting)
+        to free space before allowing more downloads to proceed.
+        Only one thread runs the split+check loop at a time; others wait.
+        """
+        BUFFER_BYTES = 2 * 1024 ** 3  # 2 GB headroom above the file being downloaded
+        needed = (required_bytes or 0) + BUFFER_BYTES
+
+        if self._get_free_bytes(path) >= needed:
+            return  # Fast path — enough space, no action needed
+
+        with self.disk_pressure_lock:
+            for attempt in range(1, 6):
+                free = self._get_free_bytes(path)
+                if free >= needed:
+                    return
+                self._log_status(
+                    f"-> Disk space low ({free / 1024**3:.1f} GB free, "
+                    f"need {needed / 1024**3:.1f} GB). "
+                    f"Waiting for splitting to free space (attempt {attempt}/5)..."
+                )
+                with self.split_lock:
+                    self._run_interim_splitting()
+            # Final check — warn but do not block forever
+            free = self._get_free_bytes(path)
+            if free < needed:
+                self._log_status(
+                    f"-> Warning: disk space still low after 5 split attempts "
+                    f"({free / 1024**3:.1f} GB free). Proceeding anyway."
+                )
 
 
     def _run_interim_splitting(self):
