@@ -61,7 +61,7 @@ if "id" not in gdf.columns:
 # ========================
 if "vlos" in TABLE_NAME.lower():
     if "lon" not in gdf.columns or "lat" not in gdf.columns:
-        centroids = gdf["geom"].centroid
+        centroids = gdf["geom"].to_crs(epsg=3857).centroid.to_crs(epsg=4326)
         if "lon" not in gdf.columns:
             gdf["lon"] = centroids.x
         if "lat" not in gdf.columns:
