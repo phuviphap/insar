@@ -1333,9 +1333,14 @@ class Download:
                     fid = str(r.properties['fileID'])
                     d_str = fid[17:25]
                     r_dir = r.properties.get('flightDirection', direction).upper()
-                    target_folder = self._get_download_folder(r_dir, d_str)
+                    # Always download to local data/slaves folder first, then copy to imagery_root
+                    _, slaves_dir = self._get_direction_folders(r_dir)
+                    target_folder = os.path.join(slaves_dir, d_str)
                     os.makedirs(target_folder, exist_ok=True)
                     file_name = self._resume_download(r, target_folder)
+                    if file_name:
+                        local_path = os.path.join(target_folder, file_name)
+                        self._copy_to_imagery_root(local_path, file_name, r_dir, d_str)
                     return file_name, d_str
 
                 with tqdm(total=len(unique_results), unit='file',
