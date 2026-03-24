@@ -65,6 +65,8 @@ class Download:
         
         self.print_lock = threading.Lock()  # Ensure thread-safe printing
         self.download_semaphore = threading.Semaphore(4)  # Limit to 4 concurrent downloads
+        self.split_counter = 0
+        self.split_lock = threading.Lock()  # Serialize interim splitting
         
         # Get base data folder path
         data_folder = self.config["project_definition"]["data_folder"]
@@ -598,6 +600,11 @@ class Download:
                         successful_downloads.append(downloaded_file)
                         self._log_status(f"Verified: {downloaded_file} is complete ({verification_msg})")
                         self._copy_to_imagery_root(final_file_path, downloaded_file, product_direction, date_str)
+                        if not self.imagery_root:
+                            with self.split_lock:
+                                self.split_counter += 1
+                                if self.split_counter % 4 == 0:
+                                    self._run_interim_splitting()
                     else:
                         self._log_status(f"Warning: {downloaded_file} download completed but verification failed ({verification_msg})")
                 else:
@@ -794,6 +801,16 @@ class Download:
             percentage = float(free) / float(total) * 100
             return percentage
 
+
+    def _run_interim_splitting(self):
+        """Run slaves splitting every 4 downloads when imagery_root is not configured."""
+        try:
+            from modules.snap2stamps.s1.bin._5_splitting_slaves import SlavesSplitter
+            self._log_status("-> Running interim splitting (every 4 downloads)...")
+            SlavesSplitter(self.project_name).process()
+            self._log_status("-> Interim splitting complete.")
+        except Exception as e:
+            self._log_status(f"-> Warning: Interim splitting failed: {e}")
 
     def download(self, savepath=None):
         """Download files using monthly scheduling strategy with parallel downloads per month. All products downloaded to direction-specific slaves folders; master selection handled by _2_master_sel.py."""
@@ -1353,7 +1370,6 @@ class Download:
                                 with redownload_lock:
                                     if file_name:
                                         redownload_ok += 1
-                                        print(f"-> OK: {d_str} ({file_name})")
                                     else:
                                         redownload_fail += 1
                                         print(f"-> FAIL: {d_str}")
