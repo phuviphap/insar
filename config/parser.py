@@ -267,7 +267,9 @@ class ConfigParser:
                 imagery_root = imagery_root + '/'
             imagery_cfg['root_folder'] = imagery_root
         else:
-            imagery_cfg.setdefault('root_folder', '')
+            # Explicitly clear so null/absent in in.json always disables imagery_root,
+            # even if config.json already has a stale non-empty value.
+            imagery_cfg['root_folder'] = ''
         config['imagery'] = imagery_cfg
 
         if phase_linking_from_json is not None:
