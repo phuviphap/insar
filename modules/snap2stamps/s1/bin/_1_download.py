@@ -633,7 +633,7 @@ class Download:
                     self.download_status[file_name] = "Skipped (Already Processed)"
                     self.progress_bar.set_description(f"Downloaded: {len([s for s in self.download_status.values() if s == 'Complete'])}/{len(self.search_result)}")
             return file_name
-        
+
         # Check if file exists in direction-specific slave folder (savepath is already the correct folder)
         if os.path.exists(file_path) and os.path.getsize(file_path) == expected_size:
             self._log_status("-> Slave file already processed. Skipping this product...")
@@ -644,6 +644,23 @@ class Download:
                     self.download_status[file_name] = "Skipped (Already Processed)"
                     self.progress_bar.set_description(f"Downloaded: {len([s for s in self.download_status.values() if s == 'Complete'])}/{len(self.search_result)}")
             return file_name
+
+        # Check if file exists in imagery_root canonical path
+        if self.idb:
+            try:
+                imagery_paths = self.idb.build_paths(self.project_name, product_direction, self.frame, None, date_str)
+                imagery_file_path = os.path.join(imagery_paths['base_dir'], file_name)
+                if os.path.exists(imagery_file_path) and os.path.getsize(imagery_file_path) == expected_size:
+                    self._log_status(f"-> File already exists in imagery_root: {imagery_file_path}. Skipping...")
+                    with self.progress_lock:
+                        self.downloaded_bytes += expected_size
+                        if self.progress_bar:
+                            self.progress_bar.update(expected_size)
+                            self.download_status[file_name] = "Skipped (Already Processed)"
+                            self.progress_bar.set_description(f"Downloaded: {len([s for s in self.download_status.values() if s == 'Complete'])}/{len(self.search_result)}")
+                    return file_name
+            except Exception:
+                pass
         url = result.properties["url"]
         headers = {"Range": f"bytes={current_size}-"} if current_size > 0 else {}
             
@@ -1235,8 +1252,9 @@ class Download:
                         start = product_date - timedelta(days=2)
                         end = product_date + timedelta(days=2)
                         
-                        # Determine target folder (prefer slaves folder)
-                        target_folder = os.path.join(folders_to_check[direction]['slaves'], date_str)
+                        # Determine target folder: use imagery_root canonical path if configured,
+                        # otherwise fall back to data/slaves/DIRECTION/date_str
+                        target_folder = self._get_download_folder(direction, date_str)
                         os.makedirs(target_folder, exist_ok=True)
                         
                         search_instance = Search_Download(project_name)
