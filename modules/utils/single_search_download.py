@@ -24,11 +24,12 @@ class Downloader:
         self.config = self.config_parser.get_project_config(self.project_name)
         with open(os.path.join(project_path, "in.json"), "r") as config_file:
             in_config = json.load(config_file)
-            if in_config["TOKEN"] is None or in_config["TOKEN"] == "":
+            token = in_config.get('search', {}).get('token') or in_config.get('TOKEN')
+            if not token:
                 self.token = None
                 raise ValueError("TOKEN is not set")
             else:
-                self.token = in_config["TOKEN"]
+                self.token = token
         self.logger = logging.getLogger()
         self.session = asf.ASFSession()
         self.session.auth_with_token(self.token)
@@ -118,11 +119,12 @@ class Search_Download:
     def __init__(self, project_name):
         with open(os.path.join(project_path, "in.json"), "r") as config_file:
             in_config = json.load(config_file)
-            if in_config["TOKEN"] is None or in_config["TOKEN"] == "":
+            token = in_config.get('search', {}).get('token') or in_config.get('TOKEN')
+            if not token:
                 self.token = None
                 raise ValueError("TOKEN is not set")
             else:
-                self.token = in_config["TOKEN"]
+                self.token = token
         self.project_name = project_name
         self.logger = logging.getLogger()
         self.session = asf.ASFSession()

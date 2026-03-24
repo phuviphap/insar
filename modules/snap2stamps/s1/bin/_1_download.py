@@ -33,12 +33,13 @@ class Download:
         
         with open(os.path.join(project_path, "in.json"), "r") as config_file:
             in_config = json.load(config_file)
-            if in_config["TOKEN"] is None or in_config["TOKEN"] == "":
+            token = in_config.get('search', {}).get('token') or in_config.get('TOKEN')
+            if not token:
                 self.token = None
                 raise ValueError("TOKEN is not set")
             else:
-                self.token = in_config["TOKEN"]
-        
+                self.token = token
+
         self.logger = logging.getLogger()
         self.session = asf.ASFSession()
         self.session.auth_with_token(self.token)
@@ -54,10 +55,10 @@ class Download:
         self.config = self.config_parser.get_project_config(self.project_name)
 
         # Read max_date from in.json
-        if in_config["MAX_DATE"] is None:
-            self.max_date = 2
-        else:
-            self.max_date = in_config["MAX_DATE"]
+        max_date = in_config.get('search', {}).get('max_date') if in_config.get('search') else None
+        if max_date is None:
+            max_date = in_config.get('MAX_DATE')
+        self.max_date = max_date if max_date is not None else 2
         
         # Initialize monthly data tracking
         self.monthly_data = {}
@@ -1526,23 +1527,21 @@ class SLC_Search:
             self.config = self.config_parser.get_project_config(self.project_name)
         with open(os.path.join(project_path, "in.json"), "r") as config_file:
             in_config = json.load(config_file)
-            if in_config["TOKEN"] is None or in_config["TOKEN"] == "":
+            token = in_config.get('search', {}).get('token') or in_config.get('TOKEN')
+            if not token:
                 self.token = None
                 raise ValueError("TOKEN is not set")
             else:
-                self.token = in_config["TOKEN"]
+                self.token = token
 
         # Define AOI - prioritize BBOX from in.json if available
         bbox = None
         try:
-            with open(os.path.join(project_path, "in.json"), "r") as config_file:
-                in_config = json.load(config_file)
-                if 'BBOX' in in_config and in_config['BBOX']:
-                    bbox_from_json = in_config['BBOX']
-                    if isinstance(bbox_from_json, list) and len(bbox_from_json) == 4:
-                        if all(x is not None for x in bbox_from_json):
-                            bbox = bbox_from_json
-        except (FileNotFoundError, json.JSONDecodeError, KeyError):
+            bbox_from_json = in_config.get('search', {}).get('bbox') or in_config.get('BBOX')
+            if bbox_from_json and isinstance(bbox_from_json, list) and len(bbox_from_json) == 4:
+                if all(x is not None for x in bbox_from_json):
+                    bbox = bbox_from_json
+        except (json.JSONDecodeError, KeyError):
             pass
         
         # Fall back to config BBOX if in.json BBOX not available
@@ -1571,10 +1570,10 @@ class SLC_Search:
             self.max_date = max_date
         
         # Read MAX_PERP from in.json
-        if in_config["MAX_PERP"] is None:
-            self.max_perp = 150.0  # Default value
-        else:
-            self.max_perp = float(in_config["MAX_PERP"])
+        max_perp = in_config.get('snap', {}).get('max_perp') if in_config.get('snap') else None
+        if max_perp is None:
+            max_perp = in_config.get('MAX_PERP')
+        self.max_perp = float(max_perp) if max_perp is not None else 150.0
         
         # Track existing data by month
         self.monthly_data = {}

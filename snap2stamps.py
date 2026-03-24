@@ -21,7 +21,7 @@ from modules.snap2stamps.bin._7_stamps_export import StaMPSExporter
 
 with open(os.path.join(project_path, "in.json"), "r") as definition:
     defi = json.load(definition)
-    ENGINE = defi["ENGINE"]
+    ENGINE = defi.get("project", {}).get("engine", "PYTHON")
     if ENGINE == "PYTHON":
         from modules.snap2stamps.bin._9_0_stamps_prep_py import StaMPSPrep
     elif ENGINE == "MATLAB":

@@ -8,7 +8,7 @@ import warnings
 
 with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "in.json"), "r") as config_file:
     config = json.load(config_file)
-    ENGINE = config.get("ENGINE", "PYTHON")
+    ENGINE = config.get("project", {}).get("engine", "PYTHON")
     if ENGINE == "PYTHON":
         from stamps_py import StaMPSEXE
     elif ENGINE == "MATLAB":
@@ -27,31 +27,31 @@ if __name__ == "__main__":
         config = json.load(config_file)
 
     # Now assign variables from the validated config
-    project_name = str(config["PROJECT_NAME"])
-    bbox = list(config["BBOX"])
-    # DIRECTION is optional - if not specified or empty, search both directions
-    direction = str(config.get("DIRECTION", "")) if config.get("DIRECTION") else None
-    # FRAME can be a single number or a list [DESCENDING_frame, ASCENDING_frame]
-    frame_input = config["FRAME"]
+    project_name = str(config["project"]["name"])
+    bbox = list(config["search"]["bbox"])
+    # direction is optional - if not specified or empty, search both directions
+    direction = str(config["search"].get("direction", "")) if config["search"].get("direction") else None
+    # frame can be a single number or a list [DESCENDING_frame, ASCENDING_frame]
+    frame_input = config["search"]["frame"]
     if isinstance(frame_input, list):
         frame_no = frame_input  # [desc_frame, asc_frame]
     else:
         frame_no = int(frame_input)  # Single frame number
-    max_date = int(config["MAX_DATE"])
-    download_range = list(config["DOWNLOAD_RANGE"])
-    reest_flag = int(config["REEST"])
-    identity_master = str(config["MASTER"]) if isinstance(config["MASTER"], str) else None
-    max_perp = float(config["MAX_PERP"])
-    da_threshold = float(config["DA"])
-    renew_flag = int(config["RENEW"])
-    process_range = list(config["PROCESS_RANGE"])
-    stamps_flag = str(config["STAMPS"])
-    ptype = int(config["TOMO_TYPE"])
-    unified_flag = int(config["UNIFIED"])
-    ministack_size = int(config["MSIZE"])
-    oobj = str(config["OOBJ"])
-    n_rovers = int(config["NROVERS"])
-    result_folder = str(config.get("RESULT_FOLDER", ""))
+    max_date = int(config["search"]["max_date"])
+    download_range = list(config["search"]["download_range"])
+    reest_flag = int(config["snap"]["reestimate"])
+    identity_master = str(config["snap"]["master"]) if isinstance(config["snap"]["master"], str) else None
+    max_perp = float(config["snap"]["max_perp"])
+    da_threshold = float(config["stamps"]["da_threshold"])
+    renew_flag = int(config["snap"]["renew"])
+    process_range = list(config["snap"]["process_range"])
+    stamps_flag = str(config["stamps"]["mode"])
+    ptype = int(config["tomo"]["type"])
+    unified_flag = int(config["tomo"]["unified"])
+    ministack_size = int(config["snap"]["ministack_size"])
+    oobj = str(config["stamps"]["output_object"])
+    n_rovers = int(config["crlink"]["n_rovers"])
+    result_folder = str(config["stamps"].get("result_folder", ""))
 
     #########################################################
     # Running phases

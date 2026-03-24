@@ -1351,5 +1351,6 @@ class TomoSARControl:
 
 if __name__ == "__main__":
     with open(os.path.join(project_path, "in.json"), "r") as f:
-        project_name = json.load(f)["PROJECT_NAME"]
+        _cfg = json.load(f)
+        project_name = _cfg.get('project', {}).get('name') or _cfg.get('PROJECT_NAME', 'default')
     TomoSARControl(project_name=project_name).run()

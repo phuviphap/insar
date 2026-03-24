@@ -40,6 +40,62 @@ from config.parser import ConfigParser
 from modules.python.prestamps.ps_parms import Parms
 
 
+def _flatten_in_json(cfg):
+    """Convert nested in.json structure to flat dict for backward compatibility."""
+    if not any(k in cfg for k in ('project', 'search', 'snap', 'stamps', 'tomo', 'vsar', 'crlink')):
+        return cfg  # Already flat (old format)
+    flat = {}
+    proj = cfg.get('project', {})
+    flat['PROJECT_NAME'] = proj.get('name', 'default')
+    flat['ITYPE'] = proj.get('itype', 1)
+    flat['ENGINE'] = proj.get('engine', 'PYTHON')
+    search = cfg.get('search', {})
+    flat['TOKEN'] = search.get('token', '')
+    flat['BBOX'] = search.get('bbox', [])
+    flat['DIRECTION'] = search.get('direction', '')
+    flat['FRAME'] = search.get('frame')
+    flat['MAX_DATE'] = search.get('max_date', 4)
+    flat['DOWNLOAD_RANGE'] = search.get('download_range', [])
+    flat['imagery_root'] = search.get('imagery_root', '')
+    snap = cfg.get('snap', {})
+    flat['IW1'] = snap.get('subswath', 'IW1')
+    flat['MASTER'] = snap.get('master')
+    flat['MAX_PERP'] = snap.get('max_perp', 150)
+    flat['MSIZE'] = snap.get('ministack_size', 5)
+    flat['REEST'] = snap.get('reestimate', 1)
+    flat['RENEW'] = snap.get('renew', 0)
+    flat['PROCESS_RANGE'] = snap.get('process_range', [None, None])
+    stamps = cfg.get('stamps', {})
+    flat['STAMPS'] = stamps.get('mode', 'NORMAL')
+    flat['OOBJ'] = stamps.get('output_object', 'normal')
+    flat['DA'] = stamps.get('da_threshold', 0.4)
+    flat['MASK'] = stamps.get('mask', '')
+    flat['FORCED_POINTS'] = stamps.get('forced_points', '')
+    flat['TILE_OVERLAP_RATE'] = stamps.get('tile_overlap_rate', 0.2)
+    flat['RESULT_FOLDER'] = stamps.get('result_folder', '')
+    for k, v in stamps.get('ps_parms', {}).items():
+        flat[k] = v
+    tomo = cfg.get('tomo', {})
+    flat['TOMO_TYPE'] = tomo.get('type', 0)
+    flat['UNIFIED'] = tomo.get('unified', 0)
+    flat['tomo_phase_linking_method'] = tomo.get('phase_linking_method', 'pta')
+    flat['tomo_shp_test'] = tomo.get('shp_test', 'ad')
+    vsar = cfg.get('vsar', {})
+    flat['VSAR_ENABLED'] = vsar.get('enabled', False)
+    flat['vsar_phase_linking_method'] = vsar.get('phase_linking_method', 'emi')
+    flat['vsar_shp_test'] = vsar.get('shp_test', 'bws')
+    flat['vsar_calwin'] = vsar.get('calwin', [15, 15])
+    flat['vsar_alpha'] = vsar.get('alpha', 0.05)
+    flat['vsar_bronum_min'] = vsar.get('bronum_min', 5)
+    flat['vsar_coh_min'] = vsar.get('coh_min', 0.4)
+    flat['vsar_tile_size'] = vsar.get('tile_size', 512)
+    flat['vsar_reference_idx'] = vsar.get('reference_idx', 0)
+    flat['vsar_exclude_ps'] = vsar.get('exclude_ps', True)
+    crlink = cfg.get('crlink', {})
+    flat['NROVERS'] = crlink.get('n_rovers', 2)
+    return flat
+
+
 def _clap_strip_worker(args):
     """Top-level picklable worker: run _clap_filt_batch_cpu on one horizontal strip.
 
@@ -4236,7 +4292,7 @@ class StaMPSStep:
             options['prefilt_win'] = 32
         in_json_path = os.path.join(project_path, 'in.json')
         with open(in_json_path, 'r') as f:
-            in_json = json.load(f)
+            in_json = _flatten_in_json(json.load(f))
         options['goldfilt_flag'] = 'y' if in_json['goldfilt_flag'] else 'n'
         if options['goldfilt_flag'] == 'y':
             options['lowfilt_flag'] = 'y'
@@ -9215,8 +9271,8 @@ def run_normal(project_name=None):
     # Read in.json for parameters
     in_json_path = os.path.join(project_path, 'in.json')
     with open(in_json_path, "r") as f:
-        in_json = json.load(f)
-    
+        in_json = _flatten_in_json(json.load(f))
+
     # Determine project_name from config if not provided
     if project_name is None:
         default_project_name = in_json.get('PROJECT_NAME', 'default')

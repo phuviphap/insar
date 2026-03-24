@@ -1,14 +1,15 @@
 {
-    "mamanger_run": true,
+    "manager_run": {
+      "initialize_run": true,
+      "download_run": false,
+      "split_run": false,
+      "master_select_run": false,
+      "coreg_ifg_run": false,
+      "tiling_run": false,
+      "export_data": false,
+      "prep_run": false
+    },
     "stamps_run": true,
-    "crlink_run": true,
-    "initialize_run": true,
-    "download_run": true,
-    "master_select_run": true,
-    "master_split_run": true,
-    "slave_split_run": true,
-    "coreg_ifg_run": true,
-    "tiling_run": true,
-    "stamps_export_run": true,
-    "stamps_prep_run": true
-} 
+    "crlink_run": false
+  }
+  

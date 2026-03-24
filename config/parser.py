@@ -113,21 +113,24 @@ class ConfigParser:
         stamps_flag_from_json = None
         imagery_root_from_json = None
         download_range_from_json = None
+        in_config = {}
 
         if os.path.exists(in_json_path):
             try:
                 with open(in_json_path, 'r') as f:
                     in_config = json.load(f)
                     # Get BBOX from in.json if available and valid
-                    if 'BBOX' in in_config and in_config['BBOX']:
-                        bbox_val = in_config['BBOX']
+                    bbox_val = in_config.get('search', {}).get('bbox') or in_config.get('BBOX')
+                    if bbox_val:
                         if isinstance(bbox_val, list) and len(bbox_val) == 4:
                             if all(x is not None for x in bbox_val):
                                 bbox_from_json = bbox_val
 
                     # Get FRAME from in.json if available
-                    if 'FRAME' in in_config and in_config['FRAME'] is not None:
-                        frame_val = in_config['FRAME']
+                    frame_val = in_config.get('search', {}).get('frame')
+                    if frame_val is None:
+                        frame_val = in_config.get('FRAME')
+                    if frame_val is not None:
                         # FRAME can be a single number or list [desc_frame, asc_frame]
                         if isinstance(frame_val, list) and len(frame_val) >= 2:
                             # Extract frame based on project direction
@@ -143,26 +146,28 @@ class ConfigParser:
                             frame_from_json = frame_val
 
                     # Get MASK and FORCED_POINTS
-                    mask_from_json = in_config.get('MASK')
-                    forced_points_from_json = in_config.get('FORCED_POINTS')
+                    stamps_cfg = in_config.get('stamps', {})
+                    mask_from_json = stamps_cfg.get('mask') if stamps_cfg.get('mask') is not None else in_config.get('MASK')
+                    forced_points_from_json = stamps_cfg.get('forced_points') if stamps_cfg.get('forced_points') is not None else in_config.get('FORCED_POINTS')
 
                     # Override phase linking method if specified in in.json
-                    phase_linking_from_json = in_config.get('tomo_phase_linking_method')
-                    shp_test_from_json = in_config.get('tomo_shp_test')
+                    tomo_cfg = in_config.get('tomo', {})
+                    phase_linking_from_json = tomo_cfg.get('phase_linking_method') or in_config.get('tomo_phase_linking_method')
+                    shp_test_from_json = tomo_cfg.get('shp_test') or in_config.get('tomo_shp_test')
 
                     # Get STAMPS flag to filter result folders by processing type
-                    stamps_flag_from_json = in_config.get('STAMPS')
+                    stamps_flag_from_json = stamps_cfg.get('mode') or in_config.get('STAMPS')
 
                     # Get DOWNLOAD_RANGE
-                    if 'DOWNLOAD_RANGE' in in_config and in_config['DOWNLOAD_RANGE']:
-                        dr = in_config['DOWNLOAD_RANGE']
-                        if isinstance(dr, list) and len(dr) >= 2:
-                            download_range_from_json = dr
+                    search_cfg = in_config.get('search', {})
+                    dr = search_cfg.get('download_range') or in_config.get('DOWNLOAD_RANGE')
+                    if dr and isinstance(dr, list) and len(dr) >= 2:
+                        download_range_from_json = dr
 
                     # Get optional imagery_root (base archive path) from in.json
-                    # Support both top-level 'imagery_root' and nested 'imagery.root_folder'
                     imagery_root_from_json = (
-                        in_config.get('imagery_root')
+                        search_cfg.get('imagery_root')
+                        or in_config.get('imagery_root')
                         or in_config.get('imagery', {}).get('root_folder')
                     )
             except (FileNotFoundError, json.JSONDecodeError, KeyError):
@@ -287,17 +292,18 @@ class ConfigParser:
                 'psds_optimization', {})['shp_test'] = shp_test_from_json
 
         # VSAR hybrid PS+DS configuration
+        _vsar = in_config.get('vsar', {})
         vsar_cfg = {
-            'enabled': in_config.get('VSAR_ENABLED', False),
-            'phase_linking_method': in_config.get('vsar_phase_linking_method', 'emi'),
-            'shp_test': in_config.get('vsar_shp_test', 'bws'),
-            'calwin': in_config.get('vsar_calwin', [15, 15]),
-            'alpha': in_config.get('vsar_alpha', 0.05),
-            'bronum_min': in_config.get('vsar_bronum_min', 5),
-            'coh_min': in_config.get('vsar_coh_min', 0.4),
-            'tile_size': in_config.get('vsar_tile_size', 512),
-            'reference_idx': in_config.get('vsar_reference_idx', 0),
-            'exclude_ps': in_config.get('vsar_exclude_ps', True),
+            'enabled': _vsar.get('enabled', in_config.get('VSAR_ENABLED', False)),
+            'phase_linking_method': _vsar.get('phase_linking_method') or in_config.get('vsar_phase_linking_method', 'emi'),
+            'shp_test': _vsar.get('shp_test') or in_config.get('vsar_shp_test', 'bws'),
+            'calwin': _vsar.get('calwin') or in_config.get('vsar_calwin', [15, 15]),
+            'alpha': _vsar['alpha'] if 'alpha' in _vsar else in_config.get('vsar_alpha', 0.05),
+            'bronum_min': _vsar['bronum_min'] if 'bronum_min' in _vsar else in_config.get('vsar_bronum_min', 5),
+            'coh_min': _vsar['coh_min'] if 'coh_min' in _vsar else in_config.get('vsar_coh_min', 0.4),
+            'tile_size': _vsar.get('tile_size') or in_config.get('vsar_tile_size', 512),
+            'reference_idx': _vsar['reference_idx'] if 'reference_idx' in _vsar else in_config.get('vsar_reference_idx', 0),
+            'exclude_ps': _vsar['exclude_ps'] if 'exclude_ps' in _vsar else in_config.get('vsar_exclude_ps', True),
         }
         config.setdefault('processing_parameters', {})['vsar'] = vsar_cfg
 
@@ -679,18 +685,19 @@ class Initialize:
             try:
                 with open(in_json_path, 'r') as f:
                     in_config = json.load(f)
-                    if 'BBOX' in in_config and in_config['BBOX']:
-                        self.bbox = in_config['BBOX']
+                    bbox_val = in_config.get('search', {}).get('bbox') or in_config.get('BBOX')
+                    if bbox_val:
+                        self.bbox = bbox_val
             except (FileNotFoundError, json.JSONDecodeError, KeyError):
                 pass  # Use provided bbox or default
-        
+
         # Load FRAME from in.json if not provided
         if self.frame is None and os.path.exists(in_json_path):
             try:
                 with open(in_json_path, 'r') as f:
                     in_config = json.load(f)
-                    if 'FRAME' in in_config:
-                        frame_value = in_config['FRAME']
+                    frame_value = in_config.get('search', {}).get('frame') or in_config.get('FRAME')
+                    if frame_value is not None:
                         # FRAME can be a single number or list [desc_frame, asc_frame]
                         if isinstance(frame_value, list) and len(frame_value) >= 2:
                             # First number is for descending, second for ascending
@@ -751,10 +758,10 @@ class Initialize:
             try:
                 with open(in_json_path, 'r') as f:
                     in_config = json.load(f)
-                    imagery_root = in_config.get('imagery', {}).get('root_folder') or in_config.get('imagery_root')
+                    imagery_root = in_config.get('search', {}).get('imagery_root') or in_config.get('imagery_root') or in_config.get('imagery', {}).get('root_folder')
                     if imagery_root:
                         idb = ImageryDB(imagery_root, project_name=self.project_name if is_base_project else self.project_name.rsplit('_', 1)[0])
-                        dr = in_config.get('DOWNLOAD_RANGE', [None, None])
+                        dr = in_config.get('search', {}).get('download_range') or in_config.get('DOWNLOAD_RANGE', [None, None])
                         products = idb.list_ready_products(start_date=dr[0], end_date=dr[1])
                         for p in products:
                             db_directions.add(p['direction'].upper())

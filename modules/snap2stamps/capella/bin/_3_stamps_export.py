@@ -30,7 +30,7 @@ class StaMPSExporter:
 
         with open(os.path.join(project_path, "in.json"), "r") as definition:
             defi = json.load(definition)
-            self.IW = defi["IW1"]  
+            self.IW = defi.get('snap', {}).get('subswath') or defi.get("IW1")  
             
         # Remove old runs with provided to_remove
         if to_remove:
