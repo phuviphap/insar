@@ -100,27 +100,33 @@ def run():
     with open(in_json_path, "r") as f:
         in_config = json.load(f)
 
-    bbox = in_config.get("BBOX")
-    direction = in_config.get("DIRECTION") or None
-    frame = in_config.get("FRAME")
-    sub_swath = in_config.get("IW1")
-    max_date = in_config.get("MAX_DATE")
-    download_range = in_config.get("DOWNLOAD_RANGE", [None, None])
-    reest_flag = in_config.get("REEST", 1)
-    identity_master = in_config.get("MASTER")
+    search = in_config.get("search", {})
+    snap = in_config.get("snap", {})
+    stamps = in_config.get("stamps", {})
+    tomo = in_config.get("tomo", {})
+    project = in_config.get("project", {})
+
+    bbox = search.get("bbox") or in_config.get("BBOX")
+    direction = search.get("direction") or in_config.get("DIRECTION") or None
+    frame = search.get("frame") or in_config.get("FRAME")
+    sub_swath = snap.get("subswath") or in_config.get("IW1")
+    max_date = search.get("max_date") or in_config.get("MAX_DATE")
+    download_range = search.get("download_range") or in_config.get("DOWNLOAD_RANGE") or [None, None]
+    reest_flag = snap.get("reestimate") if snap.get("reestimate") is not None else in_config.get("REEST", 1)
+    identity_master = snap.get("master") or in_config.get("MASTER")
     if isinstance(identity_master, str) and not identity_master:
         identity_master = None
-    max_perp = in_config.get("MAX_PERP", 150.0)
-    da_threshold = in_config.get("DA", 0.4)
-    result_folder = in_config.get("RESULT_FOLDER", "")
-    renew_flag = in_config.get("RENEW", 1)
-    process_range = in_config.get("PROCESS_RANGE", [None, None])
-    stamps_flag = in_config.get("STAMPS", "NORMAL")
-    ptype = in_config.get("TOMO_TYPE")
-    stack_size = in_config.get("MSIZE", 5)
-    uni = in_config.get("UNIFIED", 0)
-    project_name = in_config.get("PROJECT_NAME", "default")
-    itype = in_config.get("ITYPE", 1)
+    max_perp = snap.get("max_perp") or in_config.get("MAX_PERP") or 150.0
+    da_threshold = stamps.get("da_threshold") or in_config.get("DA") or 0.4
+    result_folder = stamps.get("result_folder") or in_config.get("RESULT_FOLDER") or ""
+    renew_flag = snap.get("renew") if snap.get("renew") is not None else in_config.get("RENEW", 1)
+    process_range = snap.get("process_range") or in_config.get("PROCESS_RANGE") or [None, None]
+    stamps_flag = stamps.get("mode") or in_config.get("STAMPS") or "NORMAL"
+    ptype = tomo.get("type") if tomo.get("type") is not None else in_config.get("TOMO_TYPE")
+    stack_size = snap.get("ministack_size") or in_config.get("MSIZE") or 5
+    uni = tomo.get("unified") if tomo.get("unified") is not None else in_config.get("UNIFIED", 0)
+    project_name = project.get("name") or in_config.get("PROJECT_NAME") or "default"
+    itype = project.get("itype") if project.get("itype") is not None else in_config.get("ITYPE", 1)
 
     manager = SNAP2STAMPSManager(
         bbox, direction, frame, sub_swath, download_range, max_date,
