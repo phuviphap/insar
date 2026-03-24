@@ -64,6 +64,7 @@ class Download:
         self.download_status = {}  # Track download status for each file
         
         self.print_lock = threading.Lock()  # Ensure thread-safe printing
+        self.download_semaphore = threading.Semaphore(4)  # Limit to 4 concurrent downloads
         
         # Get base data folder path
         data_folder = self.config["project_definition"]["data_folder"]
@@ -472,6 +473,23 @@ class Download:
         else:
             self.logger.info(message)
 
+    def _copy_to_imagery_root(self, local_path: str, file_name: str, direction: str, date_str: str):
+        """Copy a downloaded file from local data folder to imagery_root canonical path."""
+        if not self.idb:
+            return
+        try:
+            imagery_paths = self.idb.build_paths(self.project_name, direction, self.frame, None, date_str)
+            dest_dir = imagery_paths['base_dir']
+            dest_path = os.path.join(dest_dir, file_name)
+            if os.path.exists(dest_path) and os.path.getsize(dest_path) == os.path.getsize(local_path):
+                return  # already there
+            os.makedirs(dest_dir, exist_ok=True)
+            self._log_status(f"Copying {file_name} to imagery_root: {dest_dir}")
+            shutil.copy2(local_path, dest_path)
+            self._log_status(f"Copied {file_name} to imagery_root successfully")
+        except Exception as e:
+            self._log_status(f"Warning: Could not copy {file_name} to imagery_root: {e}")
+
     def _download_products(self, product_results):
         """Download products to direction-specific slaves folders (master selection handled later by _2_master_sel.py)."""
         if not product_results:
@@ -490,21 +508,36 @@ class Download:
                 # Try to infer from fileID or use default
                 product_direction = "DESCENDING"  # Default fallback
             
-            # Determine download folder: imagery_root canonical path or data/slaves fallback
-            slave_folder = self._get_download_folder(product_direction, date_str)
+            # Always download to local data/slaves folder first
+            _, slaves_dir = self._get_direction_folders(product_direction)
+            slave_folder = os.path.join(slaves_dir, date_str)
             os.makedirs(slave_folder, exist_ok=True)
-            
+
+            # If imagery_root is configured, also check if file already exists there
+            if self.idb:
+                try:
+                    imagery_paths = self.idb.build_paths(self.project_name, product_direction, self.frame, None, date_str)
+                    imagery_file_path = os.path.join(imagery_paths['base_dir'], file_name)
+                    expected_size = self._get_expected_size(file_id)
+                    if os.path.exists(imagery_file_path) and expected_size and os.path.getsize(imagery_file_path) == expected_size:
+                        self._log_status(f"Product {file_name} already exists in imagery_root. Skipping...")
+                        successful_downloads.append(file_name)
+                        continue
+                except Exception:
+                    pass
+
             file_path = os.path.join(slave_folder, file_name)
             temp_file_path = file_path + ".tmp"
             expected_size = self._get_expected_size(file_id)
-            
-            # Check if already exists and verify it's complete
+
+            # Check if already exists locally and verify it's complete
             if os.path.exists(file_path) and expected_size:
                 # Verify file is complete and valid
                 is_complete, verification_msg = self._verify_download_completeness(file_path, expected_size)
                 if is_complete:
                     self._log_status(f"Product {file_name} already exists and is complete ({verification_msg})")
                     successful_downloads.append(file_name)
+                    self._copy_to_imagery_root(file_path, file_name, product_direction, date_str)
                     continue
                 else:
                     # File exists but is incomplete or corrupted
@@ -540,6 +573,7 @@ class Download:
                         if is_complete:
                             successful_downloads.append(file_name)
                             self._log_status(f"Product {file_name} verified complete after rename ({verification_msg})")
+                            self._copy_to_imagery_root(file_path, file_name, product_direction, date_str)
                             continue
                         else:
                             self._log_status(f"Product {file_name} renamed but verification failed ({verification_msg}). Re-downloading...")
@@ -549,10 +583,11 @@ class Download:
                 else:
                     # .tmp file exists but incomplete, resume from it
                     self._log_status(f"Found incomplete .tmp file for {file_name} ({tmp_size}/{expected_size} bytes). Resuming download...")
-            
-            # Resume or start download (handles both .tmp and incomplete .zip files)
-            downloaded_file = self._resume_download(result, slave_folder)
-            
+
+            # Resume or start download — acquire semaphore to limit 4 concurrent downloads
+            with self.download_semaphore:
+                downloaded_file = self._resume_download(result, slave_folder)
+
             # Verify the download actually completed successfully
             if downloaded_file:
                 # Double-check the file is complete after download
@@ -562,6 +597,7 @@ class Download:
                     if is_complete:
                         successful_downloads.append(downloaded_file)
                         self._log_status(f"Verified: {downloaded_file} is complete ({verification_msg})")
+                        self._copy_to_imagery_root(final_file_path, downloaded_file, product_direction, date_str)
                     else:
                         self._log_status(f"Warning: {downloaded_file} download completed but verification failed ({verification_msg})")
                 else:
@@ -675,7 +711,7 @@ class Download:
                     target_path = temp_file_path
                 with open(target_path, mode) as file:
                     downloaded = current_size
-                    for chunk in response.iter_content(chunk_size=8192):
+                    for chunk in response.iter_content(chunk_size=1048576):
                         if chunk:
                             file.write(chunk)
                             downloaded += len(chunk)
