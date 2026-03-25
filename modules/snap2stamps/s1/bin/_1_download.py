@@ -1222,9 +1222,21 @@ class Download:
                         if date_str not in expected_products[direction]:
                             expected_products[direction][date_str] = file_id
         
+        # Apply max_date: keep only the first N dates per (month, direction)
+        for direction in list(expected_products.keys()):
+            month_counts = {}  # {YYYYMM: count}
+            filtered = {}
+            for date_str in sorted(expected_products[direction].keys()):
+                month_key = date_str[:6]
+                count = month_counts.get(month_key, 0)
+                if count < self.max_date:
+                    filtered[date_str] = expected_products[direction][date_str]
+                    month_counts[month_key] = count + 1
+            expected_products[direction] = filtered
+
         # Check each direction folder for missing products
         missing_products = []  # List of (direction, date, file_id) tuples
-        
+
         # Only check directions we're interested in
         for direction in directions_to_check:
             if direction not in folders_to_check:
