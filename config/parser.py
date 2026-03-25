@@ -23,8 +23,14 @@ class ConfigParser:
         abs_path = os.path.abspath(config_path)
         if (os.path.basename(abs_path) == 'config.json'
                 and os.path.basename(os.path.dirname(abs_path)) == 'config'):
-            root_config = os.path.join(os.path.dirname(os.path.dirname(abs_path)), 'config.json')
+            root_dir = os.path.dirname(os.path.dirname(abs_path))
+            root_config = os.path.join(root_dir, 'config.json')
             if os.path.exists(root_config):
+                abs_path = root_config
+            elif not os.path.exists(abs_path) and not readonly:
+                # Neither root nor config/ version exists — create at root level (same as in.json/control.json)
+                with open(root_config, 'w') as fw:
+                    fw.write('{}')
                 abs_path = root_config
         self.config_path = abs_path.replace('\\', '/')
         self.readonly = readonly

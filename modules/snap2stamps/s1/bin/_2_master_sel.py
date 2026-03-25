@@ -404,33 +404,47 @@ class MasterSelect:
         return None
 
     def _has_s1_data(self):
-        """Check if slaves folder contains Sentinel-1 .dim products."""
+        """Check if slaves folder or imagery_root contains Sentinel-1 .dim products."""
         slaves_root = self.config["project_definition"]["slaves_folder"]
-        if not os.path.exists(slaves_root):
-            return False
-        for dirpath, _, filenames in os.walk(slaves_root):
-            for fname in filenames:
-                if fname.lower().endswith('.dim'):
-                    dim_path = os.path.join(dirpath, fname)
+        if os.path.exists(slaves_root):
+            for dirpath, _, filenames in os.walk(slaves_root):
+                for fname in filenames:
+                    if fname.lower().endswith('.dim'):
+                        dim_path = os.path.join(dirpath, fname)
+                        try:
+                            tree = ET.parse(dim_path)
+                            root = tree.getroot()
+                            sensor_elem = root.find(".//MDATTR[@name='sensor']")
+                            has_s1_sensor = sensor_elem is not None and ('S1' in sensor_elem.text or 'Sentinel-1' in sensor_elem.text)
+                            orbit_vectors = root.find(".//MDElem[@name='Orbit_State_Vectors']")
+                            has_orbit_vectors = orbit_vectors is not None
+                            orbit_list = root.find(".//MDElem[@name='orbitList']")
+                            has_orbit_list = orbit_list is not None
+                            if has_s1_sensor or has_orbit_vectors or has_orbit_list:
+                                return True
+                        except:
+                            continue
+
+        # Also check imagery_root if configured
+        imagery_root_dates = self.get_dates_from_imagery_root(self.config)
+        if imagery_root_dates:
+            for date in imagery_root_dates[:3]:  # Sample first 3 dates
+                dim = self._find_dim_in_root_folder(date)
+                if dim:
                     try:
-                        tree = ET.parse(dim_path)
+                        tree = ET.parse(dim)
                         root = tree.getroot()
-                        # Check for S1 sensor type
                         sensor_elem = root.find(".//MDATTR[@name='sensor']")
                         has_s1_sensor = sensor_elem is not None and ('S1' in sensor_elem.text or 'Sentinel-1' in sensor_elem.text)
-                        
-                        # Check for Orbit_State_Vectors section (main indicator)
                         orbit_vectors = root.find(".//MDElem[@name='Orbit_State_Vectors']")
                         has_orbit_vectors = orbit_vectors is not None
-                        
-                        # Check for orbitList section (alternative format)
                         orbit_list = root.find(".//MDElem[@name='orbitList']")
                         has_orbit_list = orbit_list is not None
-                        
                         if has_s1_sensor or has_orbit_vectors or has_orbit_list:
                             return True
                     except:
                         continue
+
         return False
 
     def _read_bperp_from_dim(self, dim_file, master_dim_file=None):
