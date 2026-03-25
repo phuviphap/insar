@@ -1055,7 +1055,6 @@ class MasterSelect:
                     imagery_root = imagery_root.strip() if imagery_root else ''
                 except Exception:
                     pass
-        print(f"[DEBUG imagery_root] root_folder='{imagery_root}'")
         if not imagery_root:
             return []
         project_name = config.get('project_name', self.project_name)
@@ -1063,14 +1062,12 @@ class MasterSelect:
                      if project_name.endswith(('_DESC', '_ASC'))
                      else project_name)
         proj_dir = os.path.join(imagery_root, base_proj)
-        print(f"[DEBUG imagery_root] proj_dir='{proj_dir}' exists={os.path.exists(proj_dir)}")
         if not os.path.exists(proj_dir):
             return []
         dates = set()
         for dirpath, _, filenames in os.walk(proj_dir):
             dim_files = [f for f in filenames if f.endswith('.dim')]
             if dim_files:
-                print(f"[DEBUG imagery_root] found .dim in '{dirpath}': {dim_files[:2]}")
                 folder_name = os.path.basename(dirpath)
                 if len(folder_name) == 8 and folder_name.isdigit():
                     dates.add(folder_name)
@@ -1078,7 +1075,6 @@ class MasterSelect:
                     parent = os.path.basename(os.path.dirname(dirpath))
                     if len(parent) == 8 and parent.isdigit():
                         dates.add(parent)
-        print(f"[DEBUG imagery_root] dates found: {sorted(dates)}")
         return sorted(dates)
 
     def _find_dim_in_root_folder(self, date):
