@@ -544,6 +544,32 @@ class Download:
         except Exception as e:
             self._log_status(f"Warning: Could not copy {file_name} to imagery_root: {e}")
 
+    def _copy_split_output_to_imagery_root(self, direction: str, date_str: str):
+        """Copy split output (.dim file + .data directory) to imagery_root after splitting."""
+        if not self.idb:
+            return
+        try:
+            _, slaves_dir = self._get_direction_folders(direction)
+            date_folder = os.path.join(slaves_dir, date_str)
+            if not os.path.exists(date_folder):
+                return
+            imagery_paths = self.idb.build_paths(self.project_name, direction, self.frame, None, date_str)
+            dest_dir = imagery_paths['base_dir']
+            os.makedirs(dest_dir, exist_ok=True)
+            for item in os.listdir(date_folder):
+                src = os.path.join(date_folder, item)
+                dst = os.path.join(dest_dir, item)
+                if item.endswith('.dim') and os.path.isfile(src):
+                    if not os.path.exists(dst):
+                        self._log_status(f"Copying {item} to imagery_root: {dest_dir}")
+                        shutil.copy2(src, dst)
+                elif item.endswith('.data') and os.path.isdir(src):
+                    if not os.path.exists(dst):
+                        self._log_status(f"Copying {item}/ to imagery_root: {dest_dir}")
+                        shutil.copytree(src, dst)
+        except Exception as e:
+            self._log_status(f"Warning: Could not copy split output to imagery_root for {direction} {date_str}: {e}")
+
     def _download_products(self, product_results):
         """Download products to direction-specific slaves folders (master selection handled later by _2_master_sel.py)."""
         if not product_results:
@@ -1477,28 +1503,50 @@ class Download:
                         seen_fids.add(fid)
                         unique_results.append(r)
 
-                # Phase 2: Download 4 at a time with per-file progress tracking
-                print(f"-> Downloading {len(unique_results)} product(s) (4 at a time)...")
+                # Phase 2: Download 4 at a time with byte-based progress tracking
+                total_redownload_bytes = sum(
+                    self._get_expected_size(r.properties.get('fileID', '')) or 0
+                    for r in unique_results
+                )
+                print(f"-> Downloading {len(unique_results)} product(s) ({total_redownload_bytes / 1024**3:.1f} GB, 4 at a time)...")
                 redownload_ok = 0
                 redownload_fail = 0
                 redownload_lock = threading.Lock()
+
+                # Prepare progress-bar state so _resume_download updates bytes correctly
+                self.search_result = unique_results
+                self.download_status = {
+                    r.properties['fileID'].split('-')[0] + '.zip': 'Pending'
+                    for r in unique_results
+                }
+                self.downloaded_bytes = 0
 
                 def _redownload_one(r):
                     fid = str(r.properties['fileID'])
                     d_str = fid[17:25]
                     r_dir = r.properties.get('flightDirection', direction).upper()
-                    # Always download to local data/slaves folder first, then copy to imagery_root
                     _, slaves_dir = self._get_direction_folders(r_dir)
                     target_folder = os.path.join(slaves_dir, d_str)
                     os.makedirs(target_folder, exist_ok=True)
                     file_name = self._resume_download(r, target_folder)
                     if file_name:
-                        local_path = os.path.join(target_folder, file_name)
-                        self._copy_to_imagery_root(local_path, file_name, r_dir, d_str)
+                        # Split first (.zip → .dim/.data, deletes local .zip)
+                        with self.split_lock:
+                            self.split_counter += 1
+                            if self.split_counter % 4 == 0:
+                                self._run_interim_splitting()
+                        # Then copy split output (.dim/.data) to imagery_root if configured
+                        if self.imagery_root:
+                            self._copy_split_output_to_imagery_root(r_dir, d_str)
                     return file_name, d_str
 
-                with tqdm(total=len(unique_results), unit='file',
-                          desc="Re-downloading", position=0, leave=True) as redownload_bar:
+                with tqdm(total=total_redownload_bytes or len(unique_results),
+                          unit='B' if total_redownload_bytes else 'file',
+                          unit_scale=bool(total_redownload_bytes),
+                          unit_divisor=1024,
+                          desc=f"Re-downloading {direction}",
+                          position=0, leave=True) as redownload_bar:
+                    self.progress_bar = redownload_bar
                     with concurrent.futures.ThreadPoolExecutor(max_workers=4) as executor:
                         future_to_r = {executor.submit(_redownload_one, r): r for r in unique_results}
                         for future in concurrent.futures.as_completed(future_to_r):
@@ -1509,15 +1557,14 @@ class Download:
                                         redownload_ok += 1
                                     else:
                                         redownload_fail += 1
-                                        print(f"-> FAIL: {d_str}")
+                                        print(f"\n-> FAIL: {d_str}")
                                     redownload_bar.set_postfix(ok=redownload_ok, fail=redownload_fail)
-                                    redownload_bar.update(1)
                             except Exception as e:
                                 with redownload_lock:
                                     redownload_fail += 1
                                     redownload_bar.set_postfix(ok=redownload_ok, fail=redownload_fail)
-                                    redownload_bar.update(1)
-                                print(f"-> Error during re-download: {str(e)}")
+                                print(f"\n-> Error during re-download: {str(e)}")
+                self.progress_bar = None
 
                 print(f"-> Re-download summary for {direction}: {redownload_ok} OK, {redownload_fail} failed")
             
