@@ -603,6 +603,11 @@ class StaMPSStep:
 
         # ── Filter 1: lonlat NaN (boolean indexing — no array copy overhead) ──
         valid_ll = ~np.isnan(lonlat).any(axis=1)
+        # Keep forced (points.csv) candidates with valid coordinates for downstream GIS
+        if forced_tag.shape[0] == valid_ll.shape[0]:
+            valid_ll = valid_ll | (
+                (forced_tag.flatten() == 1) & np.isfinite(lonlat).all(axis=1)
+            )
         if not valid_ll.all():
             lonlat     = lonlat[valid_ll]
             ij         = ij[valid_ll]
@@ -648,6 +653,8 @@ class StaMPSStep:
 
         # ── Filter 2: combined (ph NaN + lon==0) in a single boolean pass ─────
         valid_final = ~np.isnan(ph).any(axis=1) & (lonlat[:, 0] != 0)
+        if forced_tag.shape[0] == valid_final.shape[0]:
+            valid_final = valid_final | (forced_tag.flatten() == 1)
         if not valid_final.all():
             ph         = ph[valid_final]
             lonlat     = lonlat[valid_final]
@@ -2786,6 +2793,12 @@ class StaMPSStep:
 
         if n_ps < 4:
             print(f"      -> Warning: Only {n_ps} PS. Skipping weeding (need at least 4 points for triangulation).")
+            _nf = int(np.sum(forced_tag2.flatten() == 1))
+            if _nf > 0:
+                print(
+                    f"      [DEBUG] step4 forced_tag: {_nf}/{_nf} survived (weeding skipped, n_ps={n_ps}; "
+                    f"patch {self.patch_dir})"
+                )
             # Save minimal ps_weed.mat to allow Step 5+ to run
             save_dict = {
                 'ph_patch2': ph_patch2, 'ph_res2': ph_res2, 'coh_ps2': coh_ps2,
@@ -3013,6 +3026,22 @@ class StaMPSStep:
             n_ps = np.sum(ix_weed)
             print(f"      -> {n_ps} PS kept after dropping noisy pixels (protected points exempt)")
 
+        n_forced_in = int(np.sum(forced_tag2.flatten() == 1))
+        if n_forced_in > 0:
+            n_forced_kept = int(np.sum(forced_tag2[ix_weed.flatten()].flatten() == 1))
+            _nps = int(np.sum(ix_weed))
+            if n_forced_kept < n_forced_in:
+                print(
+                    f"      [DEBUG] step4 forced_tag: {n_forced_kept}/{n_forced_in} survived after weeding "
+                    f"(patch {self.patch_dir}; n_ps={_nps}); "
+                    f"{n_forced_in - n_forced_kept} removed (adjacent / zero-elevation / noise)"
+                )
+            else:
+                print(
+                    f"      [DEBUG] step4 forced_tag: {n_forced_kept}/{n_forced_in} survived after weeding "
+                    f"(patch {self.patch_dir}; n_ps={_nps}) — all forced retained"
+                )
+
         if not os.path.exists(os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, 'no_ps_info.mat')):
             self.stamps_step_no_ps = np.zeros((5, 1))
         else:
@@ -3060,15 +3089,17 @@ class StaMPSStep:
         ij2 = ij2[ix_weed.flatten(), :]
         lonlat2 = lonlat2[ix_weed.flatten(), :]
         psname = f'{self.current_result}/{self.patch_dir}/step4/ps{self.psver+1}.mat'
+        forced_tag_weeded = forced_tag2[ix_weed.flatten()].reshape(-1, 1)
         save_dict = {
             'xy': xy2,
             'ij': ij2,
             'lonlat': lonlat2,
-            'n_ps': ph2.shape[0]
+            'n_ps': ph2.shape[0],
+            'forced_tag': forced_tag_weeded,
         }
-        # Add remaining keys from ps
+        # Add remaining keys from ps (forced_tag must match weeded n_ps)
         for key in ps.keys():
-            if key not in ['xy', 'ij', 'lonlat', 'n_ps']:
+            if key not in ('xy', 'ij', 'lonlat', 'n_ps', 'forced_tag'):
                 save_dict[key] = ps[key]
         sio.savemat(psname, save_dict)
         del ps
@@ -3243,11 +3274,22 @@ class StaMPSStep:
 
         n_patch = len(dirname)
         remove_ix = np.array([], dtype=np.bool_)
+        forced_merged = None
 
         for i in tqdm(range(n_patch), desc="      -> Processing patches"):    
             if not os.path.exists(f"{self.current_result}/{dirname[i]}"):
                 continue
             self.ps = sio.loadmat(f"{self.current_result}/{dirname[i]}/{psname}")
+            n_ps_patch = int(self.ps['n_ps'][0][0])
+            if 'forced_tag' in self.ps:
+                _ft = np.asarray(self.ps['forced_tag']).reshape(-1)
+                forced_ps = (
+                    _ft.astype(np.uint8)
+                    if _ft.size == n_ps_patch
+                    else np.zeros(n_ps_patch, dtype=np.uint8)
+                )
+            else:
+                forced_ps = np.zeros(n_ps_patch, dtype=np.uint8)
             n_ifg = self.ps['n_ifg'][0][0]
             if 'n_image' in self.ps:
                 n_image = self.ps['n_image'][0][0]
@@ -3262,6 +3304,7 @@ class StaMPSStep:
                 (self.ps['ij'][:, 2] >= patch_ij[0] - 1) &
                 (self.ps['ij'][:, 2] <= patch_ij[1] - 1)
             )
+            ix = ix | (forced_ps == 1)
             if np.sum(ix) == 0:
                 ix_no_ps = True
             else:
@@ -3302,6 +3345,7 @@ class StaMPSStep:
                     C_ps = pm['C_ps'].T[ix,:]
                 if 'coh_ps' in pm:
                     coh_ps = pm['coh_ps'].T[ix,:]
+                forced_merged = forced_ps[ix].reshape(-1, 1)
                 bp = sio.loadmat(f"{self.config['processing_parameters']['current_result']}/{dirname[i]}/{bpname}")
                 bperp_mat = bp['bperp_mat'][ix,:]
                 if os.path.exists(f"{self.config['processing_parameters']['current_result']}/{dirname[i]}/{laname}"):
@@ -3392,6 +3436,7 @@ class StaMPSStep:
 
                 ps_weight = 1.0 / sigsq_noise[ix]
                 ps_snr = 1.0 / (1.0 / coh_ps_all[ix]**2 - 1.0)
+                forced_in_sub = forced_ps[ix].astype(np.uint8)
 
                 # Grid filtering
                 l_ix = np.append(np.where(np.diff(g_ix))[0], len(g_ix))
@@ -3404,19 +3449,28 @@ class StaMPSStep:
                     weightsum = np.sum(weights)
                     weightsave[k] = weightsum
                     if weightsum < min_weight:
-                        ix[f_ix[k]:l_ix[k] + 1] = 0
+                        sl = slice(f_ix[k], l_ix[k] + 1)
+                        if not np.any(forced_in_sub[sl]):
+                            ix[sl] = 0
 
                 # Final filtering
-                g_ix = g_ix[ix > 0]
+                _nz = ix > 0
+                g_ix = g_ix[_nz]
                 if len(g_ix) == 0:
                     ix_no_ps = True  # All PS rejected due to low weight
 
                 l_ix = np.append(np.where(np.diff(g_ix))[0], len(g_ix) - 1)
                 f_ix = np.append([0], l_ix[:-1] + 1)
-                ps_weight = ps_weight[ix > 0]
-                ps_snr = ps_snr[ix > 0]
-                ix = ix[ix > 0]
+                ps_weight = ps_weight[_nz]
+                ps_snr = ps_snr[_nz]
+                forced_in_sub = forced_in_sub[_nz]
+                ix = ix[_nz]
                 n_ps_g = len(f_ix)
+
+                forced_merged = np.zeros((n_ps_g, 1), dtype=np.uint8)
+                for _kk in range(n_ps_g):
+                    _sl = slice(f_ix[_kk], l_ix[_kk] + 1)
+                    forced_merged[_kk, 0] = int(np.any(forced_in_sub[_sl]))
 
                 # Update coordinates
                 ij_g = np.zeros((n_ps_g, 2))
@@ -3601,8 +3655,12 @@ class StaMPSStep:
                         
         ps_new = self.ps
         n_ps_orig = ij.shape[0]
+        if forced_merged is None or int(forced_merged.shape[0]) != n_ps_orig:
+            forced_merged = np.zeros((n_ps_orig, 1), dtype=np.uint8)
+        forced_ft = np.asarray(forced_merged, dtype=np.uint8).reshape(-1)
         keep_ix = np.ones(n_ps_orig, dtype=np.bool_)
         keep_ix[remove_ix] = False
+        keep_ix |= (forced_ft == 1)
         lonlat_save = lonlat
         coh_ps_weed = coh_ps[keep_ix]
         lonlat = lonlat[keep_ix, :]
@@ -3613,13 +3671,16 @@ class StaMPSStep:
         dups_exist = np.any(group_sizes_ll > 1)
 
         if dups_exist:
+            forced_surv = forced_ft[keep_ix]
             # Vectorized: sort by (group ASC, coh DESC), keeper = first per group
             sort_order_ll = np.lexsort((-coh_ps_weed, group_labels_ll))
             ranks_ll = np.empty(len(sort_order_ll), dtype=np.int64)
             ranks_ll[sort_order_ll] = np.arange(len(sort_order_ll), dtype=np.int64)
 
             group_starts_ll = np.concatenate([[0], np.cumsum(group_sizes_ll[:-1])])
-            is_keeper_ll = ranks_ll == group_starts_ll[group_labels_ll]
+            is_keeper_ll = (ranks_ll == group_starts_ll[group_labels_ll]) | (
+                forced_surv.astype(bool)
+            )
 
             removed_global_ll = keep_ix_num[~is_keeper_ll]
             keep_ix[removed_global_ll] = False
@@ -3780,6 +3841,7 @@ class StaMPSStep:
         ps_new['ij'] = np.hstack([np.arange(0, self.n_ps).reshape(-1, 1), ij])
         ps_new['xy'] = xy[sort_ix, :]
         ps_new['lonlat'] = lonlat[sort_ix, :]
+        ps_new['forced_tag'] = forced_ft[sort_ix].reshape(-1, 1)
         ps_dict = {}
         for key, value in ps_new.items():
             ps_dict[key] = value

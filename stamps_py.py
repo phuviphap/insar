@@ -873,6 +873,12 @@ class StaMPSEXE:
         ph_mm = ts_data['ph_mm']
         ps2_data = sio.loadmat(os.path.join(self.config["processing_parameters"]["current_result"], "process", identity, 'step4/ps2.mat'))
         lonlat = ps2_data['lonlat']
+        n_pts = lonlat.shape[0]
+        forced_tag = np.zeros(n_pts, dtype=bool)
+        if 'forced_tag' in ps2_data:
+            _ft = np.asarray(ps2_data['forced_tag']).reshape(-1)
+            if _ft.size == n_pts:
+                forced_tag = _ft.astype(bool)
         ll0 = ps2_data['ll0']
         xy = ps2_data['xy']
         coh_ps = sio.loadmat(os.path.join(self.config["processing_parameters"]["current_result"], "process", identity, 'step4/pm2.mat'))['coh_ps'].flatten()
@@ -887,13 +893,14 @@ class StaMPSEXE:
         # Incidence angle ≈ look angle + 3 degrees
         inc = np.rad2deg(inc_rad)
         
-        # Filter data based on region of interest
+        # Filter data based on region of interest (always include forced / points.csv PS)
         if lon_rg and lat_rg:
             mask = (lonlat[:, 0] >= min(lon_rg)) & (lonlat[:, 0] <= max(lon_rg)) & \
                 (lonlat[:, 1] >= min(lat_rg)) & (lonlat[:, 1] <= max(lat_rg))
         else:
             mask = np.ones(lonlat.shape[0], dtype=bool)
-        
+        mask = mask | forced_tag
+
         xy = xy[mask]
         lonlat = lonlat[mask]
         lonlat_err = self.lonlat_err[mask]
@@ -903,6 +910,7 @@ class StaMPSEXE:
         ph_disp = ph_disp[mask]
         ph_mm = ph_mm[mask]
         inc = inc[mask]
+        forced_masked = forced_tag[mask].astype(np.uint8)
 
         if ortho is not None and ortho == 'ortho':
             lonlat = lonlat - lonlat_err
@@ -925,8 +933,8 @@ class StaMPSEXE:
         d_mm = d_mm0.tolist()
 
         # Create DataFrame
-        header = ['CODE', 'LON', 'LAT', 'HEIGHT', 'COHERENCE', 'VLOS', 'INC'] + days
-        data = list(zip(ids, lon, lat, hgt, coh, vlos, inc, *zip(*d_mm)))
+        header = ['CODE', 'LON', 'LAT', 'HEIGHT', 'COHERENCE', 'VLOS', 'INC', 'FORCED'] + days
+        data = list(zip(ids, lon, lat, hgt, coh, vlos, inc, forced_masked, *zip(*d_mm)))
         
         # Verify length match again just to be safe
         if len(header) != len(data[0]):
@@ -935,29 +943,32 @@ class StaMPSEXE:
              header = header[:len(data[0])]
              
         gis_data = pd.DataFrame(data, columns=header)
-        gis_data = gis_data[['CODE', 'LON', 'LAT', 'HEIGHT', 'COHERENCE', 'VLOS', 'INC'] + list(sorted(days, key=lambda x: int(x[1:])))]
+        gis_data = gis_data[['CODE', 'LON', 'LAT', 'HEIGHT', 'COHERENCE', 'VLOS', 'INC', 'FORCED'] + list(sorted(days, key=lambda x: int(x[1:])))]
         gis_data = gis_data.dropna(subset=["LON", "LAT"])
-        # Drop rows where all values from column 6 onwards are zero
-        cols_to_check = gis_data.columns[6:]  # Get columns from VLOS onwards
-        mask = ~(gis_data[cols_to_check] == 0).all(axis=1)  # Create mask where not all values are 0
-        gis_data = gis_data[mask]  # Apply mask to keep only rows with some non-zero values
+        _meta = {'CODE', 'LON', 'LAT', 'HEIGHT', 'COHERENCE', 'VLOS', 'INC', 'FORCED'}
+        cols_ts = [c for c in gis_data.columns if c not in _meta]
+        mask_nz = ~(gis_data[cols_ts] == 0).all(axis=1)
+        gis_data = gis_data[mask_nz | (gis_data['FORCED'].astype(bool))]
         
-        # Drop duplicate points based on LON and LAT (keep first occurrence)
         n_before = len(gis_data)
+        gis_data = gis_data.sort_values('FORCED', ascending=False, kind='mergesort')
         gis_data = gis_data.drop_duplicates(subset=['LON', 'LAT'], keep='first')
         n_after = len(gis_data)
         if n_before > n_after:
-            print(f"   -> Dropped {n_before - n_after} duplicate points (same LON/LAT)")
+            print(f"   -> Dropped {n_before - n_after} duplicate points (same LON/LAT; forced kept preferentially)")
         
-        # Keep only required columns: CODE, LON, LAT, HEIGHT, COHERENCE, INC, VLOS, DYYYYMMDD
-        required_cols = ['CODE', 'LON', 'LAT', 'HEIGHT', 'COHERENCE', 'INC', 'VLOS']
+        # Keep only required columns: CODE, LON, LAT, HEIGHT, COHERENCE, INC, VLOS, FORCED, DYYYYMMDD
+        required_cols = ['CODE', 'LON', 'LAT', 'HEIGHT', 'COHERENCE', 'INC', 'VLOS', 'FORCED']
         d_cols = [c for c in gis_data.columns if c.startswith('D') and len(c) == 9]
         cols_to_keep = [col for col in required_cols if col in gis_data.columns] + d_cols
         gis_data = gis_data[cols_to_keep]
         
-        gis_data.to_csv(csv_filename, index=False) # need to save file for CRLink
-        coordinates = gpd.GeoSeries([Point(float(lon[i]), float(lat[i])) for i in range(len(lon))])
-        gdf = gpd.GeoDataFrame(gis_data, geometry=coordinates, crs="EPSG:4326")
+        gis_data.to_csv(csv_filename, index=False) #need to save file for CRLink
+        gdf = gpd.GeoDataFrame(
+            gis_data,
+            geometry=gpd.points_from_xy(gis_data['LON'], gis_data['LAT'], crs="EPSG:4326"),
+            crs="EPSG:4326",
+        )
         gdf = gdf.dropna(subset=["LON", "LAT"])
         temp_shp_path = os.path.join(temp_geom_dir, 'temp_cr.shp')
         gdf.to_file(temp_shp_path, driver='ESRI Shapefile')
@@ -975,11 +986,19 @@ class StaMPSEXE:
 
         # Filter isolated points: keep only those with >= 5 neighbours within 100 m
         print("   -> Filtering isolated points (< 5 neighbours within 100 m)...")
-        interpolated_data = self._filter_isolated_points(interpolated_data, min_neighbours=5, radius_m=100)
+        interpolated_data = self._filter_isolated_points(
+            interpolated_data, min_neighbours=5, radius_m=100, forced_column='FORCED'
+        )
 
         # Ensure proper coordinate conversion back to WGS84
         interpolated_data = interpolated_data.to_crs(epsg=4326)
-        interpolated_data = interpolated_data.dropna(subset=['VLOS'])
+        if 'FORCED' in interpolated_data.columns:
+            interpolated_data = interpolated_data[
+                interpolated_data['VLOS'].notna()
+                | (interpolated_data['FORCED'].fillna(0).astype(int) == 1)
+            ]
+        else:
+            interpolated_data = interpolated_data.dropna(subset=['VLOS'])
         
         # Update LON and LAT columns with the new coordinates
         interpolated_data['LON'] = None
@@ -989,6 +1008,10 @@ class StaMPSEXE:
         
         # Drop duplicate points based on LON and LAT (keep first occurrence)
         n_before = len(interpolated_data)
+        if 'FORCED' in interpolated_data.columns:
+            interpolated_data = interpolated_data.sort_values(
+                'FORCED', ascending=False, kind='mergesort'
+            )
         interpolated_data = interpolated_data.drop_duplicates(subset=['LON', 'LAT'], keep='first')
         n_after = len(interpolated_data)
         if n_before > n_after:
@@ -997,8 +1020,10 @@ class StaMPSEXE:
         # Generate unique PS codes
         interpolated_data["CODE"] = [f"PS_{i}" for i in range(len(interpolated_data))]
         
-        # Keep only required columns: CODE, LON, LAT, HEIGHT, COHERENCE, INC, VLOS, DYYYYMMDD
+        # Keep only required columns: CODE, LON, LAT, HEIGHT, COHERENCE, INC, VLOS, FORCED, DYYYYMMDD
         required_cols = ['CODE', 'LON', 'LAT', 'HEIGHT', 'COHERENCE', 'INC', 'VLOS']
+        if 'FORCED' in interpolated_data.columns:
+            required_cols.append('FORCED')
         d_cols = [c for c in interpolated_data.columns if c.startswith('D') and len(c) == 9]
         cols_to_keep = [col for col in required_cols if col in interpolated_data.columns] + d_cols
         interpolated_data_for_csv = interpolated_data[cols_to_keep].copy()
@@ -1125,8 +1150,10 @@ class StaMPSEXE:
             interpolated_data_scalar_for_csv = interpolated_data_scalar_for_csv.drop(columns=['_SIGMA_RESIDUALS'])
         gis_data_scalar = pd.DataFrame(interpolated_data_scalar_for_csv.drop(columns=["geometry"]))
         
-        # Keep only required columns: CODE, LON, LAT, HEIGHT, COHERENCE, INC, VLOS, VLOS_UPDATED, DYYYYMMDD
+        # Keep only required columns: CODE, LON, LAT, HEIGHT, COHERENCE, INC, VLOS, VLOS_UPDATED, FORCED, DYYYYMMDD
         required_cols = ['CODE', 'LON', 'LAT', 'HEIGHT', 'COHERENCE', 'INC', 'VLOS', 'VLOS_RAW']
+        if 'FORCED' in gis_data_scalar.columns:
+            required_cols.append('FORCED')
 
         d_cols = [c for c in gis_data_scalar.columns if c.startswith('D') and len(c) == 9]
         cols_to_keep = [col for col in required_cols if col in gis_data_scalar.columns] + d_cols
@@ -1198,6 +1225,8 @@ class StaMPSEXE:
         
         # Keep only required columns: CODE, LON, LAT, HEIGHT, COHERENCE, INC, VLOS, VLOS_UPDATED, DYYYYMMDD
         required_cols = ['CODE', 'LON', 'LAT', 'HEIGHT', 'COHERENCE', 'INC', 'VLOS', 'VLOS_RAW']
+        if 'FORCED' in gis_data.columns:
+            required_cols.append('FORCED')
 
         d_cols = [c for c in gis_data.columns if c.startswith('D') and len(c) == 9]
         cols_to_keep = [col for col in required_cols if col in gis_data.columns] + d_cols
@@ -2227,7 +2256,7 @@ class StaMPSEXE:
             print(f"-> Traceback: {traceback.format_exc()}")
             # Don't raise - allow processing to continue
     
-    def _filter_isolated_points(self, gdf, min_neighbours=5, radius_m=100):
+    def _filter_isolated_points(self, gdf, min_neighbours=5, radius_m=100, forced_column='FORCED'):
         """Filter out PS points that have fewer than min_neighbours within radius_m meters.
 
         Must be called with a GeoDataFrame in a projected CRS (meters).
@@ -2236,6 +2265,7 @@ class StaMPSEXE:
             gdf: GeoDataFrame in projected CRS
             min_neighbours: Minimum number of neighbours required within the radius (default: 5)
             radius_m: Search radius in meters (default: 100)
+            forced_column: If present, rows with this column truthy are never removed (points.csv PS)
 
         Returns:
             Filtered GeoDataFrame (copy)
@@ -2253,6 +2283,9 @@ class StaMPSEXE:
             counts = np.array([len(x) for x in tree.query_ball_point(coords, r=radius_m)])
 
         mask = (np.asarray(counts) - 1) >= min_neighbours
+        if forced_column in gdf.columns:
+            forced = gdf[forced_column].fillna(0).to_numpy().astype(bool)
+            mask = mask | forced
         n_before = len(gdf)
         n_after = int(mask.sum())
         if n_before > n_after:
