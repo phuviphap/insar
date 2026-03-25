@@ -48,7 +48,7 @@ if __name__ == "__main__":
     stamps_flag = str(config["stamps"]["mode"])
     ptype = int(config["tomo"]["type"])
     unified_flag = int(config["tomo"]["unified"])
-    ministack_size = int(config["snap"]["ministack_size"])
+    ministack_size = int(config["tomo"]["ministack_size"])
     oobj = str(config["stamps"]["output_object"])
     n_rovers = int(config["crlink"]["n_rovers"])
     result_folder = str(config["stamps"].get("result_folder", ""))
