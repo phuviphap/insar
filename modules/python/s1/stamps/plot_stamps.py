@@ -75,6 +75,40 @@ def _get_psver(work_dir, patch_dir, default=2):
     return default
 
 
+def _load_forced_mask_ps_mat(ps_mat_path, n_expected):
+    """Return boolean (n_expected,) from ps*.mat forced_tag, or None."""
+    if not os.path.exists(ps_mat_path):
+        return None
+    try:
+        d = sio.loadmat(ps_mat_path)
+        if 'forced_tag' not in d:
+            return None
+        ft = np.asarray(d['forced_tag']).reshape(-1)
+        if ft.size != n_expected:
+            return None
+        return ft.astype(bool)
+    except Exception:
+        return None
+
+
+def _scatter_forced_outline(ax, lonlat, forced_mask, **kwargs):
+    """Overlay hollow markers on forced (points.csv) PS for QA plots."""
+    if forced_mask is None or not np.any(forced_mask):
+        return
+    kw = dict(
+        s=24,
+        facecolors='none',
+        edgecolors='lime',
+        linewidths=0.9,
+        zorder=10,
+        label='Forced PS (points.csv)',
+    )
+    kw.update(kwargs)
+    flon = lonlat[forced_mask, 0]
+    flat = lonlat[forced_mask, 1]
+    ax.scatter(flon, flat, **kw)
+
+
 def _phase_subplots(phases, lonlats, titles, out_file, s=1):
     """Save a grid of wrapped-phase scatter subplots."""
     n = len(phases)
@@ -299,6 +333,7 @@ def plot_step6(work_dir, patch_dirs):
         n_cols = int(ceil(n_ifg / n_rows))
 
         print(f"   [{patch_dir}] Generating step 6 overview plot ({n_ifg} IFGs)...")
+        forced_full = _load_forced_mask_ps_mat(ps_file, lonlat.shape[0])
         # Use smaller per-subplot size to avoid multi-hundred-megapixel images for large datasets
         subplot_w, subplot_h = 3, 2
         fig, axes = plt.subplots(n_rows, n_cols, figsize=(subplot_w * n_cols, subplot_h * n_rows))
@@ -308,14 +343,28 @@ def plot_step6(work_dir, patch_dirs):
         max_pts = 20000
         if n_pts > max_pts:
             step_pts = n_pts // max_pts
-            lon_plot = lonlat[::step_pts, 0]
-            lat_plot = lonlat[::step_pts, 1]
-            ph_plot = ph_uw[::step_pts, :]
+            subs_mask = np.zeros(n_pts, dtype=bool)
+            subs_mask[::step_pts] = True
+            if forced_full is not None:
+                subs_mask |= forced_full
+            lon_plot = lonlat[subs_mask, 0]
+            lat_plot = lonlat[subs_mask, 1]
+            ph_plot = ph_uw[subs_mask, :]
+            forced_plot = forced_full[subs_mask] if forced_full is not None else None
         else:
             lon_plot, lat_plot, ph_plot = lonlat[:, 0], lonlat[:, 1], ph_uw
+            forced_plot = forced_full
         for i in range(n_ifg):
             sc = axes_flat[i].scatter(lon_plot, lat_plot, c=ph_plot[:, i],
                                       cmap='jet', s=0.5, rasterized=True)
+            if forced_plot is not None and np.any(forced_plot):
+                _scatter_forced_outline(
+                    axes_flat[i],
+                    np.column_stack((lon_plot, lat_plot)),
+                    forced_plot,
+                    s=18,
+                    linewidths=0.7,
+                )
             axes_flat[i].set_title(f'IFG {i + 1}', fontsize=6)
             axes_flat[i].tick_params(labelsize=4)
             axes_flat[i].set_aspect('equal', adjustable='box')
@@ -334,10 +383,13 @@ def plot_step7(work_dir, patch_dirs):
     """Step 7: PS velocity map.
 
     Loads pre-computed v_dao from step7/ps_plot_v-dao.mat (written by _ps_plot_v_dao in flow.py).
+    Lime outlines: forced PS from points.csv (forced_tag in step4/ps*.mat), same row order as GIS CSV.
     """
     for patch_dir in patch_dirs:
+        psver = _get_psver(work_dir, patch_dir, default=2)
         v_file = os.path.join(work_dir, patch_dir, 'step7/ps_plot_v-dao.mat')
         uuw_file = os.path.join(work_dir, patch_dir, 'step6/uw_phaseuw.mat')
+        ps_mat = os.path.join(work_dir, patch_dir, f'step4/ps{psver}.mat')
         out_file = os.path.join(work_dir, patch_dir, 'img_results/7_v_dao.png')
 
         if not os.path.exists(v_file):
@@ -349,18 +401,30 @@ def plot_step7(work_dir, patch_dirs):
 
         v_dao = sio.loadmat(v_file)['ph_disp'].ravel()
         lonlat = sio.loadmat(uuw_file)['lonlat']
+        n = lonlat.shape[0]
+        if v_dao.size != n:
+            print(f"   [{patch_dir}] step7: v_dao length {v_dao.size} != lonlat rows {n}, skipping forced overlay")
+            forced_mask = None
+        else:
+            forced_mask = _load_forced_mask_ps_mat(ps_mat, n)
 
-        plt.figure(figsize=(24, 12))
-        plt.scatter(lonlat[:, 0], lonlat[:, 1], c=v_dao, cmap='jet_r', s=1)
-        plt.colorbar(label='Velocity (mm/yr)')
-        plt.title('PS Velocity Map')
-        plt.xlabel('Longitude')
-        plt.ylabel('Latitude')
-        plt.grid(True)
-        plt.tight_layout()
+        fig, ax = plt.subplots(figsize=(24, 12))
+        sc = ax.scatter(lonlat[:, 0], lonlat[:, 1], c=v_dao, cmap='jet_r', s=1)
+        if forced_mask is not None and np.any(forced_mask):
+            _scatter_forced_outline(ax, lonlat, forced_mask)
+        plt.colorbar(sc, ax=ax, label='Velocity (mm/yr)')
+        if forced_mask is not None and np.any(forced_mask):
+            h, lab = ax.get_legend_handles_labels()
+            by = dict(zip(lab, h))
+            ax.legend(by.values(), by.keys(), loc='upper right', fontsize=10)
+        ax.set_title('PS Velocity Map')
+        ax.set_xlabel('Longitude')
+        ax.set_ylabel('Latitude')
+        ax.grid(True)
+        fig.tight_layout()
         os.makedirs(os.path.dirname(out_file), exist_ok=True)
-        plt.savefig(out_file, dpi=300, bbox_inches='tight')
-        plt.close()
+        fig.savefig(out_file, dpi=300, bbox_inches='tight')
+        plt.close(fig)
         print(f"   [{patch_dir}] Saved: {out_file}")
 
 

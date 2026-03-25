@@ -9078,6 +9078,12 @@ class StaMPSStep:
         psver = 2
         uw = sio.loadmat(os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'step6/phuw{psver}.mat'))
         ps = sio.loadmat(os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'step4/ps{psver}.mat'))
+        if 'forced_tag' in ps:
+            ft = np.asarray(ps['forced_tag']).reshape(-1)
+            n_forced = int(np.sum(ft != 0))
+            if n_forced:
+                n_ps_ll = int(ps['lonlat'].shape[0]) if 'lonlat' in ps else 0
+                print(f"   [QA] step7: {n_forced} forced PS in step4/ps{psver}.mat (n_ps={n_ps_ll}); v_dao & GIS CSV align to this stack")
 
         v_dao, fig_name = self._ps_plot_v_dao(uw['ph_uw'])
 
