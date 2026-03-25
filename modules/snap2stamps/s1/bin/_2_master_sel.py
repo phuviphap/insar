@@ -107,7 +107,12 @@ class MasterSelect:
         Read Sentinel-1 SNAP .dim file and extract:
         - satellite ECEF position and velocity via Lagrange interpolation
         - scene center geolocation (lat/lon) and average scene height
+        Results are cached per path to avoid redundant XML parses.
         """
+        if not hasattr(self, '_s1_metadata_cache'):
+            self._s1_metadata_cache = {}
+        if dim_file in self._s1_metadata_cache:
+            return self._s1_metadata_cache[dim_file]
         tree = ET.parse(dim_file)
         root = tree.getroot()
 
@@ -220,7 +225,9 @@ class MasterSelect:
         if lat is None or lon is None:
             raise RuntimeError(f"Could not find geolocation metadata in {dim_file}")
 
-        return pos, vel, lat, lon, h, incident_angle
+        result = (pos, vel, lat, lon, h, incident_angle)
+        self._s1_metadata_cache[dim_file] = result
+        return result
 
     def _read_doppler_centroid(self, dim_file):
         """
@@ -597,13 +604,11 @@ class MasterSelect:
                     if dim:
                         date_info.append((d, datetime.strptime(d, "%Y%m%d").date(), dim))
 
-        # Also include dates from imagery_root not already found locally
+        # Also include dates from imagery_root not already found locally (single walk)
         seen_dates = {d for d, _, _ in date_info}
-        for d in self.get_dates_from_imagery_root(self.config):
+        for d, dim in self._get_imagery_root_date_dim_map().items():
             if d not in seen_dates:
-                dim = self._find_dim_in_root_folder(d)
-                if dim:
-                    date_info.append((d, datetime.strptime(d, "%Y%m%d").date(), dim))
+                date_info.append((d, datetime.strptime(d, "%Y%m%d").date(), dim))
 
         date_info = sorted(set(date_info), key=lambda x: x[1])
         if not any(x[0] == ref_date_str for x in date_info):
@@ -807,22 +812,21 @@ class MasterSelect:
                     if dim:
                         date_info.append((d, datetime.strptime(d, "%Y%m%d").date(), dim))
 
-        # Also include dates from imagery_root not already found locally
+        # Also include dates from imagery_root not already found locally (single walk)
         seen_dates = {d for d, _, _ in date_info}
-        for d in self.get_dates_from_imagery_root(self.config):
+        for d, dim in self._get_imagery_root_date_dim_map().items():
             if d not in seen_dates:
-                dim = self._find_dim_in_root_folder(d)
-                if dim:
-                    date_info.append((d, datetime.strptime(d, "%Y%m%d").date(), dim))
+                date_info.append((d, datetime.strptime(d, "%Y%m%d").date(), dim))
 
         date_info = sorted(set(date_info), key=lambda x: x[1])
         if len(date_info) < 2:
             return date_info[0][0] if date_info else None
 
-        # Pre-cache Doppler for all images
-        fdc_cache = {}
-        for d_str, _, dim in date_info:
-            fdc_cache[d_str] = self._compute_center_fDC_from_dim(dim)
+        # Pre-cache Doppler for all images in parallel (I/O bound)
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=min(8, len(date_info))) as _pool:
+            fdc_vals = list(_pool.map(lambda x: self._compute_center_fDC_from_dim(x[2]), date_info))
+        fdc_cache = {d_str: fdc for (d_str, _, _), fdc in zip(date_info, fdc_vals)}
 
         print("\n" + "=" * 100)
         print(f"Evaluating Sentinel-1 optimal master candidates (Analytical Coherence: Perp + Temp + Doppler)")
@@ -1038,6 +1042,52 @@ class MasterSelect:
         return sorted(set(
             f for f in os.listdir(directory) if (not extension or f.endswith(extension))
         ))
+
+    def _get_imagery_root_date_dim_map(self, config=None):
+        """Single os.walk pass returning {date_str: dim_path} for imagery_root.
+        Avoids the N-separate-walk cost when building date_info for master selection.
+        """
+        if config is None:
+            config = self.config
+        imagery_root = config.get('imagery', {}).get('root_folder', '').strip()
+        if not imagery_root:
+            _in_json = os.path.join(project_path, "in.json")
+            if os.path.exists(_in_json):
+                try:
+                    with open(_in_json, 'r') as _f:
+                        _in_cfg = json.load(_f)
+                    _s = _in_cfg.get('search', {})
+                    imagery_root = (
+                        _s.get('imagery_root') or _s.get('root_folder')
+                        or _in_cfg.get('imagery_root')
+                        or _in_cfg.get('imagery', {}).get('root_folder') or ''
+                    )
+                    imagery_root = imagery_root.strip() if imagery_root else ''
+                except Exception:
+                    pass
+        if not imagery_root:
+            return {}
+        project_name = config.get('project_name', self.project_name)
+        base_proj = (project_name.rsplit('_', 1)[0]
+                     if project_name.endswith(('_DESC', '_ASC'))
+                     else project_name)
+        proj_dir = os.path.join(imagery_root, base_proj)
+        if not os.path.exists(proj_dir):
+            return {}
+        date_dim_map = {}
+        for dirpath, _, filenames in os.walk(proj_dir):
+            dim_files = [f for f in filenames if f.endswith('.dim')]
+            if not dim_files:
+                continue
+            folder_name = os.path.basename(dirpath)
+            if len(folder_name) == 8 and folder_name.isdigit():
+                date = folder_name
+            else:
+                parent = os.path.basename(os.path.dirname(dirpath))
+                date = parent if (len(parent) == 8 and parent.isdigit()) else None
+            if date and date not in date_dim_map:
+                date_dim_map[date] = os.path.join(dirpath, dim_files[0])
+        return date_dim_map
 
     def get_dates_from_imagery_root(self, config):
         """
