@@ -446,7 +446,7 @@ class CoregIFG:
                 message = f"[{k}] Processing slave file : {tail}\n"
                 print(message)
                 self.out_file.write(message)
-                outputname = tailm + '_' + tail[0:8] + '_' + self.config["processing_parameters"]["iw1"]
+                outputname = tailm + '_' + tail[0:8]
                 if outputname + '.dim' in self.bs_entries:
                     print(f"Slave {outputname}: Poor Interferogram for PS processing. Skipping...")
                     continue
