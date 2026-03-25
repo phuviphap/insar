@@ -2856,10 +2856,18 @@ class StaMPSStep:
             print(f'         -> {np.sum(ix_weed)} PS kept after dropping adjacent pixels')
 
         if weed_zero_elevation == 'y' and hgt in locals():
-            sea_ix = hgt < 1e-6
-            ix_weed[sea_ix] = False
+            sea_ix = np.asarray(hgt < 1e-6).reshape(-1)
+            forced_f = (forced_tag2.flatten() != 0)
+            # Do not drop forced (points.csv) PS for zero elevation / sea mask
+            sea_drop = sea_ix & (~forced_f)
+            ix_weed_flat = ix_weed.flatten()
+            ix_weed_flat[sea_drop] = False
+            ix_weed = ix_weed_flat.reshape(-1, 1)
             print(f'      -> {np.sum(ix_weed)} PS kept after weeding zero elevation')
-        
+
+        # Forced PS must remain in the triangulation / noise set (survive step 4)
+        ix_weed = (ix_weed.flatten() | (forced_tag2.flatten() != 0)).reshape(-1, 1)
+
         xy_weed = xy2[ix_weed.flatten(), :]
         n_ps = len(xy_weed)
         ix_weed2 = np.ones((n_ps, 1), dtype=bool)
@@ -3023,6 +3031,8 @@ class StaMPSStep:
             ix_weed2 = ix_weed2 | forced_in_ix_weed
             
             ix_weed[ix_weed.flatten()] = ix_weed2.reshape(-1, 1)
+            # Belt-and-suspenders: forced points always survive noisy-pixel weeding
+            ix_weed = (ix_weed.flatten() | (forced_tag2.flatten() != 0)).reshape(-1, 1)
             n_ps = np.sum(ix_weed)
             print(f"      -> {n_ps} PS kept after dropping noisy pixels (protected points exempt)")
 
