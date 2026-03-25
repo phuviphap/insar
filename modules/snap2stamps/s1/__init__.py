@@ -148,9 +148,30 @@ class S1Manager:
 
             # Run coreg/ifg
             if mgr.get("coreg_ifg_run", False):
-                if bool(self.renew_flag):
+                if bool(self.reest_flag):
+                    # Clear baseline cache
                     if os.path.exists(self.config['cache_files']['baseline_cache']):
                         with open(self.config['cache_files']['baseline_cache'], 'w') as f: pass
+                    # Clear broken cache
+                    broken_cache = self.config['cache_files'].get('broken_cache')
+                    if broken_cache and os.path.exists(broken_cache):
+                        with open(broken_cache, 'w') as f: pass
+                    # Remove all .dim/.data in coreg and ifg folders (direction subfolders)
+                    for folder_key in ('coreg_folder', 'ifg_folder'):
+                        base = self.config['project_definition'].get(folder_key, '')
+                        if not base:
+                            continue
+                        for subdir in os.listdir(base) if os.path.exists(base) else []:
+                            subpath = os.path.join(base, subdir)
+                            if not os.path.isdir(subpath):
+                                continue
+                            for item in os.listdir(subpath):
+                                item_path = os.path.join(subpath, item)
+                                if item.endswith('.dim'):
+                                    os.remove(item_path)
+                                elif item.endswith('.data') and os.path.isdir(item_path):
+                                    shutil.rmtree(item_path)
+                    print("-> reestimate=1: Cleaned coreg/ifg folders and caches.")
                 CoregIFG(self.max_perp, self.process_range, self.project_name).process()
 
             # Run StaMPS export
