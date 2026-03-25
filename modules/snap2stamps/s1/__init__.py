@@ -157,13 +157,12 @@ class S1Manager:
                     if broken_cache and os.path.exists(broken_cache):
                         with open(broken_cache, 'w') as f: pass
                     if bool(self.renew_flag):
-                        # Full clean: remove entire coreg/ifg folders then recreate
-                        for folder_key in ('coreg_folder', 'ifg_folder'):
-                            folder = self.config['project_definition'].get(folder_key, '')
-                            if folder and os.path.exists(folder):
-                                shutil.rmtree(folder)
-                                os.makedirs(folder, exist_ok=True)
-                        print("-> reestimate+renew=1: Cleaned process/coreg and process/ifg folders.")
+                        # Full clean: remove entire process folder
+                        _coreg = self.config['project_definition'].get('coreg_folder', '')
+                        _process = os.path.dirname(_coreg.rstrip('/\\'))
+                        if _process and os.path.exists(_process):
+                            shutil.rmtree(_process)
+                            print(f"-> reestimate+renew=1: Cleaned process folder '{_process}'.")
                     else:
                         # Partial clean: remove only .dim/.data products
                         for folder_key in ('coreg_folder', 'ifg_folder'):
