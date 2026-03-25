@@ -50,6 +50,7 @@
             "reest_gamma_flag": "y",
             "weed_zero_elevation": "n",
             "weed_neighbours": "n",
+            "weed_standard_dev": 1.3,
             "merge_resample_size": 10,
             "max_topo_err": 20.0,
             "temporal_irls_lambda": 1.0,
