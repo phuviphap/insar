@@ -18,6 +18,7 @@ sys.path.append(project_path)
 s1_graphs_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', 'graphs'))
 from config.parser import ConfigParser
 from modules.utils.single_search_download import Search_Download, Downloader
+from modules.utils.imagery_db import ImageryDB
 
 class MasterSelect:
     def __init__(self, reest_flag, identity_master, subprocess=False, project_name="default"):
@@ -425,25 +426,9 @@ class MasterSelect:
                         except:
                             continue
 
-        # Also check imagery_root if configured
-        imagery_root_dates = self.get_dates_from_imagery_root(self.config)
-        if imagery_root_dates:
-            for date in imagery_root_dates[:3]:  # Sample first 3 dates
-                dim = self._find_dim_in_root_folder(date)
-                if dim:
-                    try:
-                        tree = ET.parse(dim)
-                        root = tree.getroot()
-                        sensor_elem = root.find(".//MDATTR[@name='sensor']")
-                        has_s1_sensor = sensor_elem is not None and ('S1' in sensor_elem.text or 'Sentinel-1' in sensor_elem.text)
-                        orbit_vectors = root.find(".//MDElem[@name='Orbit_State_Vectors']")
-                        has_orbit_vectors = orbit_vectors is not None
-                        orbit_list = root.find(".//MDElem[@name='orbitList']")
-                        has_orbit_list = orbit_list is not None
-                        if has_s1_sensor or has_orbit_vectors or has_orbit_list:
-                            return True
-                    except:
-                        continue
+        # Also check imagery_root if configured — if dates exist there, treat as S1 data
+        if self.get_dates_from_imagery_root(self.config):
+            return True
 
         return False
 
@@ -1047,7 +1032,7 @@ class MasterSelect:
         ))
 
     def get_dates_from_imagery_root(self, config):
-        """Returns sorted list of 8-digit date folder names found under imagery root_folder."""
+        """Returns sorted list of 8-digit date strings found in imagery_root via ImageryDB."""
         imagery_root = config.get('imagery', {}).get('root_folder', '').strip()
         if not imagery_root:
             return []
@@ -1057,43 +1042,13 @@ class MasterSelect:
                      else project_name)
         direction = config.get('search_parameters', {}).get('direction', '').upper() or 'DESCENDING'
         frame = config.get('search_parameters', {}).get('frame')
-        proj_img_dir = os.path.join(imagery_root, base_proj)
-        if not os.path.exists(proj_img_dir):
-            return []
-        dates = []
-        for year_d in sorted(os.listdir(proj_img_dir)):
-            year_p = os.path.join(proj_img_dir, year_d)
-            if not os.path.isdir(year_p) or not year_d.isdigit():
-                continue
-            dir_p = os.path.join(year_p, direction)
-            if not os.path.exists(dir_p):
-                continue
-            scan_dirs = []
-            if frame is not None:
-                fp2 = os.path.join(dir_p, str(int(frame)))
-                if os.path.exists(fp2):
-                    scan_dirs.append(fp2)
-            else:
-                scan_dirs.append(dir_p)
-            for sd in scan_dirs:
-                for date_d in sorted(os.listdir(sd)):
-                    dp = os.path.join(sd, date_d)
-                    if os.path.isdir(dp) and len(date_d) == 8 and date_d.isdigit():
-                        dates.append(date_d)
-        return sorted(set(dates))
+        frame_int = int(frame) if frame is not None else None
+        db = ImageryDB(imagery_root, base_proj)
+        products = db.list_ready_products(project_name=base_proj, direction=direction, frame=frame_int)
+        return sorted({p['date'] for p in products})
 
     def _find_dim_in_root_folder(self, date):
-        """Returns the first .dim file path for a date in root_folder, or None."""
-        date_path = self._get_imagery_root_date_path(date)
-        if not date_path:
-            return None
-        for f in os.listdir(date_path):
-            if f.endswith('.dim'):
-                return os.path.join(date_path, f)
-        return None
-
-    def _get_imagery_root_date_path(self, date):
-        """Returns the full path to a date folder in root_folder, or None if not found."""
+        """Returns the .dim file path for a date in root_folder via ImageryDB, or None."""
         config = self.config
         imagery_root = config.get('imagery', {}).get('root_folder', '').strip()
         if not imagery_root:
@@ -1104,15 +1059,11 @@ class MasterSelect:
                      else project_name)
         direction = config.get('search_parameters', {}).get('direction', '').upper() or 'DESCENDING'
         frame = config.get('search_parameters', {}).get('frame')
-        year = date[:4]
-        proj_img_dir = os.path.join(imagery_root, base_proj, year, direction)
-        if frame is not None:
-            candidate = os.path.join(proj_img_dir, str(int(frame)), date)
-            if os.path.isdir(candidate):
-                return candidate
-        candidate = os.path.join(proj_img_dir, date)
-        if os.path.isdir(candidate):
-            return candidate
+        frame_int = int(frame) if frame is not None else None
+        db = ImageryDB(imagery_root, base_proj)
+        product = db.find_product(project_name=base_proj, direction=direction, date=date, frame=frame_int)
+        if product:
+            return product['dim_path']
         return None
 
     def move_slaves(self, exclude=None):
@@ -1431,7 +1382,11 @@ class MasterSelect:
                     # If no matching file found, use the date string directly
                     selected_master = selected_master_date
             else:
-                selected_master = self.all_files[int(len(self.all_files) // 2)] if len(self.all_files) > 2 else self.all_files[0]
+                fallback_pool = self.all_files or self.get_dates_from_imagery_root(self.config)
+                if not fallback_pool:
+                    print("-> Error: No images found in slaves folder or imagery_root. Cannot select master.")
+                    sys.exit(1)
+                selected_master = fallback_pool[int(len(fallback_pool) // 2)] if len(fallback_pool) > 2 else fallback_pool[0]
             if self.reset_master:
                 print(f"Selected MASTER = {selected_master}\n")
                 # Handle both filename and date string
