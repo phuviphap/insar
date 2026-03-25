@@ -92,6 +92,21 @@
         "reference_idx": 0,
         "exclude_ps": true
     },
+    "water_mask": {
+        "enabled": false,
+        "train": false,
+        "model_path": "",
+        "threshold": 0.5,
+        "data_folder": "",
+        "train_sar_dir": "",
+        "train_mask_dir": "",
+        "patch_size": 256,
+        "base_filters": 32,
+        "epochs": 50,
+        "batch_size": 8,
+        "lr": 0.0003,
+        "pos_weight": 5.0
+    },
     "crlink": {
         "n_rovers": 2
     }

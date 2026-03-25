@@ -71,6 +71,26 @@ if __name__ == "__main__":
         ps_results = StaMPSEXE(oobj, project_name).run()
         time.sleep(2)
 
+    if control.get("water_mask_run") and config.get("water_mask", {}).get("enabled", False):
+        from modules.water_mask import WaterMaskProcessor
+        from config.parser import ConfigParser
+        _cfg_parser = ConfigParser(os.path.join(os.path.dirname(__file__), 'config', 'config.json'))
+        _proj_cfg   = _cfg_parser.get_project_config(project_name)
+        _result_base = _proj_cfg['processing_parameters']['current_result']
+        # Normalize to main INSAR_* folder
+        while _result_base and not os.path.basename(_result_base).startswith('INSAR_'):
+            _parent = os.path.dirname(_result_base)
+            if _parent == _result_base:
+                break
+            _result_base = _parent
+
+        wm = WaterMaskProcessor(config, _result_base, project_name)
+        water_mask_path = wm.run()
+
+        if ps_results:
+            csv_list = ps_results if isinstance(ps_results, list) else [ps_results]
+            wm.apply_to_results(csv_list, water_mask_path)
+
     if control["crlink_run"]:
         if direction is None:
             # Handle list of results from dual orbit mode

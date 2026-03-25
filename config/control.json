@@ -10,6 +10,7 @@
       "prep_run": false
     },
     "stamps_run": true,
+    "water_mask_run": false,
     "crlink_run": false
   }
   
