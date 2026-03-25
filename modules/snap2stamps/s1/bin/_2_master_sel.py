@@ -1032,38 +1032,90 @@ class MasterSelect:
         ))
 
     def get_dates_from_imagery_root(self, config):
-        """Returns sorted list of 8-digit date strings found in imagery_root via ImageryDB."""
+        """
+        Returns sorted list of 8-digit date strings found in imagery_root.
+        Structure: imagery_root/project/year/orbit/frame/date/*.dim
+        """
         imagery_root = config.get('imagery', {}).get('root_folder', '').strip()
+        if not imagery_root:
+            # Fallback: read directly from in.json (all known key variants)
+            _in_json = os.path.join(project_path, "in.json")
+            if os.path.exists(_in_json):
+                try:
+                    with open(_in_json, 'r') as _f:
+                        _in_cfg = json.load(_f)
+                    _s = _in_cfg.get('search', {})
+                    imagery_root = (
+                        _s.get('imagery_root')
+                        or _s.get('root_folder')
+                        or _in_cfg.get('imagery_root')
+                        or _in_cfg.get('imagery', {}).get('root_folder')
+                        or ''
+                    )
+                    imagery_root = imagery_root.strip() if imagery_root else ''
+                except Exception:
+                    pass
+        print(f"[DEBUG imagery_root] root_folder='{imagery_root}'")
         if not imagery_root:
             return []
         project_name = config.get('project_name', self.project_name)
         base_proj = (project_name.rsplit('_', 1)[0]
                      if project_name.endswith(('_DESC', '_ASC'))
                      else project_name)
-        direction = config.get('search_parameters', {}).get('direction', '').upper() or 'DESCENDING'
-        frame = config.get('search_parameters', {}).get('frame')
-        frame_int = int(frame) if frame is not None else None
-        db = ImageryDB(imagery_root, base_proj)
-        products = db.list_ready_products(project_name=base_proj, direction=direction, frame=frame_int)
-        return sorted({p['date'] for p in products})
+        proj_dir = os.path.join(imagery_root, base_proj)
+        print(f"[DEBUG imagery_root] proj_dir='{proj_dir}' exists={os.path.exists(proj_dir)}")
+        if not os.path.exists(proj_dir):
+            return []
+        dates = set()
+        for dirpath, _, filenames in os.walk(proj_dir):
+            dim_files = [f for f in filenames if f.endswith('.dim')]
+            if dim_files:
+                print(f"[DEBUG imagery_root] found .dim in '{dirpath}': {dim_files[:2]}")
+                folder_name = os.path.basename(dirpath)
+                if len(folder_name) == 8 and folder_name.isdigit():
+                    dates.add(folder_name)
+                else:
+                    parent = os.path.basename(os.path.dirname(dirpath))
+                    if len(parent) == 8 and parent.isdigit():
+                        dates.add(parent)
+        print(f"[DEBUG imagery_root] dates found: {sorted(dates)}")
+        return sorted(dates)
 
     def _find_dim_in_root_folder(self, date):
-        """Returns the .dim file path for a date in root_folder via ImageryDB, or None."""
+        """Returns the .dim file path for a date in root_folder, or None.
+        Walks imagery_root/project/**/<date>/*.dim regardless of intermediate structure.
+        """
         config = self.config
         imagery_root = config.get('imagery', {}).get('root_folder', '').strip()
+        if not imagery_root:
+            _in_json = os.path.join(project_path, "in.json")
+            if os.path.exists(_in_json):
+                try:
+                    with open(_in_json, 'r') as _f:
+                        _in_cfg = json.load(_f)
+                    _s = _in_cfg.get('search', {})
+                    imagery_root = (
+                        _s.get('imagery_root') or _s.get('root_folder')
+                        or _in_cfg.get('imagery_root')
+                        or _in_cfg.get('imagery', {}).get('root_folder') or ''
+                    )
+                    imagery_root = imagery_root.strip() if imagery_root else ''
+                except Exception:
+                    pass
         if not imagery_root:
             return None
         project_name = config.get('project_name', self.project_name)
         base_proj = (project_name.rsplit('_', 1)[0]
                      if project_name.endswith(('_DESC', '_ASC'))
                      else project_name)
-        direction = config.get('search_parameters', {}).get('direction', '').upper() or 'DESCENDING'
-        frame = config.get('search_parameters', {}).get('frame')
-        frame_int = int(frame) if frame is not None else None
-        db = ImageryDB(imagery_root, base_proj)
-        product = db.find_product(project_name=base_proj, direction=direction, date=date, frame=frame_int)
-        if product:
-            return product['dim_path']
+        proj_dir = os.path.join(imagery_root, base_proj)
+        if not os.path.exists(proj_dir):
+            return None
+        for dirpath, _, filenames in os.walk(proj_dir):
+            if os.path.basename(dirpath) == date:
+                dim_files = [f for f in filenames if f.endswith('.dim')]
+                if dim_files:
+                    return os.path.join(dirpath, dim_files[0])
         return None
 
     def move_slaves(self, exclude=None):

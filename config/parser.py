@@ -35,10 +35,14 @@ class ConfigParser:
         self.config_path = abs_path.replace('\\', '/')
         self.readonly = readonly
         self.config = self._load_config()
-        # Derive project_path from config.json location: config.json is at project_path/config/config.json
-        # Use actual file system path, not the string path
+        # Derive project_path from config.json location.
+        # If config.json is inside a 'config/' subdirectory, project_path is the parent.
+        # If config.json is at the project root (gitignored), project_path IS that directory.
         config_dir = os.path.dirname(self.config_path)
-        self.project_path = os.path.abspath(os.path.dirname(config_dir)).replace('\\', '/')
+        if os.path.basename(config_dir) == 'config':
+            self.project_path = os.path.abspath(os.path.dirname(config_dir)).replace('\\', '/')
+        else:
+            self.project_path = os.path.abspath(config_dir).replace('\\', '/')
         
     def _load_config(self) -> Dict[str, Any]:
         """Load configuration from JSON file, with one retry for transient write contention"""
@@ -107,8 +111,7 @@ class ConfigParser:
         project_path = self.project_path.replace('\\', '/')
         
         # Read BBOX and FRAME from in.json to preserve correct values
-        in_json_path = os.path.join(os.path.dirname(self.config_path), '..', 'in.json')
-        in_json_path = os.path.abspath(in_json_path).replace('\\', '/')
+        in_json_path = os.path.join(self.project_path, 'in.json').replace('\\', '/')
         
         bbox_from_json = None
         frame_from_json = None
@@ -173,8 +176,11 @@ class ConfigParser:
                     # Get optional imagery_root (base archive path) from in.json
                     imagery_root_from_json = (
                         search_cfg.get('imagery_root')
+                        or search_cfg.get('root_folder')
                         or in_config.get('imagery_root')
+                        or in_config.get('root_folder')
                         or in_config.get('imagery', {}).get('root_folder')
+                        or in_config.get('imagery', {}).get('imagery_root')
                     )
             except (FileNotFoundError, json.JSONDecodeError, KeyError):
                 pass
@@ -267,6 +273,7 @@ class ConfigParser:
             aoi_bbox['lat_min'] = bbox_from_json[1]
             aoi_bbox['lon_max'] = bbox_from_json[2]
             aoi_bbox['lat_max'] = bbox_from_json[3]
+            config['aoi_bbox'] = aoi_bbox
             
         # Update MASK and FORCED_POINTS
         if mask_from_json is not None:
