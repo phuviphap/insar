@@ -83,29 +83,85 @@ def _load_forced_mask_ps_mat(ps_mat_path, n_expected):
         d = sio.loadmat(ps_mat_path)
         if 'forced_tag' not in d:
             return None
-        ft = np.asarray(d['forced_tag']).reshape(-1)
+        ft = np.asarray(d['forced_tag'], dtype=np.float64).reshape(-1)
         if ft.size != n_expected:
             return None
-        return ft.astype(bool)
+        # Align with flow: any non-zero finite value marks a forced PS
+        return np.isfinite(ft) & (ft != 0)
     except Exception:
         return None
 
 
+def _forced_mask_matching_lonlat(work_dir, patch_dir, n_lonlat, context='plot'):
+    """Pick step4/ps*.mat whose forced_tag length matches lonlat (try ps2.mat first like flow step 7).
+
+    Returns:
+        (mask, path_used) or (None, None) if no usable forced_tag.
+    """
+    step4 = os.path.join(work_dir, patch_dir, 'step4')
+    candidates = []
+    p2 = os.path.join(step4, 'ps2.mat')
+    if p2 not in candidates:
+        candidates.append(p2)
+    v = _get_psver(work_dir, patch_dir, default=2)
+    pv = os.path.join(step4, f'ps{v}.mat')
+    if pv not in candidates:
+        candidates.append(pv)
+    for path in sorted(glob.glob(os.path.join(step4, 'ps*.mat'))):
+        if path not in candidates:
+            candidates.append(path)
+    last_reason = None
+    for p in candidates:
+        if not os.path.exists(p):
+            continue
+        try:
+            d = sio.loadmat(p)
+        except Exception as e:
+            last_reason = f'{os.path.basename(p)}: read error {e}'
+            continue
+        if 'forced_tag' not in d:
+            last_reason = f'{os.path.basename(p)}: no forced_tag field'
+            continue
+        n_ft = int(np.asarray(d['forced_tag']).size)
+        if n_ft != n_lonlat:
+            last_reason = (
+                f'{os.path.basename(p)}: forced_tag length {n_ft} != plot stack {n_lonlat}'
+            )
+            continue
+        m = _load_forced_mask_ps_mat(p, n_lonlat)
+        if m is None:
+            continue
+        nf = int(np.sum(m))
+        print(f"   [{patch_dir}] {context}: forced overlay from {os.path.basename(p)} ({nf} points)")
+        return m, p
+    if last_reason:
+        print(f"   [{patch_dir}] {context}: no forced overlay — {last_reason}")
+    else:
+        print(
+            f"   [{patch_dir}] {context}: no forced overlay — "
+            f"no step4/ps*.mat with matching forced_tag"
+        )
+    return None, None
+
+
 def _scatter_forced_outline(ax, lonlat, forced_mask, **kwargs):
-    """Overlay hollow markers on forced (points.csv) PS for QA plots."""
+    """Overlay high-contrast markers on forced (points.csv) PS for QA plots."""
     if forced_mask is None or not np.any(forced_mask):
         return
-    kw = dict(
-        s=24,
-        facecolors='none',
-        edgecolors='lime',
-        linewidths=0.9,
-        zorder=10,
-        label='Forced PS (points.csv)',
-    )
-    kw.update(kwargs)
     flon = lonlat[forced_mask, 0]
     flat = lonlat[forced_mask, 1]
+    kw = dict(
+        s=70,
+        facecolors='#FF00FF',
+        edgecolors='yellow',
+        linewidths=1.2,
+        alpha=0.9,
+        zorder=25,
+        marker='o',
+        label='Forced PS (points.csv)',
+        rasterized=False,
+    )
+    kw.update(kwargs)
     ax.scatter(flon, flat, **kw)
 
 
@@ -333,7 +389,9 @@ def plot_step6(work_dir, patch_dirs):
         n_cols = int(ceil(n_ifg / n_rows))
 
         print(f"   [{patch_dir}] Generating step 6 overview plot ({n_ifg} IFGs)...")
-        forced_full = _load_forced_mask_ps_mat(ps_file, lonlat.shape[0])
+        forced_full, _ = _forced_mask_matching_lonlat(
+            work_dir, patch_dir, lonlat.shape[0], context='step6'
+        )
         # Use smaller per-subplot size to avoid multi-hundred-megapixel images for large datasets
         subplot_w, subplot_h = 3, 2
         fig, axes = plt.subplots(n_rows, n_cols, figsize=(subplot_w * n_cols, subplot_h * n_rows))
@@ -383,13 +441,12 @@ def plot_step7(work_dir, patch_dirs):
     """Step 7: PS velocity map.
 
     Loads pre-computed v_dao from step7/ps_plot_v-dao.mat (written by _ps_plot_v_dao in flow.py).
-    Lime outlines: forced PS from points.csv (forced_tag in step4/ps*.mat), same row order as GIS CSV.
+    Magenta markers: forced PS from points.csv (forced_tag in step4/ps*.mat). Tries ps2.mat first
+    to match flow._stamps_7 / _ps_plot_v_dao, then other step4/ps*.mat if lengths match lonlat.
     """
     for patch_dir in patch_dirs:
-        psver = _get_psver(work_dir, patch_dir, default=2)
         v_file = os.path.join(work_dir, patch_dir, 'step7/ps_plot_v-dao.mat')
         uuw_file = os.path.join(work_dir, patch_dir, 'step6/uw_phaseuw.mat')
-        ps_mat = os.path.join(work_dir, patch_dir, f'step4/ps{psver}.mat')
         out_file = os.path.join(work_dir, patch_dir, 'img_results/7_v_dao.png')
 
         if not os.path.exists(v_file):
@@ -406,10 +463,12 @@ def plot_step7(work_dir, patch_dirs):
             print(f"   [{patch_dir}] step7: v_dao length {v_dao.size} != lonlat rows {n}, skipping forced overlay")
             forced_mask = None
         else:
-            forced_mask = _load_forced_mask_ps_mat(ps_mat, n)
+            forced_mask, _ = _forced_mask_matching_lonlat(work_dir, patch_dir, n, context='step7')
 
         fig, ax = plt.subplots(figsize=(24, 12))
-        sc = ax.scatter(lonlat[:, 0], lonlat[:, 1], c=v_dao, cmap='jet_r', s=1)
+        sc = ax.scatter(
+            lonlat[:, 0], lonlat[:, 1], c=v_dao, cmap='jet_r', s=1, rasterized=True, zorder=1,
+        )
         if forced_mask is not None and np.any(forced_mask):
             _scatter_forced_outline(ax, lonlat, forced_mask)
         plt.colorbar(sc, ax=ax, label='Velocity (mm/yr)')

@@ -872,13 +872,26 @@ class StaMPSEXE:
         ts_data = sio.loadmat(os.path.join(self.config["processing_parameters"]["current_result"], "process", identity, 'step7/ps_plot_ts_v-dao.mat'))
         ph_mm = ts_data['ph_mm']
         ps2_data = sio.loadmat(os.path.join(self.config["processing_parameters"]["current_result"], "process", identity, 'step4/ps2.mat'))
-        lonlat = ps2_data['lonlat']
+        lonlat = np.asarray(ps2_data['lonlat'], dtype=float)
         n_pts = lonlat.shape[0]
+        uuw_path = os.path.join(
+            self.config["processing_parameters"]["current_result"], "process", identity,
+            'step6/uw_phaseuw.mat',
+        )
+        if os.path.exists(uuw_path):
+            try:
+                uuw = sio.loadmat(uuw_path)
+                if 'lonlat' in uuw:
+                    ll_uw = np.asarray(uuw['lonlat'], dtype=float)
+                    if ll_uw.shape[0] == n_pts and ll_uw.shape[1] >= 2:
+                        lonlat = np.ascontiguousarray(ll_uw[:, :2])
+            except Exception as _e:
+                print(f"   -> Warning: could not load uw_phaseuw lonlat, using ps2.mat: {_e}")
         forced_tag = np.zeros(n_pts, dtype=bool)
         if 'forced_tag' in ps2_data:
-            _ft = np.asarray(ps2_data['forced_tag']).reshape(-1)
+            _ft = np.asarray(ps2_data['forced_tag'], dtype=np.float64).reshape(-1)
             if _ft.size == n_pts:
-                forced_tag = _ft.astype(bool)
+                forced_tag = np.isfinite(_ft) & (_ft != 0)
         ll0 = ps2_data['ll0']
         xy = ps2_data['xy']
         coh_ps = sio.loadmat(os.path.join(self.config["processing_parameters"]["current_result"], "process", identity, 'step4/pm2.mat'))['coh_ps'].flatten()
@@ -973,16 +986,16 @@ class StaMPSEXE:
         temp_shp_path = os.path.join(temp_geom_dir, 'temp_cr.shp')
         gdf.to_file(temp_shp_path, driver='ESRI Shapefile')
 
-        # Snap points to 10m grid while preserving original point count
-        # print("   -> Snapping points to 10m grid...")
-        gdf = gpd.read_file(temp_shp_path)  # or create it manually
-        gdf = gdf.set_crs(4326)
-        if gdf.crs.is_geographic:
-            gdf = gdf.to_crs(epsg=32648)
+        # Neighbour filter in UTM — use an in-memory copy. Do not gpd.read_file(): DBF rounds
+        # LON/LAT and breaks PS grid spacing vs step7 / uw_phaseuw scatter.
+        gdf_metric = gdf.copy()
+        gdf_metric = gdf_metric.set_crs(4326, allow_override=True)
+        if gdf_metric.crs.is_geographic:
+            gdf_metric = gdf_metric.to_crs(epsg=32648)
         
         # Snap points to grid - set aggregate_overlaps=False to preserve original count
         # interpolated_data = self.snap_points_to_grid(gdf, pixel_size=10, aggregate_overlaps=False)
-        interpolated_data = gdf
+        interpolated_data = gdf_metric
 
         # Filter isolated points: keep only those with >= 5 neighbours within 100 m
         print("   -> Filtering isolated points (< 5 neighbours within 100 m)...")
@@ -1000,11 +1013,15 @@ class StaMPSEXE:
         else:
             interpolated_data = interpolated_data.dropna(subset=['VLOS'])
         
-        # Update LON and LAT columns with the new coordinates
-        interpolated_data['LON'] = None
-        interpolated_data['LAT'] = None
-        interpolated_data['LON'] = interpolated_data.geometry.x
-        interpolated_data['LAT'] = interpolated_data.geometry.y
+        # Keep StaMPS LON/LAT (ortho if requested); only rebuild WGS84 geometry from them.
+        # Replacing LON/LAT from geometry.xy after CRS round-trip warped spacing vs the PS grid.
+        _lon_keep = pd.to_numeric(interpolated_data['LON'], errors='coerce').to_numpy()
+        _lat_keep = pd.to_numeric(interpolated_data['LAT'], errors='coerce').to_numpy()
+        interpolated_data = gpd.GeoDataFrame(
+            interpolated_data.drop(columns=['geometry'], errors='ignore'),
+            geometry=gpd.points_from_xy(_lon_keep, _lat_keep, crs='EPSG:4326'),
+            crs='EPSG:4326',
+        )
         
         # Drop duplicate points based on LON and LAT (keep first occurrence)
         n_before = len(interpolated_data)
