@@ -94,13 +94,9 @@ class StaMPSExporter:
 
         # If renew_flag=0, try to use current_result from config first
         if not self.renew_flag:
-            # Check if direction is set (means we're in _process_direction, not __init__)
-            if not hasattr(self, 'direction') or not self.direction:
-                # Direction not set yet - skip folder setup, will be handled in _process_direction
-                # This prevents using wrong config when called from __init__
-                return
-            
-            # Direction is set - determine the correct project config to check (sub-project in dual-direction mode)
+            # Use inferred `direction` above (filesystem + search_parameters), not only self.direction:
+            # single-direction runs never set self.direction on the instance, which caused an early
+            # return here and left main_result_folder unset (AttributeError in _export_original).
             config_to_check = self.config
             if not self.project_name.endswith("_DESC") and not self.project_name.endswith("_ASC"):
                 # Base project: use direction-specific sub-project config
