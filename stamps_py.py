@@ -1,6 +1,7 @@
 # type: ignore
 import json
 import os
+import shutil
 import sys
 import re
 import warnings
@@ -2456,6 +2457,9 @@ class StaMPSEXE:
 
             print(f"-> CSV and Shapefile export completed for {main_folder_name}")
 
+            # Archive settings into output folder
+            self._archive_settings_to_output(orbit_main_folder, orbit_project_name, orbit_config)
+
         except Exception as e:
             import traceback
             print(f"-> Error in _process_single_orbit for {main_folder_name}: {e}")
@@ -2467,6 +2471,30 @@ class StaMPSEXE:
             self.project_name = original_project_name
             self.current_result_base = original_current_result_base
     
+    def _archive_settings_to_output(self, orbit_main_folder, orbit_project_name, orbit_config):
+        """Copy in.json and direction-specific config snapshot into output/ of the result folder."""
+        output_folder = os.path.join(orbit_main_folder, "output")
+        if not os.path.exists(output_folder):
+            return
+
+        from datetime import datetime
+        timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
+
+        dir_suffix = 'des' if orbit_project_name.endswith('_DESC') else 'asc'
+
+        # Copy in.json → in_des.json / in_asc.json
+        in_json_src = os.path.join(project_path, 'in.json')
+        if os.path.exists(in_json_src):
+            shutil.copy2(in_json_src, os.path.join(output_folder, f'in_{dir_suffix}.json'))
+
+        # Save direction-specific config → config_YYYYMMDD_HHMMSS.json
+        config_dst = os.path.join(output_folder, f'config_{timestamp}.json')
+        try:
+            with open(config_dst, 'w') as f:
+                json.dump(orbit_config, f, indent=4, default=str)
+        except Exception as e:
+            print(f"-> Warning: Failed to archive config: {e}")
+
     def run(self):
         self.csv_files = []
         

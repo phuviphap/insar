@@ -249,7 +249,7 @@ class StampsPrep:
             # Subsample for faster tree building if image is huge? 
             # For now, build on full grid.
             # To be efficient, only use valid pixels (non-zero)
-            mask = (lon_grid != 0) & (lat_grid != 0)
+            mask = (lon_grid != 0) & (lat_grid != 0) & np.isfinite(lon_grid) & np.isfinite(lat_grid)
             y_coords, x_coords = np.where(mask)
             grid_points = np.column_stack([lon_grid[mask], lat_grid[mask]])
             
