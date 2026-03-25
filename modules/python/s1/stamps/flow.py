@@ -538,11 +538,11 @@ class StaMPSStep:
             xy = xynew
             print(f"   -> Rotating by {theta * 180 / np.pi:.2f} degrees")
 
-        xy = np.array(xy, dtype=np.float32)
         sort_ix = np.lexsort((xy[:, 0], xy[:, 1]))
         xy = xy[sort_ix]
         xy = np.column_stack([np.arange(n_ps), xy])
         xy[:, 1:3] = np.round(xy[:, 1:] * 1000) / 1000
+        xy = xy.astype(np.float32)
 
         # ── Apply sort to ALL arrays at once (single indexing per array) ──────
         ph         = ph[sort_ix]
@@ -613,10 +613,57 @@ class StaMPSStep:
         if os.path.exists(hgtname):
             hgt = np.fromfile(hgtname, dtype='>f4').reshape(-1, 1)
             hgt = hgt[valid_ll][sort_ix][valid_final]
+            if self.parms.get('dem_vertical_datum', 'orthometric') == 'ellipsoidal':
+                print("   -> Applying geoid correction (ellipsoidal → orthometric)...")
+                hgt = self._apply_geoid_correction(hgt, lonlat)
             sio.savemat(os.path.join(self.current_result, self.patch_dir, f'step1/hgt{self.psver}.mat'), {'hgt': hgt})
 
+    def _apply_geoid_correction(self, hgt, lonlat):
+        """Convert ellipsoidal heights to orthometric heights via pyproj vertical CRS.
+
+        Args:
+            hgt: (n_ps, 1) float32 array of ellipsoidal heights in metres
+            lonlat: (n_ps, 2) float32 array of [longitude, latitude]
+        Returns:
+            (n_ps, 1) float32 array of orthometric heights in metres
+        """
+        try:
+            from pyproj import Transformer
+        except ImportError:
+            print("   -> Warning: pyproj not available, skipping geoid correction")
+            return hgt
+
+        model = self.parms.get('geoid_model', 'EGM2008')
+        crs_out = "EPSG:4326+3855" if model == 'EGM2008' else "EPSG:4326+5773"
+
+        def _make_transformer():
+            return Transformer.from_crs("EPSG:4979", crs_out, always_xy=True)
+
+        try:
+            transformer = _make_transformer()
+        except Exception:
+            try:
+                import pyproj
+                pyproj.network.set_network_enabled(True)
+                transformer = _make_transformer()
+            except Exception as e:
+                print(f"   -> Warning: Geoid correction failed ({e}), keeping original heights")
+                return hgt
+
+        lon = lonlat[:, 0].astype(np.float64)
+        lat = lonlat[:, 1].astype(np.float64)
+        h_ell = hgt.ravel().astype(np.float64)
+        try:
+            _, _, h_ortho = transformer.transform(lon, lat, h_ell)
+            print(f"   -> Geoid correction applied ({model}): "
+                  f"mean undulation N = {float(np.mean(h_ell - h_ortho)):.2f} m")
+            return h_ortho.astype(np.float32).reshape(-1, 1)
+        except Exception as e:
+            print(f"   -> Warning: Geoid correction transform failed ({e}), keeping original heights")
+            return hgt
+
     ########## Estimate PS coherence, phase, and range error ##########
-    
+
     def _ps_topofit(self, cpxphase, bperp, n_trial_wraps, plotflag=False, asym=None):
         """Find best-fitting range error
         Args:
@@ -1195,7 +1242,7 @@ class StaMPSStep:
             n_win:        window size
             alpha, beta:  CLAP parameters
             low_pass:     (n_win, n_win) float32 low-pass filter
-            gauss_kern_2d:(n_win, n_win) float32 circular Gaussian kernel
+            gauss_kern_2d:(7, 7) float32 Gaussian kernel matching MATLAB gausswin(7)*gausswin(7)'
             device:       torch.device
             osf_r:        oversampling radius (pixels to zero around center)
             mini_batch:   pixels per GPU mini-batch (None = auto from free VRAM)
@@ -1233,10 +1280,17 @@ class StaMPSStep:
 
         # Pre-compute constant GPU tensors
         low_pass_t = torch.from_numpy(low_pass.astype(np.float32)).to(device)
-        gk_rfft    = torch.fft.rfft2(
-            torch.from_numpy(gauss_kern_2d.astype(np.float32)).to(device))
-        gk_rfft_b  = gk_rfft[None, None]           # (1, 1, nw, nw//2+1)
-        lp_b       = low_pass_t[None, None]         # (1, 1, nw, nw)
+        lp_b       = low_pass_t[None, None]          # (1, 1, nw, nw)
+
+        # FFT-based linear convolution (same approach as CPU path) — avoids conv2d/fftshift edge cases.
+        # Full conv output = n_win + kh - 1; 'same' crop starts at kh//2.
+        kh_g      = gauss_kern_2d.shape[0]           # 7
+        nw_full_g = n_win + kh_g - 1                 # e.g. 38
+        crop_s_g  = kh_g // 2                        # 3
+        B_full_g  = np.zeros((nw_full_g, nw_full_g), dtype=np.float32)
+        B_full_g[:kh_g, :kh_g] = gauss_kern_2d
+        gk_full_rfft_t = torch.fft.rfft2(
+            torch.from_numpy(B_full_g).to(device))[None, None]  # (1,1,nw_full,nw_full//2+1)
 
         # GPU index offsets (used in primary path)
         row_off_t  = torch.arange(n_win, device=device, dtype=torch.long)
@@ -1257,7 +1311,7 @@ class StaMPSStep:
             jb_ = j_mins[bs:be].astype(np.int64)
             ri_ = ib_[:, None, None] + row_off_np[None, :, None]
             ci_ = jb_[:, None, None] + col_off_np[None, None, :]
-            w_  = ph_pad_np[ri_, ci_, :]                          # (nb, nw, nw, n_ifg)
+            w_  = np.nan_to_num(ph_pad_np[ri_, ci_, :], nan=0.0)  # MATLAB: ph(isnan(ph))=0
             bs_ = (ps_ij_all[bs:be, 0] - ib_).clip(0, n_win - 1).astype(np.int32)
             bsj_= (ps_ij_all[bs:be, 1] - jb_).clip(0, n_win - 1).astype(np.int32)
             idx_ = np.arange(nb_)
@@ -1273,8 +1327,17 @@ class StaMPSStep:
         def _gpu_compute(wins_t, nb):
             fft_t   = torch.fft.fft2(wins_t)                        # (nb*n_ifg, nw, nw)
             H       = torch.abs(fft_t).reshape(nb, n_ifg, n_win, n_win)
-            H       = torch.fft.irfft2(torch.fft.rfft2(H) * gk_rfft_b, s=(n_win, n_win))
-            H       = torch.clamp(H, min=0.0)
+            # MATLAB: H = ifftshift(filter2(B, fftshift(H))) — linear conv via FFT with zero-padding
+            # Same approach as CPU path: fftshift H, zero-pad, rfft2 multiply, crop, ifftshift.
+            H_shifted = torch.fft.fftshift(H, dim=(-2, -1))
+            H_pad = torch.zeros(nb, n_ifg, nw_full_g, nw_full_g, device=device)
+            H_pad[:, :, :n_win, :n_win] = H_shifted
+            H_conv = torch.fft.irfft2(
+                torch.fft.rfft2(H_pad) * gk_full_rfft_t, s=(nw_full_g, nw_full_g))
+            H = torch.fft.ifftshift(
+                H_conv[:, :, crop_s_g:crop_s_g + n_win, crop_s_g:crop_s_g + n_win].contiguous(),
+                dim=(-2, -1))
+            H = torch.clamp(H, min=0.0)   # guard float32 rounding negatives → NaN on H**alpha
             # Median over spatial dims per (batch, ifg) — matches clap_filt_patch.m (median(H(:)))
             H_flat  = H.reshape(nb, n_ifg, -1)
             medianH = torch.median(H_flat, dim=-1, keepdim=False).values[..., None, None]
@@ -1317,6 +1380,7 @@ class StaMPSStep:
                                (bsi_t + di).clamp(0, n_win - 1),
                                (bsj_t + dj).clamp(0, n_win - 1), :] = 0
 
+                wins_t = wins_t.nan_to_num(0.0)   # MATLAB: ph(isnan(ph))=0 in clap_filt_patch
                 wins_t = wins_t.permute(0, 3, 1, 2).contiguous().reshape(nb * n_ifg, n_win, n_win)
                 ph_filt = _gpu_compute(wins_t, nb)
 
@@ -1380,7 +1444,7 @@ class StaMPSStep:
             n_win:         window size
             alpha, beta:   CLAP parameters
             low_pass:      (n_win, n_win) float32 low-pass filter
-            gauss_kern_2d: (n_win, n_win) float32 circular Gaussian kernel
+            gauss_kern_2d: (7, 7) float32 Gaussian kernel matching MATLAB gausswin(7)*gausswin(7)'
             osf_r:         oversampling radius (pixels to zero around centre)
             mini_batch:    pixels per batch
         Returns:
@@ -1394,9 +1458,16 @@ class StaMPSStep:
 
         ph_out = np.zeros((n_ps, n_ifg), dtype=np.complex64)
 
-        gk_rfft = srfft2(gauss_kern_2d, workers=-1)
-        lp_b    = np.asarray(low_pass, dtype=np.float32)[None, None, :, :]   # (1,1,nw,nw)
-        gk_b    = gk_rfft[None, None, :, :]                                   # (1,1,nw,nw//2+1)
+        lp_b = np.asarray(low_pass, dtype=np.float32)[None, None, :, :]   # (1,1,nw,nw)
+
+        # FFT-based linear convolution matching MATLAB filter2(B, fftshift(H)) with zero-padding.
+        # Full conv output size = n_win + kh - 1; 'same' crop starts at kh//2.
+        kh      = gauss_kern_2d.shape[0]        # 7
+        nw_full = n_win + kh - 1                # e.g. 38 for n_win=32
+        crop_s  = kh // 2                       # 3
+        B_full  = np.zeros((nw_full, nw_full), dtype=np.float32)
+        B_full[:kh, :kh] = gauss_kern_2d        # kernel at top-left for FFT conv
+        gk_full_rfft = srfft2(B_full, workers=-1)[None, None, :, :]  # (1,1,nw_full,nw_full//2+1)
 
         ph_pad  = np.pad(ph_grid, ((0, n_win), (0, n_win), (0, 0)), mode='constant')
 
@@ -1411,7 +1482,7 @@ class StaMPSStep:
             jb_ = j_mins[bs:be].astype(np.int64)
             ri_ = ib_[:, None, None] + row_off[None, :, None]
             ci_ = jb_[:, None, None] + col_off[None, None, :]
-            w_  = ph_pad[ri_, ci_, :]                              # (nb, nw, nw, n_ifg)
+            w_  = np.nan_to_num(ph_pad[ri_, ci_, :], nan=0.0)     # MATLAB: ph(isnan(ph))=0
             bs_ = (ps_ij_all[bs:be, 0] - ib_).clip(0, n_win - 1).astype(np.int32)
             bj_ = (ps_ij_all[bs:be, 1] - jb_).clip(0, n_win - 1).astype(np.int32)
             idx_ = np.arange(nb_)
@@ -1442,9 +1513,18 @@ class StaMPSStep:
                 fft_b  = sfft2(wins_r, workers=-1)                  # (nb*n_ifg, nw, nw)
 
                 H = np.abs(fft_b).reshape(nb, n_ifg, n_win, n_win).astype(np.float32)
-                H = sirfft2(srfft2(H, axes=(-2,-1), workers=-1) * gk_b,
-                            s=(n_win, n_win), axes=(-2,-1), workers=-1)
-                np.maximum(H, 0.0, out=H)
+                # MATLAB: H = ifftshift(filter2(B, fftshift(H)))
+                # Linear convolution via FFT with zero-padding — fast (multi-threaded)
+                # and accurate (matches MATLAB filter2, no circular wrap-around).
+                H_shifted = np.fft.fftshift(H, axes=(-2, -1))
+                H_pad = np.zeros((nb, n_ifg, nw_full, nw_full), dtype=np.float32)
+                H_pad[:, :, :n_win, :n_win] = H_shifted
+                H_conv = sirfft2(srfft2(H_pad, axes=(-2, -1), workers=-1) * gk_full_rfft,
+                                  s=(nw_full, nw_full), axes=(-2, -1), workers=-1)
+                H = np.fft.ifftshift(
+                    H_conv[:, :, crop_s:crop_s + n_win, crop_s:crop_s + n_win],
+                    axes=(-2, -1))
+                np.maximum(H, 0.0, out=H)   # guard float32 rounding negatives → NaN on H**alpha
 
                 # Median over spatial dims per (batch, ifg) — matches clap_filt_patch.m (median(H(:)))
                 medianH = np.median(H.reshape(nb, n_ifg, -1), axis=-1, keepdims=True)[
@@ -2239,15 +2319,10 @@ class StaMPSStep:
                     j_maxs = np.minimum(j_mins + self.n_win - 1, self.n_j - 1)
                     j_mins = np.maximum(j_mins - np.maximum(j_maxs - (self.n_j - 1), 0), 0)
 
-                    # Pre-compute 2D Gaussian kernel
+                    # Pre-compute 2D Gaussian kernel — plain 7x7 outer product matching
+                    # MATLAB gausswin(7)*gausswin(7)' used in clap_filt_patch.m
                     gausswin_7 = windows.gaussian(7, std=1.2)
-                    _g7 = (gausswin_7 / gausswin_7.sum()).astype(np.float32)
-                    _r7 = len(gausswin_7) // 2
-                    _gauss_kern_2d = np.zeros((self.n_win, self.n_win), dtype=np.float32)
-                    _gauss_kern_2d[:_r7+1, :_r7+1] = np.outer(_g7[_r7:], _g7[_r7:])
-                    _gauss_kern_2d[:_r7+1, -_r7:]  = np.outer(_g7[_r7:], _g7[:_r7])
-                    _gauss_kern_2d[-_r7:,  :_r7+1] = np.outer(_g7[:_r7], _g7[_r7:])
-                    _gauss_kern_2d[-_r7:,  -_r7:]  = np.outer(_g7[:_r7], _g7[:_r7])
+                    _gauss_kern_2d = np.outer(gausswin_7, gausswin_7).astype(np.float32)
 
                     _ph_grid = pm['ph_grid']
                     _nw      = self.n_win
@@ -2679,35 +2754,6 @@ class StaMPSStep:
             print(f'      -> {np.sum(ix_weed)} PS kept after weeding zero elevation')
         
         xy_weed = xy2[ix_weed.flatten(), :]
-        n_ps = np.sum(ix_weed)
-        
-        # Find unique coordinates and their indices
-        ix_weed_num = np.where(ix_weed)[0]
-        _, group_labels, group_sizes_all = np.unique(
-            xy_weed[:, 1:3], axis=0, return_inverse=True, return_counts=True)
-        unique_indices = np.flatnonzero(group_sizes_all[group_labels] == 1)  # single-member groups
-        dups = np.flatnonzero(group_sizes_all[group_labels] > 1)
-
-        if dups.size > 0:
-            # Vectorized duplicate removal: sort-based groupby-argmax, no Python loop
-            # Forced PS get a +2 bonus so they are always preferred over non-forced (coh ∈ [0,1])
-            forced_local = forced_tag2[ix_weed_num] == 1
-            eff_coh = coh_ps2[ix_weed_num].astype(np.float32) + forced_local.astype(np.float32) * 2.0
-
-            # Sort by (group ASC, eff_coh DESC) → keeper is first element of each group
-            sort_order = np.lexsort((-eff_coh, group_labels))
-            ranks = np.empty(len(sort_order), dtype=np.int64)
-            ranks[sort_order] = np.arange(len(sort_order), dtype=np.int64)
-
-            group_sizes = np.bincount(group_labels)
-            group_starts = np.concatenate([[0], np.cumsum(group_sizes[:-1])])
-            is_keeper = ranks == group_starts[group_labels]
-
-            removed_global = ix_weed_num[~is_keeper]
-            ix_weed[removed_global] = False
-            xy_weed = xy2[ix_weed.flatten(), :]
-            print(f'         -> {(~is_keeper).sum()} PS with duplicate coordinates removed')
-
         n_ps = len(xy_weed)
         ix_weed2 = np.ones((n_ps, 1), dtype=bool)
         ix_weed2[:, 0] = True

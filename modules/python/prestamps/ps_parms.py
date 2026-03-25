@@ -116,7 +116,9 @@ class Parms:
             'scla_method': 'L2',
             'scla_deramp': 'n',
             'subtr_tropo': 'n',
-            'tropo_method': 'a_l'
+            'tropo_method': 'a_l',
+            'dem_vertical_datum': 'orthometric',
+            'geoid_model': 'EGM2008'
         }
         
         # Set SB-specific defaults

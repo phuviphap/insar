@@ -71,7 +71,9 @@
             "unwrap_parallel": true,
             "scla_deramp": "y",
             "subtr_tropo": "y",
-            "scn_time_win": 365
+            "scn_time_win": 365,
+            "dem_vertical_datum": "orthometric",
+            "geoid_model": "EGM2008"
         }
     },
     "tomo": {
