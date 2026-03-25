@@ -129,8 +129,17 @@ class RefinedIRLSSolver:
         sink_idx = num_loops
         ncol1 = ncol - 1
 
-        row_c = costs['row_costs'] if costs is not None else np.ones((nrow-1, ncol))
-        col_c = costs['col_costs'] if costs is not None else np.ones((nrow, ncol1))
+        if costs is not None:
+            # StaMPS costs = variance (sigsq). High variance = noisy = low quality.
+            # MST minimizes total edge weight, so it prefers LOW-cost edges.
+            # We WANT branch cuts on high-variance (low-coherence) areas → invert so
+            # high-variance gets LOW cost and is preferred by the minimum spanning tree.
+            eps = np.float64(1e-6)
+            row_c = 1.0 / (costs['row_costs'].astype(np.float64) + eps)
+            col_c = 1.0 / (costs['col_costs'].astype(np.float64) + eps)
+        else:
+            row_c = np.ones((nrow-1, ncol))
+            col_c = np.ones((nrow, ncol1))
 
         # Primal vertical edges (row_costs) cross dual horizontal edges
         # For (i,j): u=loop(i,j-1), v=loop(i,j)
