@@ -874,6 +874,13 @@ class StaMPSEXE:
         ps2_data = sio.loadmat(os.path.join(self.config["processing_parameters"]["current_result"], "process", identity, 'step4/ps2.mat'))
         lonlat = np.asarray(ps2_data['lonlat'], dtype=float)
         n_pts = lonlat.shape[0]
+        forced_tag = np.zeros(n_pts, dtype=bool)
+        if 'forced_tag' in ps2_data:
+            _ft = np.asarray(ps2_data['forced_tag'], dtype=np.float64).reshape(-1)
+            if _ft.size == n_pts:
+                forced_tag = np.isfinite(_ft) & (_ft != 0)
+        n_forced_stack = int(forced_tag.sum())
+        # uw_phaseuw lon/lat matches unwrap stack but is pixel-geocoded; ps2 keeps survey lon/lat for forced PS
         uuw_path = os.path.join(
             self.config["processing_parameters"]["current_result"], "process", identity,
             'step6/uw_phaseuw.mat',
@@ -884,14 +891,11 @@ class StaMPSEXE:
                 if 'lonlat' in uuw:
                     ll_uw = np.asarray(uuw['lonlat'], dtype=float)
                     if ll_uw.shape[0] == n_pts and ll_uw.shape[1] >= 2:
-                        lonlat = np.ascontiguousarray(ll_uw[:, :2])
+                        ll_uw = np.ascontiguousarray(ll_uw[:, :2])
+                        use_uw = ~forced_tag
+                        lonlat[use_uw] = ll_uw[use_uw]
             except Exception as _e:
                 print(f"   -> Warning: could not load uw_phaseuw lonlat, using ps2.mat: {_e}")
-        forced_tag = np.zeros(n_pts, dtype=bool)
-        if 'forced_tag' in ps2_data:
-            _ft = np.asarray(ps2_data['forced_tag'], dtype=np.float64).reshape(-1)
-            if _ft.size == n_pts:
-                forced_tag = np.isfinite(_ft) & (_ft != 0)
         ll0 = ps2_data['ll0']
         xy = ps2_data['xy']
         coh_ps = sio.loadmat(os.path.join(self.config["processing_parameters"]["current_result"], "process", identity, 'step4/pm2.mat'))['coh_ps'].flatten()
@@ -925,8 +929,21 @@ class StaMPSEXE:
         inc = inc[mask]
         forced_masked = forced_tag[mask].astype(np.uint8)
 
+        forced_survey_path = os.path.join(
+            self.config["processing_parameters"]["current_result"],
+            "process",
+            identity,
+            "forced_survey.ll",
+        )
+        has_forced_survey = os.path.exists(forced_survey_path)
+
         if ortho is not None and ortho == 'ortho':
-            lonlat = lonlat - lonlat_err
+            ll_adj = lonlat - lonlat_err
+            if has_forced_survey:
+                fm = np.asarray(forced_masked).astype(bool).reshape(-1)
+                lonlat = np.where(fm[:, None], lonlat, ll_adj)
+            else:
+                lonlat = ll_adj
             hgt = hgt + dem_err.T
         
         # Format data
@@ -975,6 +992,19 @@ class StaMPSEXE:
         d_cols = [c for c in gis_data.columns if c.startswith('D') and len(c) == 9]
         cols_to_keep = [col for col in required_cols if col in gis_data.columns] + d_cols
         gis_data = gis_data[cols_to_keep]
+
+        # Forced-only table: StaMPS VLOS (step7 ps_plot_v-dao), same columns as *_cr.csv stage — always
+        # written when stack has forced PS, so points are still available if later GIS filters drop them.
+        scalar_base_for_paths = csv_filename.replace('_cr', '')
+        if n_forced_stack > 0 and 'FORCED' in gis_data.columns:
+            _gf = pd.to_numeric(gis_data['FORCED'], errors='coerce').fillna(0)
+            forced_stamps = gis_data[_gf != 0].copy()
+            forced_stamps_path = os.path.splitext(scalar_base_for_paths)[0] + '_forced_stamps.csv'
+            forced_stamps.to_csv(forced_stamps_path, index=False)
+            print(
+                f"   -> Forced PS (StaMPS VLOS, pre-neighbour filter) saved to {forced_stamps_path} "
+                f"({len(forced_stamps)} rows)"
+            )
         
         gis_data.to_csv(csv_filename, index=False) #need to save file for CRLink
         gdf = gpd.GeoDataFrame(
@@ -1178,6 +1208,21 @@ class StaMPSEXE:
         
         gis_data_scalar.to_csv(scalar_csv_path, index=False)
         print(f"   -> Scalar CSV saved to {scalar_csv_path}")
+        if 'FORCED' in gis_data_scalar.columns:
+            _f = pd.to_numeric(gis_data_scalar['FORCED'], errors='coerce').fillna(0)
+            forced_scalar = gis_data_scalar[_f != 0].copy()
+            forced_csv_path = os.path.splitext(scalar_csv_path)[0] + '_forced.csv'
+            forced_scalar.to_csv(forced_csv_path, index=False)
+            print(
+                f"   -> Forced PS CSV (same columns as scalar) saved to {forced_csv_path} "
+                f"({len(forced_scalar)} rows)"
+            )
+            if len(forced_scalar) == 0 and n_forced_stack > 0:
+                print(
+                    "   -> Warning: scalar pipeline dropped all forced PS; use *_forced_stamps.csv for StaMPS lon/lat/VLOS"
+                )
+        else:
+            print("   -> Warning: no FORCED column in scalar export; skipped *_forced.csv")
         
         # Save shapefile with scalar values (before vector conversion)
         print("   -> Saving shapefile with scalar values...")

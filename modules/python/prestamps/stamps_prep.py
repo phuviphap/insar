@@ -266,18 +266,20 @@ class StampsPrep:
             # 0.01 degree is ~1km, reasonable threshold?
             valid = dist < 0.1 
             
-            patch_points = {} # patch_name -> list of (y, x)
+            patch_points = {}  # patch_name -> list of (y, x, survey_lon, survey_lat)
             for i in range(len(df)):
                 if not valid[i]: continue
                 
                 # Convert to 1-based for Stamps/mt_extract_cands compatibility
                 y1, x1 = res_y[i] + 1, res_x[i] + 1
+                slon = float(df['lon'].iloc[i])
+                slat = float(df['lat'].iloc[i])
                 
                 target_patches = self._get_patch_for_pixel(y1, x1)
                 for p_name in target_patches:
                     if p_name not in patch_points:
                         patch_points[p_name] = []
-                    patch_points[p_name].append((y1, x1))
+                    patch_points[p_name].append((y1, x1, slon, slat))
             
             print(f"   -> Successfully mapped {len(patch_points)} patches with forced points.")
             return patch_points

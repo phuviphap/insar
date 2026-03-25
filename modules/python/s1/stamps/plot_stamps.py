@@ -470,7 +470,19 @@ def plot_step7(work_dir, patch_dirs):
             lonlat[:, 0], lonlat[:, 1], c=v_dao, cmap='jet_r', s=1, rasterized=True, zorder=1,
         )
         if forced_mask is not None and np.any(forced_mask):
-            _scatter_forced_outline(ax, lonlat, forced_mask)
+            # Forced markers: use step4/ps2 lon/lat (survey from points.csv when forced_survey.ll was used)
+            ll_mark = np.asarray(lonlat, dtype=float).copy()
+            try:
+                p2p = os.path.join(work_dir, patch_dir, 'step4/ps2.mat')
+                if os.path.exists(p2p):
+                    ps2x = sio.loadmat(p2p)
+                    if 'lonlat' in ps2x:
+                        ll2 = np.asarray(ps2x['lonlat'], dtype=float)
+                        if ll2.shape[0] == n and ll2.shape[1] >= 2:
+                            ll_mark[forced_mask] = ll2[forced_mask, :2]
+            except Exception:
+                pass
+            _scatter_forced_outline(ax, ll_mark, forced_mask)
         plt.colorbar(sc, ax=ax, label='Velocity (mm/yr)')
         if forced_mask is not None and np.any(forced_mask):
             h, lab = ax.get_legend_handles_labels()

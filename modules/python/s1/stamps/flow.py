@@ -601,6 +601,31 @@ class StaMPSStep:
         else:
             forced_tag = np.zeros((n_ps, 1), dtype=np.uint8)
 
+        # Survey lon/lat from points.csv (forced_survey.ll from mt_extract_cands). PSLonLat fills
+        # pscands.1.ll with the geocoded radar pixel centre, which is often offset from the true CR/GPS.
+        survey_path = os.path.join(self.current_result, self.patch_dir, 'forced_survey.ll')
+        if os.path.exists(survey_path):
+            try:
+                surv = pd.read_csv(
+                    survey_path, sep=r'\s+', header=None, dtype=np.float64, engine='c'
+                ).values
+                ix = np.where(forced_tag.flatten() == 1)[0]
+                if surv.shape[0] == len(ix) and surv.shape[1] >= 2:
+                    lonlat = lonlat.copy()
+                    lonlat[ix, 0] = surv[:, 0].astype(np.float32, copy=False)
+                    lonlat[ix, 1] = surv[:, 1].astype(np.float32, copy=False)
+                    print(
+                        f"   -> Forced PS: {len(ix)} point(s) use survey lon/lat from points.csv "
+                        f"(forced_survey.ll), not PSLonLat pixel centres"
+                    )
+                elif len(ix) > 0:
+                    print(
+                        f"   -> Warning: forced_survey.ll rows ({surv.shape[0]}) != forced PS count "
+                        f"({len(ix)}); survey coordinates not applied"
+                    )
+            except Exception as _e:
+                print(f"   -> Warning: could not apply forced_survey.ll: {_e}")
+
         # ── Filter 1: lonlat NaN (boolean indexing — no array copy overhead) ──
         valid_ll = ~np.isnan(lonlat).any(axis=1)
         # Keep forced (points.csv) candidates with valid coordinates for downstream GIS

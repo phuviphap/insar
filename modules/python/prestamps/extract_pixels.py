@@ -224,10 +224,23 @@ class MTExtractCands:
                         for _ in range(natural_count):
                             f_forced.write("0\n")
 
+                    survey_ll_path = "forced_survey.ll"
+                    survey_rows = []
+
+                    def _forced_yx(fp):
+                        if fp is None:
+                            return None, None
+                        if len(fp) == 4:
+                            return int(fp[0]), int(fp[1])
+                        return int(fp[0]), int(fp[1])
+
                     with open("pscands.1.ij", "a") as f_ij:
-                        for y, x in forced_points:
+                        for fp in forced_points:
+                            y, x = _forced_yx(fp)
                             last_id += 1
                             f_ij.write(f"{last_id} {y} {x}\n")
+                            if len(fp) == 4:
+                                survey_rows.append((float(fp[2]), float(fp[3])))
                     
                     # Also append to pscands.1.da and pscands.1.forced
                     if os.path.exists("pscands.1.da"):
@@ -238,6 +251,11 @@ class MTExtractCands:
                                     f_da.write("0.010000\n")
                                     # Mark as forced point (1)
                                     f_forced.write("1\n")
+
+                    if survey_rows:
+                        with open(survey_ll_path, "w") as fs:
+                            for slon, slat in survey_rows:
+                                fs.write(f"{slon} {slat}\n")
                     
                     # Log the addition to the main log file
                     if self.log_file:
