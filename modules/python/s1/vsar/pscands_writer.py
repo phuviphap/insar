@@ -233,7 +233,7 @@ class PscandsWriter:
         if fmt == "text":
             with open(path, "a") as fh:
                 for lon, lat in ds_ll:
-                    fh.write(f"{lon:.8f} {lat:.8f}\n")
+                    fh.write(f"{lon:.16f} {lat:.16f}\n")
         else:
             # Binary float32: lon then lat, native endian
             data = ds_ll.astype(np.float32).flatten()

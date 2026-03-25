@@ -7500,7 +7500,73 @@ class StaMPSStep:
             # print(f"            -> Saved corrected unwrapped phase to: {corrected_filename}")
         
         return ph_uw_all, np.zeros((n_ifg, 1))
-    
+
+    def _estimate_wrapped_linear_trend(self, ph_w, xy):
+        """
+        Estimate linear spatial trend (ramp) per interferogram from wrapped phase.
+        Uses robust wrapped-difference gradient estimation so it works even on
+        first iteration (before step7 ph_ramp is available).
+        Prevents MCF from placing evenly-spaced branch cuts along the ramp.
+
+        Parameters
+        ----------
+        ph_w : (n_ps, n_ifg) complex array — unit-magnitude wrapped phase
+        xy   : (n_ps, 3) array — columns [index, x_east, y_north] in metres
+
+        Returns
+        -------
+        trend : (n_ps, n_ifg) float32 — linear ramp in radians
+        """
+        n_ps, n_ifg = ph_w.shape
+        x = xy[:, 1].astype(np.float64)
+        y = xy[:, 2].astype(np.float64)
+        x_mean, y_mean = np.mean(x), np.mean(y)
+        x_std = np.std(x) + 1e-10
+        y_std = np.std(y) + 1e-10
+
+        trend = np.zeros((n_ps, n_ifg), dtype=np.float32)
+
+        # --- sort once for x and y gradient estimation ---
+        sort_x = np.argsort(x)
+        x_sx = x[sort_x]; y_sx = y[sort_x]
+        dx = np.diff(x_sx)
+        dy_sx = np.abs(np.diff(y_sx))
+        valid_x_pairs = (dy_sx < y_std * 0.5) & (dx > 1.0)   # close in y, separated in x
+
+        sort_y = np.argsort(y)
+        x_sy = x[sort_y]; y_sy = y[sort_y]
+        dy = np.diff(y_sy)
+        dx_sy = np.abs(np.diff(x_sy))
+        valid_y_pairs = (dx_sy < x_std * 0.5) & (dy > 1.0)   # close in x, separated in y
+
+        for k in range(n_ifg):
+            ph_k = ph_w[:, k]
+            valid_ps = np.abs(ph_k) > 0
+            if np.sum(valid_ps) < 10:
+                continue
+
+            # --- x gradient (easting) ---
+            ph_sx = ph_k[sort_x]
+            active_x = valid_x_pairs & (np.abs(ph_sx[:-1]) > 0) & (np.abs(ph_sx[1:]) > 0)
+            if np.sum(active_x) > 5:
+                d_ph_x = np.angle(ph_sx[1:][active_x] * np.conj(ph_sx[:-1][active_x]))
+                grad_x = float(np.median(d_ph_x / dx[active_x]))
+            else:
+                grad_x = 0.0
+
+            # --- y gradient (northing) ---
+            ph_sy = ph_k[sort_y]
+            active_y = valid_y_pairs & (np.abs(ph_sy[:-1]) > 0) & (np.abs(ph_sy[1:]) > 0)
+            if np.sum(active_y) > 5:
+                d_ph_y = np.angle(ph_sy[1:][active_y] * np.conj(ph_sy[:-1][active_y]))
+                grad_y = float(np.median(d_ph_y / dy[active_y]))
+            else:
+                grad_y = 0.0
+
+            trend[:, k] = (grad_x * (x - x_mean) + grad_y * (y - y_mean)).astype(np.float32)
+
+        return trend
+
     def _ps_unwrap(self):
         print("   -> Unwrapping...")
         small_baseline_flag = self.parms.get('small_baseline_flag')
@@ -7720,10 +7786,20 @@ class StaMPSStep:
                 else:
                     options['unwrap_method'] = '3D'
 
+        # Pre-detrend: estimate and subtract linear spatial ramp from wrapped phase
+        # to prevent MCF from creating evenly-spaced branch cuts along orbital/atmospheric ramp.
+        # The trend is added back to the unwrapped phase after _uw_3d.
+        ph_w_in = ph_w[:, unwrap_ifg_index]
+        ph_trend = self._estimate_wrapped_linear_trend(ph_w_in, ps['xy'])
+        ph_w_in = ph_w_in * np.exp(-1j * ph_trend)
+
         # Perform unwrapping (IRLS/SNAPHU selection is handled in _uw_3d)
-        ph_uw_some, msd_some = self._uw_3d(ph_w[:, unwrap_ifg_index], ps['xy'], day,
+        ph_uw_some, msd_some = self._uw_3d(ph_w_in, ps['xy'], day,
                                             ifgday_ix[unwrap_ifg_index, :],
                                             ps['bperp'][:, unwrap_ifg_index][0], options)
+
+        # Add back linear trend to unwrapped phase
+        ph_uw_some = ph_uw_some + ph_trend
 
         # Initialize output arrays
         ph_uw = np.zeros((ps['n_ps'][0][0], ps['n_ifg'][0][0]), dtype=np.float32)
