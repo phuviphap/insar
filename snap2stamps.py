@@ -266,9 +266,13 @@ class Manager:
                     with open(self.config['cache_files']['baseline_cache'], 'w') as f:
                         f.close()
                 if bool(self.reest_flag) and bool(self.renew_flag):
-                    shutil.rmtree(self.config['project_definition']['coreg_folder'])
-                    shutil.rmtree(self.config['project_definition']['ifg_folder'])
-                    
+                    for _folder_key in ('coreg_folder', 'ifg_folder'):
+                        _folder = self.config['project_definition'].get(_folder_key, '')
+                        if _folder and os.path.exists(_folder):
+                            shutil.rmtree(_folder)
+                            os.makedirs(_folder, exist_ok=True)
+                    print("-> reestimate+renew=1: Cleaned process/coreg and process/ifg folders.")
+
                 time.sleep(2)
                 # Call CoregIFG once - it will process both DESCENDING and ASCENDING internally
                 CoregIFG(self.max_perp, self.process_range, self.project_name).process()
@@ -419,9 +423,13 @@ class Manager:
                 with open(self.config['cache_files']['baseline_cache'], 'w') as f:
                     f.close()
             if bool(self.reest_flag) and bool(self.renew_flag):
-                shutil.rmtree(self.config['project_definition']['coreg_folder'])
-                shutil.rmtree(self.config['project_definition']['ifg_folder'])
-                
+                for _folder_key in ('coreg_folder', 'ifg_folder'):
+                    _folder = self.config['project_definition'].get(_folder_key, '')
+                    if _folder and os.path.exists(_folder):
+                        shutil.rmtree(_folder)
+                        os.makedirs(_folder, exist_ok=True)
+                print("-> reestimate+renew=1: Cleaned process/coreg and process/ifg folders.")
+
             time.sleep(2)
             CoregIFG(self.max_perp, self.process_range, self.project_name).process()
             print('\n')

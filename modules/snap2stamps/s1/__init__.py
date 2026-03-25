@@ -156,22 +156,31 @@ class S1Manager:
                     broken_cache = self.config['cache_files'].get('broken_cache')
                     if broken_cache and os.path.exists(broken_cache):
                         with open(broken_cache, 'w') as f: pass
-                    # Remove all .dim/.data in coreg and ifg folders (direction subfolders)
-                    for folder_key in ('coreg_folder', 'ifg_folder'):
-                        base = self.config['project_definition'].get(folder_key, '')
-                        if not base:
-                            continue
-                        for subdir in os.listdir(base) if os.path.exists(base) else []:
-                            subpath = os.path.join(base, subdir)
-                            if not os.path.isdir(subpath):
+                    if bool(self.renew_flag):
+                        # Full clean: remove entire coreg/ifg folders then recreate
+                        for folder_key in ('coreg_folder', 'ifg_folder'):
+                            folder = self.config['project_definition'].get(folder_key, '')
+                            if folder and os.path.exists(folder):
+                                shutil.rmtree(folder)
+                                os.makedirs(folder, exist_ok=True)
+                        print("-> reestimate+renew=1: Cleaned process/coreg and process/ifg folders.")
+                    else:
+                        # Partial clean: remove only .dim/.data products
+                        for folder_key in ('coreg_folder', 'ifg_folder'):
+                            base = self.config['project_definition'].get(folder_key, '')
+                            if not base:
                                 continue
-                            for item in os.listdir(subpath):
-                                item_path = os.path.join(subpath, item)
-                                if item.endswith('.dim'):
-                                    os.remove(item_path)
-                                elif item.endswith('.data') and os.path.isdir(item_path):
-                                    shutil.rmtree(item_path)
-                    print("-> reestimate=1: Cleaned coreg/ifg folders and caches.")
+                            for subdir in os.listdir(base) if os.path.exists(base) else []:
+                                subpath = os.path.join(base, subdir)
+                                if not os.path.isdir(subpath):
+                                    continue
+                                for item in os.listdir(subpath):
+                                    item_path = os.path.join(subpath, item)
+                                    if item.endswith('.dim'):
+                                        os.remove(item_path)
+                                    elif item.endswith('.data') and os.path.isdir(item_path):
+                                        shutil.rmtree(item_path)
+                        print("-> reestimate=1: Cleaned .dim/.data from coreg/ifg folders.")
                 CoregIFG(self.max_perp, self.process_range, self.project_name).process()
 
             # Run StaMPS export
