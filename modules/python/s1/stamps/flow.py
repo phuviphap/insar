@@ -117,6 +117,100 @@ def _clap_strip_worker(args):
     return row_start, row_end, ph_filtered[pad_top:trim_end, :, :]
 
 
+def _ps_weed_arc_noise_smooth(
+    dph_space,
+    W_mat,
+    W_loo,
+    G_all,
+    W_sqrt_all,
+    GwTGw_all,
+    GwT_all,
+):
+    """Vectorized StaMPS arc noise smoothing (two weighted LS passes per epoch).
+
+    Uses chunked (n_edge,) processing so memory stays ~O(chunk * n_use^2). When CUDA is
+    available and a conservative memory estimate fits, chunks run on the GPU; otherwise
+    NumPy (multi-threaded BLAS) is used. No user flags — behavior is automatic.
+    """
+    n_edge, n_use = dph_space.shape
+    dph_smooth2 = (dph_space @ W_loo.T).astype(np.complex64)
+    if n_use == 0:
+        return np.zeros((n_edge, 0), dtype=np.complex64), dph_smooth2
+
+    dph_smooth = np.zeros((n_edge, n_use), dtype=np.complex64)
+    chunk = max(1, min(n_edge, int(200_000_000 // max(1, n_use * n_use * 8))))
+
+    torch_mod = None
+    use_cuda = False
+    dev = None
+    try:
+        import torch
+
+        torch_mod = torch
+        if torch.cuda.is_available():
+            dev = torch.device("cuda")
+            est_peak = chunk * n_use * n_use * 40 + (n_use ** 3) * 256
+            try:
+                free_b, _ = torch.cuda.mem_get_info()
+                use_cuda = est_peak < 0.40 * float(free_b)
+            except Exception:
+                use_cuda = n_edge * n_use < 800_000
+    except Exception:
+        pass
+
+    if use_cuda and torch_mod is not None and dev is not None:
+        G_t = torch_mod.from_numpy(G_all).to(dev)
+        GwTGw_t = torch_mod.from_numpy(GwTGw_all).to(dev)
+        GwT_t = torch_mod.from_numpy(GwT_all).to(dev)
+        Wsqrt_t = torch_mod.from_numpy(W_sqrt_all).to(dev)
+        Wm_c = torch_mod.from_numpy(W_mat).to(dev, torch_mod.complex64)
+        cuda_ok = True
+        try:
+            for e0 in range(0, n_edge, chunk):
+                e1 = min(e0 + chunk, n_edge)
+                ds = torch_mod.from_numpy(dph_space[e0:e1]).to(dev, torch_mod.complex64)
+                dmean = ds @ Wm_c.T
+                dma = torch_mod.angle(
+                    ds.unsqueeze(1) * torch_mod.conj(dmean).unsqueeze(2)
+                )
+                bw = dma.permute(1, 2, 0) * Wsqrt_t.unsqueeze(2)
+                rhs = torch_mod.einsum("uik,uke->uie", GwT_t, bw)
+                m = torch_mod.linalg.solve(GwTGw_t, rhs)
+                fit = torch_mod.einsum("uki,uie->uke", G_t, m)
+                dma2 = torch_mod.angle(
+                    torch_mod.exp(1j * (dma - fit.permute(2, 0, 1).contiguous()))
+                )
+                bw2 = dma2.permute(1, 2, 0) * Wsqrt_t.unsqueeze(2)
+                rhs2 = torch_mod.einsum("uik,uke->uie", GwT_t, bw2)
+                m2 = torch_mod.linalg.solve(GwTGw_t, rhs2)
+                sm = dmean * torch_mod.exp(1j * (m[:, 0, :] + m2[:, 0, :]).T)
+                dph_smooth[e0:e1, :] = sm.detach().cpu().numpy()
+        except RuntimeError:
+            cuda_ok = False
+            if torch_mod.cuda.is_available():
+                torch_mod.cuda.empty_cache()
+            dph_smooth.fill(0)
+        if cuda_ok:
+            return dph_smooth, dph_smooth2
+
+    for e0 in range(0, n_edge, chunk):
+        e1 = min(e0 + chunk, n_edge)
+        ds = dph_space[e0:e1]
+        dmean = ds @ W_mat.T
+        dma = np.angle(ds[:, np.newaxis, :] * np.conj(dmean)[:, :, np.newaxis])
+        bw = dma.transpose(1, 2, 0) * W_sqrt_all[:, :, np.newaxis]
+        rhs = np.einsum("uik,uke->uie", GwT_all, bw)
+        m = np.linalg.solve(GwTGw_all, rhs)
+        fit = np.einsum("uki,uie->uke", G_all, m)
+        dma2 = np.angle(np.exp(1j * (dma - np.transpose(fit, (2, 0, 1)))))
+        bw2 = dma2.transpose(1, 2, 0) * W_sqrt_all[:, :, np.newaxis]
+        rhs2 = np.einsum("uik,uke->uie", GwT_all, bw2)
+        m2 = np.linalg.solve(GwTGw_all, rhs2)
+        dph_smooth[e0:e1, :] = dmean * np.exp(1j * (m[:, 0, :] + m2[:, 0, :]).T)
+
+    return dph_smooth, dph_smooth2
+
+
 def _matlab_polyfit_polyval_deg3(x, y, x_eval):
     """Match MATLAB [p,S,mu]=polyfit(x,y,3); polyval(p,x_eval,[],mu) (StaMPS ps_select.m)."""
     x = np.asarray(x, dtype=np.float64).ravel()
@@ -2839,64 +2933,34 @@ class StaMPSStep:
 
             if small_baseline_flag != 'y':
                 print("      -> Estimating noise for all arcs...")
-                dph_smooth = np.zeros((n_edge, n_use), dtype=np.complex64)
-
-                # ------------------------------------------------------------------
-                # Vectorized noise estimation — precompute all per-epoch quantities
-                # outside the Python loop to avoid redundant work each iteration.
-                # ------------------------------------------------------------------
-
                 # (n_use, n_use) Gaussian weight matrix, normalized per row
-                days_use = day[ifg_index].astype(np.float64)               # (n_use,)
-                time_diff_mat = days_use[:, None] - days_use[None, :]      # (n_use, n_use)
-                W_mat = np.exp(-(time_diff_mat**2) / (2.0 * time_win**2))  # (n_use, n_use)
+                days_use = day[ifg_index].astype(np.float64)
+                time_diff_mat = days_use[:, None] - days_use[None, :]
+                W_mat = np.exp(-(time_diff_mat**2) / (2.0 * time_win**2))
                 W_mat /= W_mat.sum(axis=1, keepdims=True)
 
-                # All weighted-mean phasors in one matmul  (n_edge, n_use)
-                dph_mean_all = dph_space @ W_mat.T
+                G_all = np.concatenate(
+                    [
+                        np.ones((n_use, n_use, 1), dtype=np.float64),
+                        time_diff_mat[:, :, np.newaxis],
+                    ],
+                    axis=2,
+                )
+                W_sqrt_all = np.sqrt(W_mat)
+                G_w_all = G_all * W_sqrt_all[:, :, None]
+                GwTGw_all = np.einsum('ijk,ijl->ikl', G_w_all, G_w_all)
+                GwT_all = G_w_all.transpose(0, 2, 1)
 
-                # Precompute G, W_sqrt, G_w, GwTGw, GwT for every target epoch
-                ones_col = np.ones(n_use, dtype=np.float64)
-                G_all = np.stack(
-                    [np.column_stack((ones_col, time_diff_mat[i1])) for i1 in range(n_use)]
-                )                                                           # (n_use, n_use, 2)
-                W_sqrt_all = np.sqrt(W_mat)                                 # (n_use, n_use)
-                G_w_all = G_all * W_sqrt_all[:, :, None]                   # (n_use, n_use, 2)
-                GwTGw_all = np.einsum('ijk,ijl->ikl', G_w_all, G_w_all)    # (n_use, 2, 2)
-                GwT_all = G_w_all.transpose(0, 2, 1)                       # (n_use, 2, n_use)
-
-                # Leave-one-out smoothed phase — computed entirely outside the loop
                 W_loo = W_mat.copy()
                 np.fill_diagonal(W_loo, 0.0)
                 row_sums_loo = W_loo.sum(axis=1, keepdims=True)
                 nz = row_sums_loo.flatten() > 0
                 W_loo[nz] /= row_sums_loo[nz]
-                W_loo[~nz] = W_mat[~nz]                                    # fallback: use full weights
-                dph_smooth2 = (dph_space @ W_loo.T).astype(np.complex64)   # (n_edge, n_use)
+                W_loo[~nz] = W_mat[~nz]
 
-                for i1 in range(n_use):
-                    dph_mean = dph_mean_all[:, i1]                          # (n_edge,)
-                    dph_mean_adj = np.angle(
-                        dph_space * np.conj(dph_mean)[:, None]
-                    )                                                       # (n_edge, n_use)
-
-                    GwTGw = GwTGw_all[i1]                                   # (2, 2)
-                    GwT   = GwT_all[i1]                                     # (2, n_use)
-                    W_sqrt = W_sqrt_all[i1]                                 # (n_use,)
-
-                    # First weighted LS
-                    b_w = dph_mean_adj.T * W_sqrt[:, None]                  # (n_use, n_edge)
-                    m = np.linalg.solve(GwTGw, GwT @ b_w)                  # (2, n_edge)
-
-                    # Subtract first estimate and rewrap
-                    fit1 = (G_all[i1] @ m).T                                # (n_edge, n_use)
-                    dph_mean_adj = np.angle(np.exp(1j * (dph_mean_adj - fit1)))
-
-                    # Second weighted LS
-                    b_w2 = dph_mean_adj.T * W_sqrt[:, None]
-                    m2 = np.linalg.solve(GwTGw, GwT @ b_w2)                # (2, n_edge)
-
-                    dph_smooth[:, i1] = dph_mean * np.exp(1j * (m[0, :] + m2[0, :]))
+                dph_smooth, dph_smooth2 = _ps_weed_arc_noise_smooth(
+                    dph_space, W_mat, W_loo, G_all, W_sqrt_all, GwTGw_all, GwT_all
+                )
                 dph_noise = np.angle(dph_space * np.conj(dph_smooth))
                 dph_noise2 = np.angle(dph_space * np.conj(dph_smooth2))
                 ifg_var = np.var(dph_noise2, axis=0, ddof=0)
