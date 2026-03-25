@@ -216,3 +216,4 @@ web/server/cache/
 web/.env*
 web/*.log
 test.ipynb
+config/config.json
