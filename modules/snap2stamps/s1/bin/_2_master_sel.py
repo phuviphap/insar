@@ -800,6 +800,14 @@ class MasterSelect:
                     if dim:
                         date_info.append((d, datetime.strptime(d, "%Y%m%d").date(), dim))
 
+        # Also include dates from imagery_root not already found locally
+        seen_dates = {d for d, _, _ in date_info}
+        for d in self.get_dates_from_imagery_root(self.config):
+            if d not in seen_dates:
+                dim = self._find_dim_in_root_folder(d)
+                if dim:
+                    date_info.append((d, datetime.strptime(d, "%Y%m%d").date(), dim))
+
         date_info = sorted(set(date_info), key=lambda x: x[1])
         if len(date_info) < 2:
             return date_info[0][0] if date_info else None
