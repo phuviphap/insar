@@ -6585,8 +6585,8 @@ class StaMPSStep:
                         # Retry IRLS with tighter convergence for high-MSD interferograms
                         _msd_retry_thresh = float(self.parms.get('unwrap_msd_retry_thresh', 0.6))
                         if (unwrap_method.upper() == 'IRLS_REFINED'
-                                and not np.isnan(msd[i1])
-                                and float(msd[i1]) > _msd_retry_thresh):
+                                and not np.isnan(msd[i1, 0])
+                                and float(msd[i1, 0]) > _msd_retry_thresh):
                             _retry_unwrapped, _ = _direct_solver._irls_core(
                                 phase, weights=costs_i,
                                 init_guess=ifguw.ravel(),
@@ -6598,8 +6598,8 @@ class StaMPSStep:
                                 phase, _retry_unwrapped.reshape(nrow, ncol)
                             )
                             _msd_after = _compute_msd(_retry_ifguw)
-                            if not np.isnan(_msd_after) and _msd_after < float(msd[i1]):
-                                print(f'\n         -> IFG {days[i1]}: MSD retry {float(msd[i1]):.4f} → {_msd_after:.4f} rad')
+                            if not np.isnan(_msd_after) and _msd_after < float(msd[i1, 0]):
+                                print(f'\n         -> IFG {days[i1]}: MSD retry {float(msd[i1, 0]):.4f} → {_msd_after:.4f} rad')
                                 ifguw = _retry_ifguw
                                 msd[i1] = _msd_after
 
