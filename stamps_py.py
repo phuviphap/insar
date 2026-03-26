@@ -54,6 +54,32 @@ else:
 
 from modules.python.prestamps.ps_parms import Parms
 
+
+def _smooth_timeseries_yearly_gaussian(ph_mm, day_columns, sigma_days=365.25):
+    """Low-pass each displacement row along irregular dates (Gaussian kernel in time).
+
+    sigma_days ~ 365.25 damps variability faster than ~1 year; use ts_smooth_sigma_days in parms to tune.
+    day_columns: list of DYYYYMMDD strings, same length as ph_mm.shape[1].
+    """
+    ph_mm = np.asarray(ph_mm, dtype=np.float64)
+    if ph_mm.ndim != 2 or ph_mm.shape[1] < 2:
+        return ph_mm.astype(np.float32)
+    n_t = ph_mm.shape[1]
+    if len(day_columns) != n_t:
+        return ph_mm.astype(np.float32)
+    t_days = np.empty(n_t, dtype=np.float64)
+    for j, d in enumerate(day_columns):
+        s = d[1:] if str(d).startswith('D') else str(d)
+        t_days[j] = np.datetime64(f'{s[:4]}-{s[4:6]}-{s[6:8]}', 'D').astype(np.int64)
+    dt = t_days[:, None] - t_days[None, :]
+    W = np.exp(-0.5 * (dt / float(sigma_days)) ** 2)
+    rs = W.sum(axis=1, keepdims=True)
+    rs[rs <= 0] = 1.0
+    W = W / rs
+    out = ph_mm @ W.T
+    return out.astype(np.float32)
+
+
 # Try optional modules
 try:
     from statsmodels.tsa.seasonal import STL, seasonal_decompose
@@ -959,6 +985,31 @@ class StaMPSEXE:
         rslc_folder = os.path.join(self.config["processing_parameters"]["current_result"], "raw", 'rslc')
         rslc_files = [f for f in os.listdir(rslc_folder) if f.endswith('.rslc')]
         days = [f'D{f.split(".")[0]}' for f in sorted(rslc_files)]
+        parms_path = os.path.join(self.config['processing_parameters']['current_result'], 'process', 'parms.json')
+        ts_smooth_yearly = False
+        sigma_days = 365.25
+        if os.path.exists(parms_path):
+            try:
+                with open(parms_path, 'r') as _pf:
+                    _parmsj = json.load(_pf)
+                _v = _parmsj.get('ts_smooth_yearly', 'n')
+                if isinstance(_v, bool):
+                    ts_smooth_yearly = _v
+                else:
+                    ts_smooth_yearly = str(_v).strip().lower() in ('y', 'yes', '1', 'true')
+                sigma_days = float(_parmsj.get('ts_smooth_sigma_days', 365.25))
+            except Exception:
+                pass
+        if ts_smooth_yearly and ph_mm.shape[1] >= 2:
+            day_cols = list(sorted(days, key=lambda x: int(x[1:])))
+            if len(day_cols) != ph_mm.shape[1]:
+                print(
+                    f'   -> Warning: ts_smooth_yearly skipped (epoch count {len(day_cols)} '
+                    f'!= ph_mm columns {ph_mm.shape[1]})'
+                )
+            else:
+                ph_mm = _smooth_timeseries_yearly_gaussian(np.ascontiguousarray(ph_mm), day_cols, sigma_days)
+                print(f'   -> Time-series smoothed for export (Gaussian, sigma={sigma_days} days, yearly scale)')
         d_mm0 = ph_mm - ph_mm[:, [0]]  # First measurement as reference
         d_mm = d_mm0.tolist()
 

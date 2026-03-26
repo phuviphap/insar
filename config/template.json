@@ -23,7 +23,6 @@
         "subswath": "IW1",
         "master": "",
         "max_perp": 150.0,
-        "ministack_size": 5,
         "reestimate": 1,
         "renew": 1,
         "process_range": []
@@ -56,7 +55,6 @@
             "temporal_irls_lambda": 1.0,
             "temporal_irls_max_iter": 10,
             "temporal_irls_tol": 0.001,
-            "goldfilt_flag": false,
             "unwrap_snaphu": false,
             "unwrap_method": "IRLS_REFINED",
             "unwrap_irls_iter": 50,
@@ -70,6 +68,8 @@
             "unwrap_gold_n_win": 8,
             "unwrap_gold_alpha": 0.3,
             "unwrap_parallel": true,
+            "ts_smooth_yearly": false,
+            "ts_smooth_sigma_days": 365.25,
             "scla_deramp": "y",
             "subtr_tropo": "y",
             "scn_time_win": 365,
@@ -80,8 +80,22 @@
     "tomo": {
         "type": 0,
         "unified": 0,
+        "ministack_size": 5,
         "phase_linking_method": "pta",
-        "shp_test": "ad"
+        "shp_test": "ad",
+        "psds_optimization": {
+          "max_mle_iterations": 10,
+          "early_stopping_tolerance": 0.0001,
+          "block_processing_size": 1,
+          "adaptive_coherence_threshold": 0.6
+        },
+        "coherence_optimization": {
+          "vectorized_processing": true,
+          "parallel_chunks": true,
+          "n_coherence_workers": 32,
+          "use_stride_tricks": true,
+          "chunk_size_lines": 50
+        }
     },
     "vsar": {
         "enabled": false,
@@ -96,6 +110,9 @@
         "exclude_ps": true
     },
     "crlink": {
+        "remote_gnssfile": "",
+        "server_name": "",
+        "server_ip": "",
         "n_rovers": 2
     }
 }

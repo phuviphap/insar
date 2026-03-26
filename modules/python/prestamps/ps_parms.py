@@ -89,6 +89,9 @@ class Parms:
             'unwrap_la_error_flag': 'y',
             'unwrap_spatial_cost_func_flag': 'n',
             'unwrap_prefilter_flag': 'y',
+            'unwrap_parallel': True,
+            'ts_smooth_yearly': 'n',
+            'ts_smooth_sigma_days': 365.25,
             'unwrap_grid_size': 200,
             'unwrap_gold_n_win': 32,
             'unwrap_alpha': 8,
@@ -116,6 +119,7 @@ class Parms:
             'scla_method': 'L2',
             'scla_deramp': 'n',
             'subtr_tropo': 'n',
+            'unwrap_needs_aps_pass2': 'n',
             'tropo_method': 'a_l',
             'dem_vertical_datum': 'orthometric',
             'geoid_model': 'EGM2008'
