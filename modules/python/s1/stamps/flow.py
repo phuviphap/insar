@@ -6610,7 +6610,7 @@ class StaMPSStep:
                         plot_mask = (lon_grid != 0) & (lat_grid != 0) & (~np.isnan(ifguw))
                         plt.scatter(lon_grid[plot_mask], lat_grid[plot_mask], c=ifguw[plot_mask] * self.parms['lambda'] / 4 / np.pi * 1000, cmap='jet_r', s=0.5)
                         plt.colorbar(label='Unwrapped Phase (mm)'); plt.xlabel('Longitude'); plt.ylabel('Latitude')
-                        plt.title(f'[AU] {days[i1]} - Std: {float(ifg_std_val):.2f} mm, MSD: {float(msd[i1][0] * self.parms["lambda"] / 4 / 180.0 * 1000):.2f} mm')
+                        plt.title(f'[AU] {days[i1]} - Std: {float(ifg_std_val):.2f} mm, MSD: {float(np.sqrt(msd[i1, 0]) * self.parms["lambda"] / (4 * np.pi) * 1000):.2f} mm')
                         plt.grid(True); plt.tight_layout()
                         plt.savefig(os.path.join(self.config["processing_parameters"]["current_result"],
                                                 self.patch_dir, f'img_results/6_{days[i1]}_au.png'),
@@ -6618,7 +6618,7 @@ class StaMPSStep:
                         plt.close()
 
                         ph_uw[:, i1] = ps_ifguw.ravel()
-                        pbar.set_postfix({'MSD': f'{msd[i1][0]:.4f}', 'Failed': len(failed_ifgs)})
+                        pbar.set_postfix({'MSD': f'{np.sqrt(msd[i1, 0]):.4f}', 'Failed': len(failed_ifgs)})
                         pbar.update(1)
                         try:
                             sio.savemat(
