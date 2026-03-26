@@ -331,7 +331,7 @@ class RefinedIRLSSolver:
         else:
             max_pcg = 100
 
-        n_irls = min(max_iter,10)
+        n_irls = max_iter
 
         # External IRLS loop
         for irls_step in range(n_irls):
