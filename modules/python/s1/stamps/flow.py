@@ -6435,6 +6435,11 @@ class StaMPSStep:
             # Enhanced progress monitoring and processing
             print(f'         -> Processing {len(loop_list)} interferograms (subtr_tropo={cur_subtr_stat})')
 
+            def _compute_msd_grid(grid):
+                d1 = grid[:-1, :] - grid[1:, :]; d1 = d1[d1 != 0]
+                d2 = grid[:, :-1] - grid[:, 1:]; d2 = d2[d2 != 0]
+                return (np.sum(d1**2) + np.sum(d2**2)) / (d1.size + d2.size) if d1.size + d2.size > 0 else np.nan
+
             with tqdm(loop_list, desc='         -> Processing IFGs', unit='IFGs') as pbar:
                 for _loop_idx, i1 in enumerate(loop_list):
                     try:
@@ -6473,9 +6478,14 @@ class StaMPSStep:
                                 epsilon=_irls_config.irls_epsilon
                             )
                             ifguw = unwrapped.reshape(nrow, ncol)
-                            # Fix residual 2π streak artifacts from MCF branch-cuts
-                            # (RefinedIRLSSolver.solve() calls this, but the inline path skips it)
-                            ifguw = RefinedIRLSSolver._fix_streak_artifacts(phase, ifguw)
+                            # Fix residual 2π streak artifacts from MCF branch-cuts.
+                            # Only keep if MSD improves — large phase gradients can fool
+                            # the row/col median heuristic and create new artifacts.
+                            _ifguw_fixed = RefinedIRLSSolver._fix_streak_artifacts(phase, ifguw)
+                            _msd_before_fix = _compute_msd_grid(ifguw)
+                            _msd_after_fix  = _compute_msd_grid(_ifguw_fixed)
+                            if not np.isnan(_msd_after_fix) and _msd_after_fix < _msd_before_fix:
+                                ifguw = _ifguw_fixed
 
                         else:
                             # ── Standard SNAPHU binary path ─────────────────────────────
@@ -6575,12 +6585,7 @@ class StaMPSStep:
                             ifguw = np.fromfile(output_file, dtype=np.float32).reshape((nrow, ncol))
 
                         # ── Common: MSD, optional retry, extract PS, after-plot, store ──
-                        def _compute_msd(grid):
-                            d1 = grid[:-1, :] - grid[1:, :]; d1 = d1[d1 != 0]
-                            d2 = grid[:, :-1] - grid[:, 1:]; d2 = d2[d2 != 0]
-                            return (np.sum(d1**2) + np.sum(d2**2)) / (d1.size + d2.size) if d1.size + d2.size > 0 else np.nan
-
-                        msd[i1] = _compute_msd(ifguw)
+                        msd[i1] = _compute_msd_grid(ifguw)
 
                         # Retry IRLS with tighter convergence for high-MSD interferograms
                         _msd_retry_thresh = float(self.parms.get('unwrap_msd_retry_thresh', 0.6))
@@ -6597,9 +6602,14 @@ class StaMPSStep:
                             _retry_ifguw = RefinedIRLSSolver._fix_streak_artifacts(
                                 phase, _retry_unwrapped.reshape(nrow, ncol)
                             )
-                            _msd_after = _compute_msd(_retry_ifguw)
+                            _msd_after = _compute_msd_grid(_retry_ifguw)
                             if not np.isnan(_msd_after) and _msd_after < float(msd[i1, 0]):
-                                print(f'\n         -> IFG {days[i1]}: MSD retry {float(msd[i1, 0]):.4f} → {_msd_after:.4f} rad')
+                                pbar.write(
+                                    f'         -> IFG {days[i1]}: MSD retry '
+                                    f'{float(msd[i1, 0]):.4f} → {_msd_after:.4f} rad²  '
+                                    f'({float(np.sqrt(msd[i1, 0]) * self.parms["lambda"] / (4 * np.pi) * 1000):.2f}'
+                                    f' → {float(np.sqrt(_msd_after) * self.parms["lambda"] / (4 * np.pi) * 1000):.2f} mm)'
+                                )
                                 ifguw = _retry_ifguw
                                 msd[i1] = _msd_after
 
