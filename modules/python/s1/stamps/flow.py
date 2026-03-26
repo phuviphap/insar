@@ -6473,6 +6473,9 @@ class StaMPSStep:
                                 epsilon=_irls_config.irls_epsilon
                             )
                             ifguw = unwrapped.reshape(nrow, ncol)
+                            # Fix residual 2π streak artifacts from MCF branch-cuts
+                            # (RefinedIRLSSolver.solve() calls this, but the inline path skips it)
+                            ifguw = RefinedIRLSSolver._fix_streak_artifacts(phase, ifguw)
 
                         else:
                             # ── Standard SNAPHU binary path ─────────────────────────────
@@ -6571,14 +6574,36 @@ class StaMPSStep:
                                 raise FileNotFoundError(f"SNAPHU output file not found: {output_file}")
                             ifguw = np.fromfile(output_file, dtype=np.float32).reshape((nrow, ncol))
 
-                        # ── Common: extract PS, MSD, after-plot, store ──────────────
+                        # ── Common: MSD, optional retry, extract PS, after-plot, store ──
+                        def _compute_msd(grid):
+                            d1 = grid[:-1, :] - grid[1:, :]; d1 = d1[d1 != 0]
+                            d2 = grid[:, :-1] - grid[:, 1:]; d2 = d2[d2 != 0]
+                            return (np.sum(d1**2) + np.sum(d2**2)) / (d1.size + d2.size) if d1.size + d2.size > 0 else np.nan
+
+                        msd[i1] = _compute_msd(ifguw)
+
+                        # Retry IRLS with tighter convergence for high-MSD interferograms
+                        _msd_retry_thresh = float(self.parms.get('unwrap_msd_retry_thresh', 0.6))
+                        if (unwrap_method.upper() == 'IRLS_REFINED'
+                                and not np.isnan(msd[i1])
+                                and float(msd[i1]) > _msd_retry_thresh):
+                            _retry_unwrapped, _ = _direct_solver._irls_core(
+                                phase, weights=costs_i,
+                                init_guess=ifguw.ravel(),
+                                max_iter=_irls_config.irls_iter * 3,
+                                target_rms=_irls_config.irls_target_rms * 0.1,
+                                epsilon=_irls_config.irls_epsilon * 0.1,
+                            )
+                            _retry_ifguw = RefinedIRLSSolver._fix_streak_artifacts(
+                                phase, _retry_unwrapped.reshape(nrow, ncol)
+                            )
+                            _msd_after = _compute_msd(_retry_ifguw)
+                            if not np.isnan(_msd_after) and _msd_after < float(msd[i1]):
+                                print(f'\n         -> IFG {days[i1]}: MSD retry {float(msd[i1]):.4f} → {_msd_after:.4f} rad')
+                                ifguw = _retry_ifguw
+                                msd[i1] = _msd_after
+
                         ps_ifguw = ifguw[row_idx, col_idx].ravel()
-                        ifg_diff1 = ifguw[:-1, :] - ifguw[1:, :]; ifg_diff1 = ifg_diff1[ifg_diff1 != 0]
-                        ifg_diff2 = ifguw[:, :-1] - ifguw[:, 1:]; ifg_diff2 = ifg_diff2[ifg_diff2 != 0]
-                        if ifg_diff1.size + ifg_diff2.size > 0:
-                            msd[i1] = (np.sum(ifg_diff1**2) + np.sum(ifg_diff2**2)) / (ifg_diff1.size + ifg_diff2.size)
-                        else:
-                            msd[i1] = np.nan
 
                         ifg_std_val = ifgstd['ifg_std'].flatten()[i1] * self.parms['lambda'] / 4 / 180.0 * 1000
                         plt.figure(figsize=(12, 6))

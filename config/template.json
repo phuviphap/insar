@@ -60,6 +60,7 @@
             "unwrap_irls_iter": 50,
             "unwrap_irls_target_rms": 0.01,
             "unwrap_irls_epsilon": 0.001,
+            "unwrap_msd_retry_thresh": 0.6,
             "unwrap_prefilter_flag": "n",
             "unwrap_lowfilt_flag": "y",
             "unwrap_grid_size": 10,
