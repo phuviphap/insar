@@ -94,6 +94,7 @@ insar/
 │   │   ├── s1/             # S1 StaMPS Python flow
 │   │   ├── tsx/            # TSX StaMPS Python flow
 │   │   └── capella/        # Capella StaMPS Python flow
+│   ├── meteo/              # APS / ERA5 helpers; tests in meteo/tests/
 │   └── utils/
 │       ├── metadata_writer.py   # ISO 19115 XML metadata generator
 │       ├── crlink.py            # GNSS corner reflector linking
@@ -105,10 +106,7 @@ insar/
 │
 ├── results/                # Processing outputs (CSV, shapefiles)
 ├── process/                # Intermediate processing data
-├── data/                   # Input SAR imagery
-├── tools/
-│   └── sample_metadata.py  # ISO 19115 metadata generation & validation tool
-├── tests/                  # Unit tests
+├── data/                   # Input SAR imagery (incl. optional ERA5 cache)
 └── web/                    # Web API (Flask) + React frontend
 ```
 
@@ -140,31 +138,23 @@ alongside each CSV.
 VINSAR automatically generates standards-compliant ISO 19115 metadata (ISO 19139
 XML encoding) for each output dataset.
 
-To generate and validate a sample metadata file from `in.json`:
+To validate an existing metadata XML offline (from the repo root, with `lxml` installed):
 
 ```bash
-python tools/sample_metadata.py
+python -c "from modules.utils.metadata_writer import validate_xml; print(validate_xml(r'path/to/file_metadata.xml'))"
 ```
 
-To validate an existing XML file:
-
-```bash
-python tools/sample_metadata.py --validate-only path/to/file_metadata.xml
-```
-
-To upload for online validation (INSPIRE):
-
-1. Run `python tools/sample_metadata.py --no-validate`
-2. Open https://inspire.ec.europa.eu/validator
-3. Upload the generated `sample_output_cr_metadata.xml`
+To upload for online validation (INSPIRE), use any `*_metadata.xml` produced next to your CSV outputs: open https://inspire.ec.europa.eu/validator and upload the file.
 
 ---
 
 ## Running Tests
 
+Automated tests for APS / ERA5 / meteo tooling live under `modules/meteo/tests/`. Run from the repository root:
+
 ```bash
 pip install pytest
-pytest tests/ -v
+pytest modules/meteo/tests/ -v
 ```
 
 ---

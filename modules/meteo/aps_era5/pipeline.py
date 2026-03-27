@@ -1,0 +1,244 @@
+"""
+End-to-end ERA5 APS: download (optional), delays, ``tca{psver}.mat`` for StaMPS Python.
+"""
+
+from __future__ import annotations
+
+import os
+from datetime import datetime
+from typing import TYPE_CHECKING, Any, Dict, Optional
+
+import numpy as np
+import scipy.io as sio
+
+from modules.meteo.aps_era5.cds_retrieve import download_era5_pressure_levels, era5_nc_path
+from modules.meteo.aps_era5.delays import delays_ps_for_netcdf
+from modules.meteo.aps_era5.slant_ifg import (
+    ifg_phase_from_sar_date_columns,
+    sar_phase_from_slant_m,
+    zenith_to_slant_m,
+)
+from modules.meteo.aps_era5.tca_io import merge_save_tca
+from modules.meteo.paths import default_era5_datapath
+
+if TYPE_CHECKING:
+    from modules.python.prestamps.ps_parms import Parms
+
+
+def _ordinal_to_yyyymmdd(ordinal: float) -> str:
+    return datetime.fromordinal(int(ordinal)).strftime("%Y%m%d")
+
+
+def _area_nwse_from_lonlat(
+    lon: np.ndarray,
+    lat: np.ndarray,
+    buf: float,
+) -> tuple[float, float, float, float]:
+    """Copernicus ``area``: North, West, South, East."""
+    return (
+        float(np.nanmax(lat) + buf),
+        float(np.nanmin(lon) - buf),
+        float(np.nanmin(lat) - buf),
+        float(np.nanmax(lon) + buf),
+    )
+
+
+def _ordinal_matches(dord: float, ords: np.ndarray) -> bool:
+    """Match MATLAB ordinal days (float) with small tolerance; same idea as ``slant_ifg._ix``."""
+    if ords.size == 0:
+        return False
+    return bool(np.any(np.abs(ords.astype(np.float64) - float(dord)) < 0.51))
+
+
+def _drop_ifg_0based(parms: "Parms") -> np.ndarray:
+    """``drop_ifg_index`` is 1-based (MATLAB); return 0-based indices to drop."""
+    raw = parms.get("drop_ifg_index")
+    if raw is None:
+        return np.array([], dtype=int)
+    arr = np.asarray(raw, dtype=np.int64).ravel()
+    if arr.size == 0:
+        return np.array([], dtype=int)
+    return (arr - 1).astype(int)
+
+
+def _era5_ordinals_needed_for_ifgs(
+    ifgday: np.ndarray,
+    n_ifg: int,
+    drop_0: np.ndarray,
+) -> Optional[np.ndarray]:
+    """
+    If only a subset of IFGs is used (``drop_ifg_index``), return the union of master/slave
+    ordinal days for **kept** IFGs. Otherwise return None = need all dates in ``day``.
+    """
+    if drop_0.size == 0:
+        return None
+    keep = np.setdiff1d(np.arange(n_ifg, dtype=int), drop_0)
+    if keep.size == 0:
+        return None
+    if keep.size >= n_ifg:
+        return None
+    sub = np.asarray(ifgday, dtype=np.float64)[keep, :]
+    return np.unique(sub.ravel())
+
+
+def compute_era5_tca(
+    *,
+    current_result: str,
+    patch_dir: str,
+    parms: "Parms",
+    aps_parms: Dict[str, Any],
+    psver: int = 2,
+) -> str:
+    """
+    Build ``step6/tca{psver}.mat`` with ``ph_tropo_era5*`` fields (rad).
+
+    If ``aps_parms["era_datapath"]`` is missing or empty, NetCDF files are stored under
+    ``<repo>/data/era5_cache`` (or ``INSAR_ERA5_CACHE`` if set).
+
+    **Downloads:** Ordinarily one NetCDF per unique SAR acquisition in ``ps['day']``. If
+    ``parms['drop_ifg_index']`` leaves only some IFGs (e.g. ``--unwrap-only-ifg``), CDS
+    downloads are restricted to the master/slave dates of those IFGs only; other date
+    columns are left zero (IFGs that are dropped get ~0 ERA5 tropo in ``tca``).
+
+    Returns path to written ``tca`` file.
+    """
+    era_datapath = aps_parms.get("era_datapath")
+    if era_datapath is None or (isinstance(era_datapath, str) and not str(era_datapath).strip()):
+        era_datapath = os.environ.get("INSAR_ERA5_CACHE") or str(default_era5_datapath())
+        print(f"         -> ERA5 NetCDF cache (default): {era_datapath}")
+    era_datapath = os.path.abspath(str(era_datapath))
+    os.makedirs(era_datapath, exist_ok=True)
+
+    utc_sat = aps_parms.get("UTC_sat") or "06:00:00"
+    if isinstance(utc_sat, str):
+        parts = utc_sat.replace(";", ":").split(":")
+        hour_utc = int(parts[0]) if parts else 6
+    else:
+        hour_utc = 6
+
+    buf = float(aps_parms.get("region_buffer_deg", 2.0))
+    rlat = aps_parms.get("region_lat_range")
+    rlon = aps_parms.get("region_lon_range")
+    cds_dataset = str(aps_parms.get("cds_dataset", "reanalysis-era5-pressure-levels"))
+    auto_dl = bool(aps_parms.get("cds_auto_download", False))
+    pressure_levels = aps_parms.get("cds_pressure_levels")
+
+    ps_path = os.path.join(current_result, patch_dir, f"step4/ps{psver}.mat")
+    hgt_path = os.path.join(current_result, patch_dir, f"step4/hgt{psver}.mat")
+    la_path = os.path.join(current_result, patch_dir, f"step4/la{psver}.mat")
+    if not os.path.isfile(ps_path):
+        raise FileNotFoundError(ps_path)
+    ps = sio.loadmat(ps_path)
+    lonlat = ps["lonlat"]
+    lon = lonlat[:, 0].astype(np.float64)
+    lat = lonlat[:, 1].astype(np.float64)
+    day = ps["day"].astype(np.float64).ravel()
+    ifgday = np.asarray(ps["ifgday"], dtype=np.float64)
+    n_ifg = int(ps["n_ifg"][0, 0])
+
+    hgt = sio.loadmat(hgt_path)["hgt"].astype(np.float64).ravel()
+    if hgt.size != lon.size:
+        raise ValueError("hgt length mismatch vs lonlat")
+
+    la = sio.loadmat(la_path)["la"]
+    inc = np.asarray(la, dtype=np.float64).ravel()
+    if inc.size == 1:
+        inc = np.full(lon.shape, inc[0], dtype=np.float64)
+    elif inc.size != lon.size:
+        inc = np.resize(inc, lon.shape)
+
+    uniq = np.unique(day)
+    n_date = uniq.size
+
+    drop_0 = _drop_ifg_0based(parms)
+    ords_needed = _era5_ordinals_needed_for_ifgs(ifgday, n_ifg, drop_0)
+    if ords_needed is not None:
+        print(
+            f"         -> ERA5: using {len(ords_needed)} SAR date(s) for kept IFGs only "
+            f"(drop_ifg_index set; skipping NetCDF for other acquisition dates)"
+        )
+
+    if rlat is not None and rlon is not None:
+        area = (float(max(rlat)) + buf, float(min(rlon)) - buf, float(min(rlat)) - buf, float(max(rlon)) + buf)
+    else:
+        area = _area_nwse_from_lonlat(lon, lat, buf)
+
+    lam = float(parms.get("lambda"))
+
+    zhd_sar = np.zeros((lon.size, n_date), dtype=np.float64)
+    zwd_sar = np.zeros((lon.size, n_date), dtype=np.float64)
+
+    for j, dord in enumerate(uniq):
+        if ords_needed is not None and not _ordinal_matches(float(dord), ords_needed):
+            # No ERA5 for this acquisition; column stays zero → IFGs that only use dropped
+            # dates get ~0 tropo here; kept IFGs use downloaded dates only.
+            continue
+        ymd = _ordinal_to_yyyymmdd(float(dord))
+        nc_path = era5_nc_path(era_datapath, ymd, hour_utc)
+        if auto_dl and (not os.path.isfile(nc_path) or os.path.getsize(nc_path) == 0):
+            download_era5_pressure_levels(
+                era_datapath=era_datapath,
+                date_yyyymmdd=ymd,
+                hour_utc=hour_utc,
+                area_nwse=area,
+                cds_dataset=cds_dataset,
+                pressure_levels=pressure_levels,
+                sleep_s=1.0,
+            )
+        if not os.path.isfile(nc_path):
+            raise FileNotFoundError(
+                f"ERA5 file missing: {nc_path}. Enable cds_auto_download or place NetCDF there."
+            )
+        # After CDS returns, most wall time is local: open NetCDF + per-PS column integration (no tqdm).
+        _nps = int(lon.size)
+        print(
+            f"         -> ERA5: computing zenith delays for {_nps} PS from {os.path.basename(nc_path)} "
+            f"(this can take minutes; not frozen)",
+            flush=True,
+        )
+        zhd_col, zwd_col = delays_ps_for_netcdf(nc_path, lon, lat, hgt)
+        print(f"         -> ERA5: finished column for SAR date {ymd} (UTC {hour_utc:02d}:00)", flush=True)
+        zhd_sar[:, j] = zhd_col
+        zwd_sar[:, j] = zwd_col
+
+    zd_tot = zhd_sar + zwd_sar
+    inc2d = np.broadcast_to(inc[:, np.newaxis], zd_tot.shape)
+    st_tot = zenith_to_slant_m(zd_tot, inc2d)
+    st_h = zenith_to_slant_m(zhd_sar, inc2d)
+    st_w = zenith_to_slant_m(zwd_sar, inc2d)
+
+    ph_tot = sar_phase_from_slant_m(st_tot, lam)
+    ph_h = sar_phase_from_slant_m(st_h, lam)
+    ph_w = sar_phase_from_slant_m(st_w, lam)
+
+    ph_tropo_era5 = ifg_phase_from_sar_date_columns(ph_tot, ifgday, day)
+    ph_tropo_era5_hydro = ifg_phase_from_sar_date_columns(ph_h, ifgday, day)
+    ph_tropo_era5_wet = ifg_phase_from_sar_date_columns(ph_w, ifgday, day)
+
+    if ph_tropo_era5.shape[1] != n_ifg:
+        raise ValueError(f"ERA5 IFG matrix has {ph_tropo_era5.shape[1]} cols, expected n_ifg={n_ifg}")
+
+    out_path = os.path.join(current_result, patch_dir, f"step6/tca{psver}.mat")
+    prev_linear = out_path if os.path.isfile(out_path) else None
+    merge_save_tca(
+        out_path,
+        {
+            "ph_tropo_era5": ph_tropo_era5,
+            "ph_tropo_era5_hydro": ph_tropo_era5_hydro,
+            "ph_tropo_era5_wet": ph_tropo_era5_wet,
+        },
+        keep_linear_from=prev_linear,
+    )
+    return out_path
+
+
+def compute_era5_tca_from_step(stamps_step: Any) -> str:
+    """Convenience: ``StaMPSStep`` instance with ``current_result``, ``patch_dir``, ``parms``."""
+    stamps_step._aps_parms()
+    return compute_era5_tca(
+        current_result=stamps_step.current_result,
+        patch_dir=stamps_step.patch_dir,
+        parms=stamps_step.parms,
+        aps_parms=stamps_step.aps_parms,
+        psver=2,
+    )

@@ -38,6 +38,7 @@ sys.path.append(os.path.join(project_path, 'modules/triangle'))
 
 from config.parser import ConfigParser
 from modules.python.prestamps.ps_parms import Parms
+from modules.python.s1.stamps.console_log import install_stamps_console_tee
 
 
 def _flatten_in_json(cfg):
@@ -118,6 +119,54 @@ def _unwrap_parallel_bool(value):
     return True
 
 
+def _triangle_run_exe(triangle_exe: str, node_path: str, log_path: str) -> int:
+    """Run Triangle-2D with stdout/stderr to log_path (avoids shell ``>`` / cwd quirks on Windows)."""
+    triangle_cwd = os.path.join(project_path, "modules", "triangle")
+    os.makedirs(os.path.dirname(log_path), exist_ok=True)
+    node_abs = os.path.abspath(node_path)
+    with open(log_path, "wb") as logf:
+        p = subprocess.run(
+            [triangle_exe, "-e", node_abs],
+            cwd=triangle_cwd,
+            stdout=logf,
+            stderr=subprocess.STDOUT,
+        )
+    return p.returncode
+
+
+def _merge_parms_aps_json(orbit_result_dir: str, updates: dict) -> None:
+    """Merge keys into ``<orbit>/process/parms_aps.json`` (StaMPS process folder)."""
+    if not updates:
+        return
+    root = os.path.normpath(orbit_result_dir)
+    # Callers sometimes pass ``.../INSAR_*/process`` by mistake — avoid ``.../process/process/parms_aps.json``.
+    _bn = os.path.basename(root.rstrip(os.sep))
+    if _bn.lower() == "process":
+        root = os.path.dirname(root)
+    proc = os.path.join(root, "process")
+    os.makedirs(proc, exist_ok=True)
+    p = os.path.join(proc, "parms_aps.json")
+    data = {}
+    if os.path.exists(p):
+        try:
+            with open(p, "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except Exception:
+            data = {}
+    data.update(updates)
+    with open(p, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=4)
+
+
+def _tropo_method_uses_era5(tm) -> bool:
+    """True if tropo_method selects ERA5 fields in tca (see _ps_plot_tca flags 39–41)."""
+    if tm is None:
+        return False
+    s = str(tm).strip().lower()
+    # Do not match a_eh / a_ew — those are ERA-I shortcuts in _ps_plot_tca
+    return s in ("a_era5", "a_era5-h", "a_era5-w") or s.startswith("a_era5")
+
+
 def _unwrap_grid_auto_enabled(parms):
     """
     If True (unwrap_snaphu default): allow grid-size auto pick (IRLS vs SNAPHU) when unwrap_method
@@ -166,6 +215,52 @@ def _unwrap_phase_hash(ph_arr):
         return hashlib.md5(flat[::step].tobytes()).hexdigest()
     except Exception:
         return None
+
+
+def _unwrap_ph_grid_2d(ph, n_ps, n_ifg):
+    """
+    loadmat(..., squeeze_me=True) turns (n_ps, 1) phase into (n_ps,) — restore 2D IFG axis.
+    """
+    ph = np.asarray(ph)
+    n_ps = int(n_ps)
+    n_ifg = int(n_ifg)
+    if ph.ndim == 1:
+        ph = ph.reshape(n_ps, n_ifg)
+    return ph
+
+
+def _unwrap_safe_bperp_range(bperp_arr):
+    """
+    Positive baseline span for unwrap trial scaling. A single IFG gives max-min == 0;
+    fall back to max |bperp| so ratios stay finite.
+    """
+    b = np.asarray(bperp_arr, dtype=np.float64).ravel()
+    if b.size == 0:
+        return 1.0
+    br = float(np.max(b) - np.min(b))
+    if np.isfinite(br) and br > 0:
+        return br
+    br = float(np.max(np.abs(b)))
+    if np.isfinite(br) and br > 0:
+        return br
+    return 1.0
+
+
+def _unwrap_edge_ifg_2d_dense(dph, n_ifg):
+    """
+    uw_space_time dph_noise is (n_edge, n_ifg); loadmat(squeeze_me=True) can drop the IFG
+    axis when n_ifg==1. Return dense (n_edge, n_ifg).
+    """
+    from scipy.sparse import issparse
+
+    if issparse(dph):
+        dph = dph.toarray()
+    else:
+        dph = np.asarray(dph)
+    n_ifg = int(n_ifg)
+    if dph.ndim == 1:
+        dph = dph.reshape(-1, n_ifg)
+    return dph
 
 
 def _unwrap_mat_get_str(d, key, default=None):
@@ -422,7 +517,12 @@ class StaMPSStep:
         self.parms = parms
         self.config_parser = ConfigParser(os.path.join(project_path, 'config', 'config.json'))
         self.config = self.config_parser.get_project_config(self.parms.project_name)
-        self.config["processing_parameters"]["current_result"] = os.path.join(self.config["processing_parameters"]["current_result"], "process")
+        # Config must point at the orbit/result folder (…/INSAR_*), not …/process — we append process here.
+        _cr = self.config["processing_parameters"]["current_result"]
+        _cr = os.path.normpath(_cr)
+        if os.path.basename(_cr.rstrip(os.sep)).lower() == "process":
+            _cr = os.path.dirname(_cr)
+        self.config["processing_parameters"]["current_result"] = os.path.join(_cr, "process")
         self.current_result = self.config["processing_parameters"]["current_result"]
         self._load_rslcpar()
 
@@ -3196,8 +3296,7 @@ class StaMPSStep:
                         fid.write(f"{i} {xy_weed[i, 1]:.7f} {xy_weed[i, 2]:.7f}\n")
                 # Call triangle; save log in triangle_weed.log (match ps_weed.m logic)
                 triangle_log = os.path.join(base_dir, self.patch_dir, 'step4', 'triangle_weed.log')
-                os.chdir(os.path.join(project_path, "modules", "triangle"))
-                ret = os.system(f"{self.triangle_path} -e {nodename} > {triangle_log}")
+                ret = _triangle_run_exe(self.triangle_path, nodename, triangle_log)
                 if ret != 0:
                     raise RuntimeError("triangle command failed")
                 os.chdir(self.config["processing_parameters"]["current_result"])
@@ -4969,7 +5068,10 @@ class StaMPSStep:
                 for row in xy:
                     fid.write(f"{row[0]} {row[1]} {row[2]}\n")
 
-            os.system(f"{self.triangle_path} -e {nodename} > {nodename.replace('unwrap.1.node', 'triangle.log')}")
+            _tri_log = os.path.join(base_dir, self.patch_dir, 'step6', 'triangle.log')
+            ret = _triangle_run_exe(self.triangle_path, nodename, _tri_log)
+            if ret != 0:
+                raise RuntimeError("triangle command failed (unwrap mesh)")
 
             # Read edges
             with open(os.path.join(base_dir, self.patch_dir, 'step6', 'unwrap.2.edge'), 'r') as fid:
@@ -5449,6 +5551,8 @@ class StaMPSStep:
         nzix = uw['nzix']
         ij = uw['ij']
 
+        ph_grid = _unwrap_ph_grid_2d(uw['ph'], n_ps, n_ifg)
+
         if uw['ph_uw_predef'].shape[0] == 0:
             predef_flag = False
         else:
@@ -5458,7 +5562,7 @@ class StaMPSStep:
         nrow, ncol = ui['Z'].shape
 
         day_pos_ix = np.where(day.flatten() != 0)[0]
-        dph_space = uw['ph'][ui['edgs'][:, 2], :] * np.conj(uw['ph'][ui['edgs'][:, 1], :])
+        dph_space = ph_grid[ui['edgs'][:, 2], :] * np.conj(ph_grid[ui['edgs'][:, 1], :])
         dph_space = dph_space.astype(np.complex128)
         if predef_flag:
             dph_space_uw = uw['ph_uw_predef'][ui['edgs'][:, 2]] - uw['ph_uw_predef'][ui['edgs'][:, 1]]
@@ -5548,13 +5652,13 @@ class StaMPSStep:
 
             # Process edges if checkpoint not loaded
             if not checkpoint_loaded:
-                bperp_range = np.amax(bperp) - np.amin(bperp)
+                bperp_range = _unwrap_safe_bperp_range(bperp)
                 ix = np.where(np.abs(np.diff(ifgday_ix, axis=1)) == 1)[0]
                 if len(ix) >= len(day) - 1:
                     print('         -> Single image sequential daisy chain of interferograms')
                     dph_sub = dph_space[:, ix]
                     bperp_sub = bperp[ix]
-                    bperp_range_sub = np.amax(bperp_sub) - np.amin(bperp_sub)
+                    bperp_range_sub = _unwrap_safe_bperp_range(bperp_sub)
                     n_trial_wraps = options['n_trial_wraps'] * (bperp_range_sub / bperp_range)
                 else:
                     ifgs_per_image = np.sum(np.abs(G), axis=0)
@@ -5595,7 +5699,7 @@ class StaMPSStep:
                         bperp_sub = bperp_sub[sort_ix]
                         # Compute perpendicular baseline differences between sequential image pairs
                         bperp_sub = np.diff(bperp_sub, axis=0)
-                        bperp_range_sub = np.amax(bperp_sub) - np.amin(bperp_sub)
+                        bperp_range_sub = _unwrap_safe_bperp_range(bperp_sub)
                         n_trial_wraps = options['n_trial_wraps'] * (bperp_range_sub / bperp_range)
                         n_sub = len(day_sub)
 
@@ -5609,10 +5713,17 @@ class StaMPSStep:
                         dph_sub = dph_space
                         bperp_sub = bperp
                         bperp_range_sub = bperp_range
-                        
+                        n_trial_wraps = options['n_trial_wraps'] * (bperp_range_sub / bperp_range)
+
+                n_trial_wraps = float(np.asarray(n_trial_wraps).reshape(-1)[0])
+                if not np.isfinite(n_trial_wraps) or n_trial_wraps <= 0:
+                    n_trial_wraps = float(options['n_trial_wraps'])
+
                 trial_mult = np.arange(-int(np.ceil(8 * n_trial_wraps).item()), int(np.ceil(8 * n_trial_wraps).item()))
                 n_trials = len(trial_mult)
-                trial_phase = bperp_sub / bperp_range_sub * np.pi / 4
+                trial_phase = np.atleast_1d(
+                    np.asarray(bperp_sub, dtype=np.float64) / float(bperp_range_sub) * (np.pi / 4)
+                )
                 trial_phase_mat = np.exp(-1j * trial_phase[:, np.newaxis] * trial_mult[np.newaxis, :])
                 K = np.zeros(ui['n_edge'], dtype=np.float32)
                 coh = np.zeros(ui['n_edge'], dtype=np.float32)
@@ -5836,11 +5947,13 @@ class StaMPSStep:
                     
                 else: # 3D (including SNAPHU and IRLS_REFINED)
                     uw = sio.loadmat(f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/step6/uw_grid.mat')
+                    phg = _unwrap_ph_grid_2d(uw['ph'], n_ps, n_ifg)
                     # Use ph_lowpass if available, otherwise fallback to phase itself for noise estimation
                     if 'ph_lowpass' in uw and uw['ph_lowpass'].size > 0:
-                        ph_noise = np.angle(uw['ph'] * np.conj(uw['ph_lowpass']))
+                        plp = _unwrap_ph_grid_2d(uw['ph_lowpass'], n_ps, n_ifg)
+                        ph_noise = np.angle(phg * np.conj(plp))
                     else:
-                        ph_noise = np.angle(uw['ph']) # Local phase as fallback
+                        ph_noise = np.angle(phg)  # Local phase as fallback
                     del uw
                     
                     dph_noise_sf = ph_noise[ui['edgs'][:,2].astype(int),:] - ph_noise[ui['edgs'][:,1].astype(int),:]
@@ -5944,15 +6057,16 @@ class StaMPSStep:
                 ifreq_ij = np.full((n_ps, n_ifg), np.nan, dtype=np.float32)
                 jfreq_ij = np.full((n_ps, n_ifg), np.nan, dtype=np.float32)
                 uw = sio.loadmat(f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/step6/uw_grid.mat')
+                ph_scf = _unwrap_ph_grid_2d(uw['ph'], n_ps, n_ifg)
                 Z = ui['Z']  # Grid to PS mapping matrix
                 
                 # Pre-compute valid mask and Z indices for faster indexing
-                valid_mask = (Z >= 0) & (Z < uw['ph'].shape[0])
+                valid_mask = (Z >= 0) & (Z < ph_scf.shape[0])
                 Z_valid = Z[valid_mask]  # Flattened valid Z indices
                 valid_mask_flat = valid_mask.flatten()
                 
                 # Pre-extract phase angles for all IFGs (vectorized)
-                ph_angle = np.angle(uw['ph'])  # Shape: (n_ps, n_ifg)
+                ph_angle = np.angle(ph_scf)  # Shape: (n_ps, n_ifg)
 
                 # Parallel processing function for gradient calculation
                 def _process_gradient(i):
@@ -6131,12 +6245,12 @@ class StaMPSStep:
             raise RuntimeError(f"Failed to load required MAT files: {e}")
         ps2 = sio.loadmat(os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, 'step4/ps2.mat'))
 
-        ph = uw['ph']
+        n_ps = ps2['n_ps'][0][0]
+        n_ifg = uw['n_ifg'][0][0]
+        ph = _unwrap_ph_grid_2d(uw['ph'], n_ps, n_ifg)
         grid_ij = uw['grid_ij']
         nzix = uw['nzix'].astype(bool)
         pix_size = uw['pix_size'][0][0]
-        n_ps = ps2['n_ps'][0][0]
-        n_ifg = uw['n_ifg'][0][0]
         diff_folder = os.path.join(self.config["processing_parameters"]["current_result"].replace("process", "raw"), 'diff0')
         diff_files = [f for f in os.listdir(diff_folder) if f.endswith('.base')]
         days = [f'D{f.split(".")[0]}' for f in sorted(diff_files)]
@@ -6154,7 +6268,7 @@ class StaMPSStep:
         if issparse(ut['dph_space_uw']):
             dph_space_uw_dense = csc_matrix(ut['dph_space_uw'])
         else:
-            dph_space_uw_dense = np.asarray(ut['dph_space_uw'])
+            dph_space_uw_dense = _unwrap_edge_ifg_2d_dense(ut['dph_space_uw'], n_ifg)
         
         predef_flag = False
         predef_ix_dense = None
@@ -6192,7 +6306,7 @@ class StaMPSStep:
             dph_smooth = dph_space_uw_dense
         else:
             with np.errstate(divide='ignore', invalid='ignore'):
-                dph_noise = ut['dph_noise']  # (nedges, nifg)
+                dph_noise = _unwrap_edge_ifg_2d_dense(ut['dph_noise'], n_ifg)  # (nedges, nifg)
 
                 # Robust per-edge noise variance using MAD + shrinkage
                 finite = np.isfinite(dph_noise)
@@ -6230,11 +6344,11 @@ class StaMPSStep:
                 sigsq_noise[nan_edges] = global_med
                 sigsq_noise = alpha * sigsq_noise + (1.0 - alpha) * global_med
                 sigsq_noise = np.maximum(sigsq_noise, 1e-3)
-            # Convert dph_noise from COO to CSC if needed
+            # Convert dph_noise from COO to CSC if needed (dph_noise already 2D dense above)
             if issparse(ut['dph_noise']):
-                dph_noise_dense = csc_matrix(ut['dph_noise'])
+                dph_noise_dense = csc_matrix(dph_noise)
             else:
-                dph_noise_dense = np.asarray(ut['dph_noise'])
+                dph_noise_dense = dph_noise
             dph_smooth = dph_space_uw_dense - dph_noise_dense
 
         # Clean up memory
@@ -6636,19 +6750,31 @@ class StaMPSStep:
 
                             self._writefloat(f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/step6/snaphu.in', np.angle(ifgw))
                             output_file = f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/step6/snaphu.out'
-                            original_dir = os.getcwd()
+                            _step6_dir = os.path.normpath(os.path.join(
+                                self.config["processing_parameters"]["current_result"], self.patch_dir, "step6"
+                            ))
+                            snaphu_log = os.path.abspath(os.path.join(_step6_dir, "snaphu.log"))
+                            snaphu_config_abs = os.path.abspath(snaphu_config_path)
+                            _snaphu_bin = os.path.normpath(os.path.join(project_path, "modules", "snaphu", "bin"))
+                            _snaphu_name = "snaphu.exe" if platform.system() == "Windows" else "snaphu"
+                            _snaphu_cmd = os.path.join(_snaphu_bin, _snaphu_name)
+                            if not os.path.isfile(_snaphu_cmd):
+                                _snaphu_cmd = _snaphu_name
                             try:
-                                os.chdir(f'{self.config["project_definition"]["project_folder"]}/modules/snaphu/bin/')
-                                cmdstr = f'snaphu -f {snaphu_config_path} {ncol} > {self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/step6/snaphu.log'
-                                result = subprocess.run(cmdstr, shell=True, capture_output=False, text=True,
-                                                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                                with open(snaphu_log, "wb") as logf:
+                                    result = subprocess.run(
+                                        [_snaphu_cmd, "-f", snaphu_config_abs, str(ncol)],
+                                        cwd=_snaphu_bin,
+                                        stdout=logf,
+                                        stderr=subprocess.STDOUT,
+                                    )
                                 if result.returncode != 0:
                                     raise RuntimeError(f"SNAPHU failed with return code {result.returncode}")
                             finally:
-                                for file in os.listdir(f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/step6'):
-                                    if file.startswith('snaphu_tiles_'):
-                                        shutil.rmtree(os.path.join(f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/step6', file))
-                                os.chdir(original_dir)
+                                if os.path.isdir(_step6_dir):
+                                    for file in os.listdir(_step6_dir):
+                                        if file.startswith("snaphu_tiles_"):
+                                            shutil.rmtree(os.path.join(_step6_dir, file))
 
                             if not os.path.exists(output_file):
                                 raise FileNotFoundError(f"SNAPHU output file not found: {output_file}")
@@ -7560,12 +7686,12 @@ class StaMPSStep:
         except Exception as e:
             raise RuntimeError(f"Failed to load required MAT files: {e}")
         ps2 = sio.loadmat(os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, 'step4/ps2.mat'))
-        
-        ph = uw['ph']  # Gridded phase data
-        grid_ij = uw['grid_ij']
-        nzix = uw['nzix'].astype(bool)
+
         n_ps = ps2['n_ps'][0][0]
         n_ifg = uw['n_ifg'][0][0]
+        ph = _unwrap_ph_grid_2d(uw['ph'], n_ps, n_ifg)  # Gridded phase data
+        grid_ij = uw['grid_ij']
+        nzix = uw['nzix'].astype(bool)
         Z = ui['Z']  # Grid to PS mapping
         
         # Get IFG names
@@ -8076,14 +8202,14 @@ class StaMPSStep:
         ps = sio.loadmat(psname)
 
         # Get drop_ifg_index and unwrap_ifg_index
-        drop_ifg_index = self.parms.get('drop_ifg_index')
+        # drop_ifg_index is 1-based (MATLAB convention): IFG columns to exclude from unwrap
+        drop_ifg_index = self.parms.get('drop_ifg_index') or []
+        n_ifg_ps = int(ps['n_ifg'][0][0])
         if len(list(drop_ifg_index)) > 0:
-            unwrap_ifg_index = []
-            for idx in drop_ifg_index:
-                if not idx - 1 in np.arange(ps['n_ifg'][0][0]):
-                    unwrap_ifg_index.append(idx - 1)
+            drop_ix = np.asarray(drop_ifg_index, dtype=int).ravel() - 1
+            unwrap_ifg_index = list(np.setdiff1d(np.arange(n_ifg_ps), drop_ix))
         else:
-            unwrap_ifg_index = list(np.arange(ps['n_ifg'][0][0]))
+            unwrap_ifg_index = list(np.arange(n_ifg_ps))
 
         # Load baseline data
         if os.path.exists(bpname):
@@ -8404,6 +8530,12 @@ class StaMPSStep:
             # ERA parameters
             'era_datapath': None,
             'era_data_type': 'ECMWF',
+            # ERA5 via Copernicus CDS (see stamps.aps_ecmwf in in.json; merged into this file)
+            'UTC_sat': '06:00:00',
+            'region_buffer_deg': 2.0,
+            'cds_auto_download': False,
+            'cds_dataset': 'reanalysis-era5-pressure-levels',
+            'cds_pressure_levels': None,
             
             # GACOS parameters
             'gacos_datapath': None,
@@ -8580,6 +8712,52 @@ class StaMPSStep:
         # Save the results
         save_name = os.path.join(save_path, f'step6/tca{psver}.mat' if small_baseline_flag != 'y' else f'step6/tca_sb{psver}.mat')
         sio.savemat(save_name, {'ph_tropo_linear': ph_tropo_linear})
+
+    def _ensure_tca_for_tropo_method(self, apsname):
+        """Ensure ``tca*.mat`` exists: linear APS, or ERA5+linear when ``tropo_method`` requests ERA5 (PS mode only)."""
+        self.parms.load()
+        small_baseline_flag = self.parms.get('small_baseline_flag', 'n')
+        if small_baseline_flag == 'y':
+            if not os.path.exists(apsname):
+                print(f"         -> TCA ({apsname}) not found, computing linear APS...")
+                self._aps_linear()
+            return
+
+        tropo_method = self.parms.get('tropo_method', 'a_l')
+        need_era5 = _tropo_method_uses_era5(tropo_method)
+        has_file = os.path.exists(apsname)
+        era5_ok = False
+        if has_file and need_era5:
+            try:
+                _a = sio.loadmat(apsname)
+                era5_ok = 'ph_tropo_era5' in _a
+            except Exception:
+                era5_ok = False
+
+        if has_file and need_era5 and era5_ok:
+            return
+        if has_file and not need_era5:
+            return
+
+        if need_era5:
+            print(f"         -> ERA5 TCA ({apsname}) missing or incomplete; computing (linear + ERA5)...")
+            self._aps_linear()
+            try:
+                from modules.meteo.aps_era5.pipeline import compute_era5_tca_from_step
+                compute_era5_tca_from_step(self)
+                if os.path.exists(apsname):
+                    print(f"         -> ERA5 TCA written to {apsname}")
+            except Exception as _e:
+                print(f"         -> ERA5 APS failed ({_e}); using linear APS only.")
+                self._aps_linear()
+        else:
+            if not has_file:
+                print(f"         -> APS linear correction file ({apsname}) not found, computing it now...")
+                self._aps_linear()
+                if os.path.exists(apsname):
+                    print(f"         -> APS linear correction file created successfully")
+                else:
+                    print(f"         -> Warning: APS linear correction file was not created at {apsname}")
             
     def _ps_deramp(self, ps, ph_all, degree=1):
         """
@@ -8960,7 +9138,10 @@ class StaMPSStep:
                     fid.write(f"{int(row[0])} {row[1]:.7f} {row[2]:.7f}\n")
 
             # Call triangle to generate edges
-            os.system(f"{self.triangle_path} -e {nodename} > {os.path.join(base_dir, self.patch_dir, 'step7', 'triangle_scla.log')}")
+            _tri_scla_log = os.path.join(base_dir, self.patch_dir, 'step7', 'triangle_scla.log')
+            ret = _triangle_run_exe(self.triangle_path, nodename, _tri_scla_log)
+            if ret != 0:
+                raise RuntimeError("triangle command failed (SCLA)")
 
             # Read edges back
             with open(os.path.join(base_dir, self.patch_dir, 'step7', 'scla.2.edge'), 'r') as fid:
@@ -9464,25 +9645,19 @@ class StaMPSStep:
 
             # Do NOT remove scla_smooth2.mat here - it's needed for step6(y) to subtract SCLA
             # The smoothed SCLA file from step7(n) should be kept for step6(y) to use
-            self._ps_unwrap()
 
-            # Do NOT call _aps_linear() here - it's called after step6(n) in run_normal()
-            
-            # For step6(y), check if tca2.mat exists, if not, trigger _aps_linear()
+            # Before unwrap with APS subtraction, ensure tca*.mat matches tropo_method (a_l vs a_era5, etc.).
+            # Must run before _ps_unwrap — unwrap loads tca and calls _ps_plot_tca (needs ph_tropo_era5 when a_era5).
             if subtr_tropo == 'y':
                 small_baseline_flag = self.parms.get('small_baseline_flag', 'n')
+                self.psver = 2
                 if small_baseline_flag != 'y':
                     tca_file = os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'step6/tca{self.psver}.mat')
                 else:
                     tca_file = os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'step6/tca_sb{self.psver}.mat')
-                
-                if not os.path.exists(tca_file):
-                    print(f"   -> APS linear correction file ({tca_file}) not found, computing it now...")
-                    self._aps_linear()
-                    if os.path.exists(tca_file):
-                        print(f"   -> APS linear correction file created successfully")
-                    else:
-                        print(f"   -> Warning: APS linear correction file was not created at {tca_file}")
+                self._ensure_tca_for_tropo_method(tca_file)
+
+            self._ps_unwrap()
 
     def _stamps_7(self):
         if self.start_step <= 7 and self.end_step >= 7:
@@ -9591,6 +9766,24 @@ class StaMPSStep:
             # Windows doesn't support SIGTERM, use SIGINT only
             signal.signal(signal.SIGINT, signal_handler)
 
+    def _ensure_console_tee(self):
+        """Mirror stdout/stderr to ``<orbit>/logs/stamps_console.log`` (sibling of ``process/``); pointer under each patch ``step6/logs``."""
+        orbit_root = os.path.dirname(self.current_result)
+        log_root = os.path.join(orbit_root, "logs")
+        os.makedirs(log_root, exist_ok=True)
+        main_log = os.path.join(log_root, "stamps_console.log")
+        install_stamps_console_tee(main_log)
+        for pd in getattr(self, "patch_dirs", None) or []:
+            if pd == self.current_result:
+                continue
+            s6_logs = os.path.join(self.current_result, pd, "step6", "logs")
+            try:
+                os.makedirs(s6_logs, exist_ok=True)
+                with open(os.path.join(s6_logs, "console_log.txt"), "w", encoding="utf-8") as f:
+                    f.write(os.path.abspath(main_log) + "\n")
+            except OSError:
+                pass
+
     ##################### RUN #####################    
     def run(self, start_step=None, end_step=None, patches_flag=False, plot_flag=False, aps_flag=False):
         if start_step is None:
@@ -9610,6 +9803,7 @@ class StaMPSStep:
 
         # Get patch directories
         self.patch_dirs, patches_flag = self._handle_patches(patches_flag)
+        self._ensure_console_tee()
 
         # Process each patch
         if self.stamps_PART1_flag:
@@ -9893,10 +10087,11 @@ def run_normal(project_name=None):
     If project_name is None, determines it from the config file by finding which project
     has the current_result that matches the updated config from stamps_py.py.
     """
-    # Read in.json for parameters
+    # Read in.json for parameters (keep raw for nested stamps.aps_ecmwf)
     in_json_path = os.path.join(project_path, 'in.json')
-    with open(in_json_path, "r") as f:
-        in_json = _flatten_in_json(json.load(f))
+    with open(in_json_path, "r", encoding="utf-8") as f:
+        _raw_in_json = json.load(f)
+    in_json = _flatten_in_json(_raw_in_json)
 
     # Determine project_name from config if not provided
     if project_name is None:
@@ -10069,6 +10264,20 @@ def run_normal(project_name=None):
     _st_pass2 = in_json.get('subtr_tropo', parms.get('subtr_tropo', 'n'))
     parms.set('unwrap_needs_aps_pass2', 'y' if _subtr_tropo_yes(_st_pass2) else 'n')
     
+    # Troposphere / APS method (StaMPS tropo_method; aps_method is an alias)
+    _tm = in_json.get('aps_method') or in_json.get('tropo_method')
+    if _tm is not None:
+        parms.set('tropo_method', str(_tm).strip())
+
+    # Merge stamps.aps_ecmwf into process/parms_aps.json for ERA5/CDS + TRAIN-compatible keys
+    _aps_ecmwf = (_raw_in_json.get('stamps') or {}).get('aps_ecmwf') or {}
+    if _aps_ecmwf:
+        _aps_updates = {}
+        for _k, _v in _aps_ecmwf.items():
+            if _v is not None and _v != "":
+                _aps_updates[_k] = _v
+        _merge_parms_aps_json(current_result, _aps_updates)
+
     # SCN parameters
     parms.set('scn_time_win', in_json['scn_time_win'])
     

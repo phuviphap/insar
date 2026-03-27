@@ -78,9 +78,21 @@
             "ts_smooth_auto_max_rows": 8000,
             "scla_deramp": "y",
             "subtr_tropo": "y",
+            "tropo_method": "a_l",
+            "aps_method": "a_l",
             "scn_time_win": 365,
             "dem_vertical_datum": "orthometric",
             "geoid_model": "EGM2008"
+        },
+        "aps_ecmwf": {
+            "era_datapath": "",
+            "UTC_sat": "06:00:00",
+            "region_lat_range": null,
+            "region_lon_range": null,
+            "region_buffer_deg": 2.0,
+            "cds_auto_download": false,
+            "cds_dataset": "reanalysis-era5-pressure-levels",
+            "cds_pressure_levels": null
         }
     },
     "tomo": {

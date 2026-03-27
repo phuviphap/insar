@@ -150,6 +150,65 @@ def _apply_ts_smooth_candidate(ph_mm, day_cols, mode, sigma_days, sigma_res_days
     return x.astype(np.float32)
 
 
+def _terrain_slope_aspect_knn(
+    x_m: np.ndarray,
+    y_m: np.ndarray,
+    z_m: np.ndarray,
+    k: int = 12,
+) -> tuple:
+    """Terrain slope and aspect from scattered heights (local k-NN plane fit in metres).
+
+    x_m, y_m: easting / northing (projected CRS, metres). z_m: HEIGHT (m).
+
+    slope_deg: angle from horizontal (0=flat, 90=vertical).
+    aspect_deg: downslope azimuth, clockwise from north, 0–360; NaN if flat / invalid.
+
+    Gradient (gx, gy) = ∂z/∂east, ∂z/∂north (m/m). Slope = atan(|∇z|). Aspect from (-gx,-gy).
+    """
+    x_m = np.asarray(x_m, dtype=np.float64).reshape(-1)
+    y_m = np.asarray(y_m, dtype=np.float64).reshape(-1)
+    z_m = np.asarray(z_m, dtype=np.float64).reshape(-1)
+    n = x_m.size
+    slope_deg = np.full(n, np.nan, dtype=np.float64)
+    aspect_deg = np.full(n, np.nan, dtype=np.float64)
+    if n < 3:
+        return slope_deg, aspect_deg
+    fin = np.isfinite(x_m) & np.isfinite(y_m) & np.isfinite(z_m)
+    if int(np.sum(fin)) < 3:
+        return slope_deg, aspect_deg
+    idx_fin = np.flatnonzero(fin)
+    xy = np.column_stack((x_m[fin], y_m[fin]))
+    zv = z_m[fin]
+    n_good = xy.shape[0]
+    kk = min(max(4, int(k)), n_good - 1)
+    if kk < 2:
+        return slope_deg, aspect_deg
+    tree = cKDTree(xy)
+    try:
+        _, ind = tree.query(xy, k=kk + 1, workers=-1)
+    except TypeError:
+        _, ind = tree.query(xy, k=kk + 1)
+    for j in range(n_good):
+        g_row = idx_fin[j]
+        neigh = ind[j, 1:]
+        dx = xy[neigh, 0] - xy[j, 0]
+        dy = xy[neigh, 1] - xy[j, 1]
+        dz = zv[neigh] - zv[j]
+        A = np.column_stack((dx, dy))
+        coef, _, rank, _ = np.linalg.lstsq(A, dz, rcond=None)
+        if rank < 1:
+            continue
+        gx = float(coef[0])
+        gy = float(coef[1])
+        hyp = float(np.hypot(gx, gy))
+        slope_deg[g_row] = np.degrees(np.arctan(hyp))
+        if hyp < 1e-14:
+            aspect_deg[g_row] = np.nan
+        else:
+            aspect_deg[g_row] = float(np.mod(np.degrees(np.arctan2(-gx, -gy)), 360.0))
+    return slope_deg, aspect_deg
+
+
 # Default search grid for ts_smooth_mode=auto (spatial std of VLOS mm/yr vs target)
 _TS_SMOOTH_AUTO_CANDIDATES = [("off", None, None)]
 for _sr in (40, 55, 70, 90, 110, 130, 150, 180, 220, 280, 360):
@@ -1226,17 +1285,6 @@ class StaMPSEXE:
         cols_to_keep = [col for col in required_cols if col in gis_data.columns] + d_cols
         gis_data = gis_data[cols_to_keep]
 
-        # Forced-only table: StaMPS VLOS (step7), same columns as pre-filter GIS table — for CRLink / QA
-        if n_forced_stack > 0 and 'FORCED' in gis_data.columns:
-            _gf = pd.to_numeric(gis_data['FORCED'], errors='coerce').fillna(0)
-            forced_stamps = gis_data[_gf != 0].copy()
-            forced_stamps_path = os.path.splitext(shapefile_name)[0] + '_forced_stamps.csv'
-            forced_stamps.to_csv(forced_stamps_path, index=False)
-            print(
-                f"   -> Forced PS (StaMPS VLOS, pre-neighbour filter) saved to {forced_stamps_path} "
-                f"({len(forced_stamps)} rows)"
-            )
-
         gdf = gpd.GeoDataFrame(
             gis_data,
             geometry=gpd.points_from_xy(gis_data['LON'], gis_data['LAT'], crs="EPSG:4326"),
@@ -1252,7 +1300,38 @@ class StaMPSEXE:
         gdf_metric = gdf_metric.set_crs(4326, allow_override=True)
         if gdf_metric.crs.is_geographic:
             gdf_metric = gdf_metric.to_crs(epsg=32648)
-        
+
+        try:
+            _xm = gdf_metric.geometry.x.to_numpy(dtype=np.float64)
+            _ym = gdf_metric.geometry.y.to_numpy(dtype=np.float64)
+            _hz = pd.to_numeric(gdf_metric['HEIGHT'], errors='coerce').to_numpy(dtype=np.float64)
+            _slp, _asp = _terrain_slope_aspect_knn(_xm, _ym, _hz, k=12)
+            gdf_metric['SLOPE'] = np.round(_slp, 4)
+            gdf_metric['ASPECT'] = np.round(_asp, 4)
+            print(
+                "   -> SLOPE_DEG / ASPECT_DEG derived"
+            )
+        except Exception as _e:
+            print(f"   -> Warning: SLOPE_DEG/ASPECT_DEG not computed: {_e}")
+
+        # Forced-only CSV: same rows as pre-neighbour filter, includes SLOPE/ASPECT when computed
+        if n_forced_stack > 0 and 'FORCED' in gdf_metric.columns:
+            _gf = pd.to_numeric(gdf_metric['FORCED'], errors='coerce').fillna(0)
+            forced_stamps = gdf_metric[_gf != 0].copy()
+            forced_stamps = forced_stamps.drop(columns=['geometry'], errors='ignore')
+            _terrain_extra = [c for c in ('SLOPE', 'ASPECT') if c in forced_stamps.columns]
+            _forced_out = [c for c in cols_to_keep if c in forced_stamps.columns] + [
+                c for c in _terrain_extra if c not in cols_to_keep
+            ]
+            forced_stamps = forced_stamps[_forced_out]
+            forced_stamps_path = os.path.splitext(shapefile_name)[0] + '_forced_stamps.csv'
+            forced_stamps.to_csv(forced_stamps_path, index=False)
+            _terr_note = " + SLOPE/ASPECT" if _terrain_extra else ""
+            print(
+                f"   -> Forced PS (StaMPS VLOS, pre-neighbour filter{_terr_note}) saved to {forced_stamps_path} "
+                f"({len(forced_stamps)} rows)"
+            )
+
         # Snap points to grid - set aggregate_overlaps=False to preserve original count
         # interpolated_data = self.snap_points_to_grid(gdf, pixel_size=10, aggregate_overlaps=False)
         interpolated_data = gdf_metric

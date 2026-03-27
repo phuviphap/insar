@@ -35,6 +35,13 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+### Removed
+- Top-level `tests/` (unit tests for `modules/utils/_data_detector.py` and
+  `metadata_writer.py`). APS / ERA5 coverage remains in `modules/meteo/tests/`.
+- `tools/sample_metadata.py`. Sample validation and XML generation are still
+  available via `modules.utils.metadata_writer` (`write_metadata`, `validate_xml`);
+  see README.
+
 ### Planned
 - CHANGELOG entries for all future releases.
 - Automated CI/CD pipeline with pytest integration.

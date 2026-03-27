@@ -34,6 +34,10 @@ scikit-image>=0.22.0
 
 # --- Geospatial ---
 rasterio>=1.4.0
+# ERA5 / APS (optional; CDS: pip install cdsapi + ~/.cdsapirc)
+xarray>=2024.1.0
+netcdf4>=1.6.0
+cdsapi>=0.7.0
 geopandas>=1.0.0
 shapely>=2.0.0
 pyproj>=3.6.0
