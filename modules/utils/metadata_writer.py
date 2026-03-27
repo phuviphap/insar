@@ -142,7 +142,8 @@ class ISO19115Writer:
         self.orbit_direction = orbit_direction
         self.in_config       = in_config
         self.quality_stats   = quality_stats or {}
-        self.xml_path        = csv_path.replace(".csv", "_metadata.xml")
+        # Dataset path may be .csv or .shp (same stem for *_metadata.xml)
+        self.xml_path        = os.path.splitext(csv_path)[0] + "_metadata.xml"
         # Organisation contact — configurable via in.json key CONTACT_EMAIL
         self.org_name  = in_config.get("CONTACT_ORG", "VIPHAP")
         self.org_email = in_config.get("CONTACT_EMAIL", "")
@@ -540,7 +541,12 @@ class ISO19115Writer:
         # Format
         tfo    = SubElement(md_dist, _tag("gmd", "distributionFormat"))
         md_fmt = SubElement(tfo, _tag("gmd", "MD_Format"))
-        _gco_str(md_fmt, "name", "CSV (Comma-Separated Values)")
+        _fmt = (
+            "ESRI Shapefile"
+            if str(self.csv_path).lower().endswith(".shp")
+            else "CSV (Comma-Separated Values)"
+        )
+        _gco_str(md_fmt, "name", _fmt)
         _gco_str(md_fmt, "version", "1.0")
         # FIX 1.8 — only emit onLine block when a real URL is configured.
         # An empty <gmd:URL/> fails INSPIRE validation ("linkage without gmd:URL").
@@ -629,7 +635,7 @@ def validate_xml(xml_path: str) -> dict:
 def write_metadata(csv_path: str, orbit_direction: str,
                    in_config: dict = None, quality_stats: dict = None) -> str:
     """
-    Write an ISO 19115 XML metadata file for *csv_path*.
+    Write an ISO 19115 XML metadata file next to the dataset (CSV or shapefile path).
 
     If *in_config* is None, reads ``in.json`` from the project root.
     Returns the path to the written XML file.

@@ -80,6 +80,94 @@ def _smooth_timeseries_yearly_gaussian(ph_mm, day_columns, sigma_days=365.25):
     return out.astype(np.float32)
 
 
+def _smooth_timeseries_trend_preserving(
+    ph_mm,
+    day_columns,
+    sigma_res_days=120.0,
+    min_images=15,
+    min_span_years=0.8,
+):
+    """Smooth displacement while keeping long-term linear + annual seasonal fit.
+
+    Per row: fit y ~ a*t + b + c*cos(2πt) + d*sin(2πt) when enough epochs/span (same idea as
+    step7 _ps_plot_v_dao), then Gaussian-smooth only the residual r = y - y_hat in time.
+    This damps short spikes without bending the fitted trend/seasonality.
+
+    Rows containing NaNs are left unchanged (caller may pre-fill if desired).
+    """
+    ph_mm = np.asarray(ph_mm, dtype=np.float64)
+    if ph_mm.ndim != 2 or ph_mm.shape[1] < 2:
+        return ph_mm.astype(np.float32)
+    n_ps, n_t = ph_mm.shape
+    if len(day_columns) != n_t:
+        return ph_mm.astype(np.float32)
+
+    t_days = np.empty(n_t, dtype=np.float64)
+    for j, d in enumerate(day_columns):
+        s = d[1:] if str(d).startswith("D") else str(d)
+        t_days[j] = np.datetime64(f"{s[:4]}-{s[4:6]}-{s[6:8]}", "D").astype(np.int64)
+    t_years = (t_days - t_days[0]) / 365.25
+    t_span = float(t_years[-1] - t_years[0])
+    use_seasonal = n_t >= min_images and t_span >= min_span_years
+    if use_seasonal:
+        f = 1.0
+        G = np.column_stack(
+            [
+                t_years,
+                np.cos(2 * np.pi * f * t_years),
+                np.sin(2 * np.pi * f * t_years),
+                np.ones(n_t),
+            ]
+        )
+    else:
+        G = np.column_stack([t_years, np.ones(n_t)])
+
+    out = ph_mm.copy()
+    has_nan = np.any(np.isnan(ph_mm), axis=1)
+    ok = ~has_nan
+    if np.any(ok):
+        Y = ph_mm[ok]
+        coefs, _, _, _ = np.linalg.lstsq(G, Y.T, rcond=None)
+        y_hat = (G @ coefs).T
+        R = Y - y_hat
+        R_s = _smooth_timeseries_yearly_gaussian(
+            np.ascontiguousarray(R), day_columns, sigma_days=float(sigma_res_days)
+        )
+        out[ok] = y_hat + R_s
+
+    return out.astype(np.float32)
+
+
+def _apply_ts_smooth_candidate(ph_mm, day_cols, mode, sigma_days, sigma_res_days):
+    """Return smoothed ph_mm (float32) for one candidate; mode is off|gaussian|trend_preserving."""
+    x = np.ascontiguousarray(ph_mm, dtype=np.float64)
+    if mode == "off":
+        return x.astype(np.float32)
+    if mode == "gaussian":
+        return _smooth_timeseries_yearly_gaussian(x, day_cols, sigma_days=float(sigma_days))
+    if mode == "trend_preserving":
+        return _smooth_timeseries_trend_preserving(x, day_cols, sigma_res_days=float(sigma_res_days))
+    return x.astype(np.float32)
+
+
+# Default search grid for ts_smooth_mode=auto (spatial std of VLOS mm/yr vs target)
+_TS_SMOOTH_AUTO_CANDIDATES = [("off", None, None)]
+for _sr in (40, 55, 70, 90, 110, 130, 150, 180, 220, 280, 360):
+    _TS_SMOOTH_AUTO_CANDIDATES.append(("trend_preserving", None, float(_sr)))
+for _sg in (100, 140, 180, 240, 300, 400, 520):
+    _TS_SMOOTH_AUTO_CANDIDATES.append(("gaussian", float(_sg), None))
+
+
+def _read_export_shp_as_dataframe(shp_path):
+    """Load scalar GIS export shapefile; restore LON/LAT from geometry when omitted from DBF."""
+    gdf = gpd.read_file(shp_path)
+    df = pd.DataFrame(gdf.drop(columns=["geometry"], errors="ignore"))
+    if "LON" not in df.columns and gdf.geometry is not None and len(gdf):
+        df["LON"] = gdf.geometry.x
+        df["LAT"] = gdf.geometry.y
+    return df
+
+
 # Try optional modules
 try:
     from statsmodels.tsa.seasonal import STL, seasonal_decompose
@@ -887,9 +975,8 @@ class StaMPSEXE:
         alpha=np.pi-np.arccos((rg**2+re**2-rs**2)/2./rg/re)
         self.dem_err=(-K*lambda_*rg*np.sin(alpha)/4/np.pi).reshape(-1, 1)
 
-    def ps_export_gis(self, csv_filename, shapefile_name, lon_rg=None, lat_rg=None, ortho=None, identity=None):
-        # Extract output directory from csv_filename path
-        output_dir = os.path.dirname(csv_filename)
+    def ps_export_gis(self, shapefile_name, lon_rg=None, lat_rg=None, ortho=None, identity=None):
+        output_dir = os.path.dirname(shapefile_name)
         temp_geom_dir = os.path.join(output_dir, "temp_geom")
         if not os.path.exists(temp_geom_dir):
             os.makedirs(temp_geom_dir)
@@ -905,7 +992,7 @@ class StaMPSEXE:
             _ft = np.asarray(ps2_data['forced_tag'], dtype=np.float64).reshape(-1)
             if _ft.size == n_pts:
                 forced_tag = np.isfinite(_ft) & (_ft != 0)
-        n_forced_stack = int(forced_tag.sum())
+        n_forced_stack = int(np.asarray(forced_tag, dtype=bool).sum())
         # uw_phaseuw lon/lat matches unwrap stack but is pixel-geocoded; ps2 keeps survey lon/lat for forced PS
         uuw_path = os.path.join(
             self.config["processing_parameters"]["current_result"], "process", identity,
@@ -981,35 +1068,130 @@ class StaMPSEXE:
         vlos = [round(float(x), 8) for x in ph_disp]
         inc = [round(float(x), 8) for x in inc]  # Incidence angle in degrees
         
-        # Load days from RSLC
+        # Load days from RSLC (CSV column names)
         rslc_folder = os.path.join(self.config["processing_parameters"]["current_result"], "raw", 'rslc')
         rslc_files = [f for f in os.listdir(rslc_folder) if f.endswith('.rslc')]
         days = [f'D{f.split(".")[0]}' for f in sorted(rslc_files)]
+        # Time axis aligned with ph_mm columns (same order as step7 ps_plot_ts_v-dao.mat)
+        n_ts_export = int(np.asarray(ph_mm).shape[1])
+        day_cols_for_smooth = None
+        if "day" in ts_data:
+            try:
+                _da = np.asarray(ts_data["day"]).reshape(-1)
+                if _da.size == n_ts_export:
+                    day_cols_for_smooth = [
+                        f"D{pd.Timestamp.fromordinal(int(float(x))).strftime('%Y%m%d')}"
+                        for x in _da
+                    ]
+            except Exception:
+                day_cols_for_smooth = None
+
         parms_path = os.path.join(self.config['processing_parameters']['current_result'], 'process', 'parms.json')
+        ts_smooth_mode = "off"
         ts_smooth_yearly = False
         sigma_days = 365.25
+        sigma_res_days = 120.0
+        ts_smooth_auto_target_mm_yr = 2.0
+        ts_smooth_auto_max_rows = 8000
         if os.path.exists(parms_path):
             try:
                 with open(parms_path, 'r') as _pf:
                     _parmsj = json.load(_pf)
+                _mode = str(_parmsj.get("ts_smooth_mode", "off")).strip().lower()
+                if _mode in ("gaussian", "trend_preserving", "full", "yearly", "residual", "auto"):
+                    ts_smooth_mode = _mode
                 _v = _parmsj.get('ts_smooth_yearly', 'n')
                 if isinstance(_v, bool):
                     ts_smooth_yearly = _v
                 else:
                     ts_smooth_yearly = str(_v).strip().lower() in ('y', 'yes', '1', 'true')
                 sigma_days = float(_parmsj.get('ts_smooth_sigma_days', 365.25))
+                sigma_res_days = float(_parmsj.get("ts_smooth_residual_sigma_days", 120.0))
+                if "ts_smooth_auto_target_mm_yr" in _parmsj:
+                    ts_smooth_auto_target_mm_yr = float(_parmsj["ts_smooth_auto_target_mm_yr"])
+                if "ts_smooth_auto_max_rows" in _parmsj:
+                    ts_smooth_auto_max_rows = int(_parmsj["ts_smooth_auto_max_rows"])
             except Exception:
                 pass
-        if ts_smooth_yearly and ph_mm.shape[1] >= 2:
-            day_cols = list(sorted(days, key=lambda x: int(x[1:])))
+        # Project in.json (stamps.ps_parms) overrides parms for export so GIS run does not require run_normal
+        try:
+            _in_path = os.path.join(project_path, "in.json")
+            if os.path.isfile(_in_path):
+                with open(_in_path, "r", encoding="utf-8") as _inf:
+                    _cfg = json.load(_inf)
+                _spp = _cfg.get("stamps", {}).get("ps_parms", {})
+                if _spp:
+                    if "ts_smooth_mode" in _spp:
+                        _m = str(_spp["ts_smooth_mode"]).strip().lower()
+                        if _m in ("gaussian", "trend_preserving", "full", "yearly", "residual", "off", "auto"):
+                            ts_smooth_mode = _m
+                    if "ts_smooth_sigma_days" in _spp:
+                        sigma_days = float(_spp["ts_smooth_sigma_days"])
+                    if "ts_smooth_residual_sigma_days" in _spp:
+                        sigma_res_days = float(_spp["ts_smooth_residual_sigma_days"])
+                    if "ts_smooth_yearly" in _spp:
+                        _vy = _spp["ts_smooth_yearly"]
+                        if isinstance(_vy, bool):
+                            ts_smooth_yearly = _vy
+                        else:
+                            ts_smooth_yearly = str(_vy).strip().lower() in ('y', 'yes', '1', 'true')
+                    if "ts_smooth_auto_target_mm_yr" in _spp:
+                        ts_smooth_auto_target_mm_yr = float(_spp["ts_smooth_auto_target_mm_yr"])
+                    if "ts_smooth_auto_max_rows" in _spp:
+                        ts_smooth_auto_max_rows = int(_spp["ts_smooth_auto_max_rows"])
+        except Exception:
+            pass
+        if ts_smooth_mode == "off" and ts_smooth_yearly:
+            ts_smooth_mode = "gaussian"
+        if ts_smooth_mode in ("full", "yearly"):
+            ts_smooth_mode = "gaussian"
+        if ts_smooth_mode == "residual":
+            ts_smooth_mode = "trend_preserving"
+
+        if ts_smooth_mode == "auto" and ph_mm.shape[1] >= 2:
+            if day_cols_for_smooth is not None:
+                day_cols = day_cols_for_smooth
+            else:
+                day_cols = list(sorted(days, key=lambda x: int(x[1:])))
             if len(day_cols) != ph_mm.shape[1]:
                 print(
-                    f'   -> Warning: ts_smooth_yearly skipped (epoch count {len(day_cols)} '
-                    f'!= ph_mm columns {ph_mm.shape[1]})'
+                    f'   -> Warning: ts_smooth_mode=auto skipped (epoch count {len(day_cols)} '
+                    f'!= ph_mm columns {ph_mm.shape[1]}); use day[] in ps_plot_ts_v-dao.mat or match RSLC list'
                 )
+
             else:
+                ph_mm, _am, _sg, _sr, _stdv, _alabel = self._auto_select_ts_smooth(
+                    np.ascontiguousarray(ph_mm),
+                    day_cols,
+                    target_mm_yr=ts_smooth_auto_target_mm_yr,
+                    max_rows=max(500, int(ts_smooth_auto_max_rows)),
+                )
+                print(f"   -> Export time-series smoothing: {_alabel}")
+        elif ts_smooth_mode in ("gaussian", "trend_preserving") and ph_mm.shape[1] >= 2:
+            if day_cols_for_smooth is not None:
+                day_cols = day_cols_for_smooth
+            else:
+                day_cols = list(sorted(days, key=lambda x: int(x[1:])))
+            if len(day_cols) != ph_mm.shape[1]:
+                print(
+                    f'   -> Warning: export time-series smoothing skipped (epoch count {len(day_cols)} '
+                    f'!= ph_mm columns {ph_mm.shape[1]}); use day[] in ps_plot_ts_v-dao.mat or match RSLC list'
+                )
+            elif ts_smooth_mode == "gaussian":
                 ph_mm = _smooth_timeseries_yearly_gaussian(np.ascontiguousarray(ph_mm), day_cols, sigma_days)
-                print(f'   -> Time-series smoothed for export (Gaussian, sigma={sigma_days} days, yearly scale)')
+                print(f'   -> Time-series smoothed for export (full Gaussian, sigma={sigma_days} days)')
+            else:
+                ph_mm = _smooth_timeseries_trend_preserving(
+                    np.ascontiguousarray(ph_mm), day_cols, sigma_res_days=sigma_res_days
+                )
+                print(
+                    f'   -> Time-series smoothed for export (trend-preserving: linear+seasonal kept, '
+                    f'residual Gaussian sigma={sigma_res_days} days)'
+                )
+        elif ts_smooth_mode == "off":
+            print("   -> Export time-series smoothing: off (set stamps.ps_parms.ts_smooth_mode in in.json)")
+        elif ts_smooth_mode == "auto" and ph_mm.shape[1] < 2:
+            print("   -> Warning: ts_smooth_mode=auto needs >=2 epochs; export smoothing skipped")
         d_mm0 = ph_mm - ph_mm[:, [0]]  # First measurement as reference
         d_mm = d_mm0.tolist()
 
@@ -1044,20 +1226,17 @@ class StaMPSEXE:
         cols_to_keep = [col for col in required_cols if col in gis_data.columns] + d_cols
         gis_data = gis_data[cols_to_keep]
 
-        # Forced-only table: StaMPS VLOS (step7 ps_plot_v-dao), same columns as *_cr.csv stage — always
-        # written when stack has forced PS, so points are still available if later GIS filters drop them.
-        scalar_base_for_paths = csv_filename.replace('_cr', '')
+        # Forced-only table: StaMPS VLOS (step7), same columns as pre-filter GIS table — for CRLink / QA
         if n_forced_stack > 0 and 'FORCED' in gis_data.columns:
             _gf = pd.to_numeric(gis_data['FORCED'], errors='coerce').fillna(0)
             forced_stamps = gis_data[_gf != 0].copy()
-            forced_stamps_path = os.path.splitext(scalar_base_for_paths)[0] + '_forced_stamps.csv'
+            forced_stamps_path = os.path.splitext(shapefile_name)[0] + '_forced_stamps.csv'
             forced_stamps.to_csv(forced_stamps_path, index=False)
             print(
                 f"   -> Forced PS (StaMPS VLOS, pre-neighbour filter) saved to {forced_stamps_path} "
                 f"({len(forced_stamps)} rows)"
             )
-        
-        gis_data.to_csv(csv_filename, index=False) #need to save file for CRLink
+
         gdf = gpd.GeoDataFrame(
             gis_data,
             geometry=gpd.points_from_xy(gis_data['LON'], gis_data['LAT'], crs="EPSG:4326"),
@@ -1117,15 +1296,6 @@ class StaMPSEXE:
         
         # Generate unique PS codes
         interpolated_data["CODE"] = [f"PS_{i}" for i in range(len(interpolated_data))]
-        
-        # Keep only required columns: CODE, LON, LAT, HEIGHT, COHERENCE, INC, VLOS, FORCED, DYYYYMMDD
-        required_cols = ['CODE', 'LON', 'LAT', 'HEIGHT', 'COHERENCE', 'INC', 'VLOS']
-        if 'FORCED' in interpolated_data.columns:
-            required_cols.append('FORCED')
-        d_cols = [c for c in interpolated_data.columns if c.startswith('D') and len(c) == 9]
-        cols_to_keep = [col for col in required_cols if col in interpolated_data.columns] + d_cols
-        interpolated_data_for_csv = interpolated_data[cols_to_keep].copy()
-        interpolated_data_for_csv.to_csv(f"{csv_filename.replace('_cr.csv', '_interpolated.csv')}", index=False)
 
         # Update VLOS column with the new VLOS values
         print("   -> Extracting time-series components...")
@@ -1237,44 +1407,6 @@ class StaMPSEXE:
         # interpolated_data['LON'] = interpolated_data['LON'] + lon_shift
         # interpolated_data['LAT'] = interpolated_data['LAT'] + lat_shift
         
-        # Save CSV with scalar values (before vector conversion) for QGIS time-series plotting
-        print("   -> Saving CSV with scalar values for GIS plotting...")
-        scalar_csv_path = csv_filename.replace('_cr', '')
-        # Create a copy for scalar CSV with SIGMA_RESIDUALS (remove temporary _SIGMA_RESIDUALS)
-        interpolated_data_scalar_for_csv = interpolated_data.copy()
-        if '_SIGMA_RESIDUALS' in interpolated_data_scalar_for_csv.columns:
-            interpolated_data_scalar_for_csv['SIGMA_RESIDUALS'] = interpolated_data_scalar_for_csv['_SIGMA_RESIDUALS']
-            # Remove temporary column before saving scalar CSV
-            interpolated_data_scalar_for_csv = interpolated_data_scalar_for_csv.drop(columns=['_SIGMA_RESIDUALS'])
-        gis_data_scalar = pd.DataFrame(interpolated_data_scalar_for_csv.drop(columns=["geometry"]))
-        
-        # Keep only required columns: CODE, LON, LAT, HEIGHT, COHERENCE, INC, VLOS, VLOS_UPDATED, FORCED, DYYYYMMDD
-        required_cols = ['CODE', 'LON', 'LAT', 'HEIGHT', 'COHERENCE', 'INC', 'VLOS', 'VLOS_RAW']
-        if 'FORCED' in gis_data_scalar.columns:
-            required_cols.append('FORCED')
-
-        d_cols = [c for c in gis_data_scalar.columns if c.startswith('D') and len(c) == 9]
-        cols_to_keep = [col for col in required_cols if col in gis_data_scalar.columns] + d_cols
-        gis_data_scalar = gis_data_scalar[cols_to_keep]
-        
-        gis_data_scalar.to_csv(scalar_csv_path, index=False)
-        print(f"   -> Scalar CSV saved to {scalar_csv_path}")
-        if 'FORCED' in gis_data_scalar.columns:
-            _f = pd.to_numeric(gis_data_scalar['FORCED'], errors='coerce').fillna(0)
-            forced_scalar = gis_data_scalar[_f != 0].copy()
-            forced_csv_path = os.path.splitext(scalar_csv_path)[0] + '_forced.csv'
-            forced_scalar.to_csv(forced_csv_path, index=False)
-            print(
-                f"   -> Forced PS CSV (same columns as scalar) saved to {forced_csv_path} "
-                f"({len(forced_scalar)} rows)"
-            )
-            if len(forced_scalar) == 0 and n_forced_stack > 0:
-                print(
-                    "   -> Warning: scalar pipeline dropped all forced PS; use *_forced_stamps.csv for StaMPS lon/lat/VLOS"
-                )
-        else:
-            print("   -> Warning: no FORCED column in scalar export; skipped *_forced.csv")
-        
         # Save shapefile with scalar values (before vector conversion)
         print("   -> Saving shapefile with scalar values...")
         interpolated_data_scalar = interpolated_data.copy()
@@ -1330,23 +1462,6 @@ class StaMPSEXE:
         # Remove temporary sigma column
         if '_SIGMA_RESIDUALS' in interpolated_data.columns:
             interpolated_data.drop(columns=['_SIGMA_RESIDUALS'], inplace=True)
-        
-        # Save CSV with vector format (for consistency with 3D decomposition)
-        print("   -> Saving CSV with vector format...")
-        vector_csv_path = csv_filename.replace('_cr', '_vector')
-        gis_data = pd.DataFrame(interpolated_data.drop(columns=["geometry"]))
-        
-        # Keep only required columns: CODE, LON, LAT, HEIGHT, COHERENCE, INC, VLOS, VLOS_UPDATED, DYYYYMMDD
-        required_cols = ['CODE', 'LON', 'LAT', 'HEIGHT', 'COHERENCE', 'INC', 'VLOS', 'VLOS_RAW']
-        if 'FORCED' in gis_data.columns:
-            required_cols.append('FORCED')
-
-        d_cols = [c for c in gis_data.columns if c.startswith('D') and len(c) == 9]
-        cols_to_keep = [col for col in required_cols if col in gis_data.columns] + d_cols
-        gis_data = gis_data[cols_to_keep]
-        
-        gis_data.to_csv(vector_csv_path, index=False)
-        print(f"   -> Vector CSV saved to {vector_csv_path}")
         
         # Save shapefile with vector format (for consistency with 3D decomposition)
         print("   -> Saving shapefile with vector format...")
@@ -2194,29 +2309,52 @@ class StaMPSEXE:
                 print("-> Skipping 3D decomposition: Output folders not found")
                 return
             
-            desc_csv_files = [f for f in os.listdir(desc_output) if f.endswith('_cr.csv')]
-            asc_csv_files = [f for f in os.listdir(asc_output) if f.endswith('_cr.csv')]
-            
-            if not desc_csv_files or not asc_csv_files:
-                print("-> Skipping 3D decomposition: No CSV files found")
+            desc_shp_files = sorted(
+                f
+                for f in os.listdir(desc_output)
+                if f.endswith(".shp") and "_vector" not in f
+            )
+            asc_shp_files = sorted(
+                f
+                for f in os.listdir(asc_output)
+                if f.endswith(".shp") and "_vector" not in f
+            )
+            desc_csv_files = (
+                []
+                if desc_shp_files
+                else [f for f in os.listdir(desc_output) if f.endswith("_cr.csv")]
+            )
+            asc_csv_files = (
+                []
+                if asc_shp_files
+                else [f for f in os.listdir(asc_output) if f.endswith("_cr.csv")]
+            )
+
+            if (not desc_shp_files and not desc_csv_files) or (
+                not asc_shp_files and not asc_csv_files
+            ):
+                print(
+                    "-> Skipping 3D decomposition: No scalar shapefile or *_cr.csv in orbit output/"
+                )
                 return
-            
-            # Temporarily disabled: Check for final CSV files (with color schema) - optional, only needed for color schema
-            # desc_final_csv_files = [f for f in os.listdir(desc_output) if f.endswith('.csv') and not f.endswith('_cr.csv') and not f.endswith('_vector.csv')]
-            # asc_final_csv_files = [f for f in os.listdir(asc_output) if f.endswith('.csv') and not f.endswith('_cr.csv') and not f.endswith('_vector.csv')]
-            #
-            # if not desc_final_csv_files or not asc_final_csv_files:
-            #     print("-> Warning: Final CSV files (with color schema) not found - proceeding without color schema")
-            
-            # Use first CSV file from each (or match by patch name if possible)
-            desc_csv = os.path.join(desc_output, desc_csv_files[0])
-            asc_csv = os.path.join(asc_output, asc_csv_files[0])
-            
-            print(f"-> Loading DESCENDING CSV: {os.path.basename(desc_csv)}")
-            print(f"-> Loading ASCENDING CSV: {os.path.basename(asc_csv)}")
-            
-            df_desc = pd.read_csv(desc_csv)
-            df_asc = pd.read_csv(asc_csv)
+
+            if desc_shp_files:
+                desc_src = os.path.join(desc_output, desc_shp_files[0])
+                print(f"-> Loading DESCENDING shapefile: {os.path.basename(desc_src)}")
+                df_desc = _read_export_shp_as_dataframe(desc_src)
+            else:
+                desc_src = os.path.join(desc_output, desc_csv_files[0])
+                print(f"-> Loading DESCENDING CSV: {os.path.basename(desc_src)}")
+                df_desc = pd.read_csv(desc_src)
+
+            if asc_shp_files:
+                asc_src = os.path.join(asc_output, asc_shp_files[0])
+                print(f"-> Loading ASCENDING shapefile: {os.path.basename(asc_src)}")
+                df_asc = _read_export_shp_as_dataframe(asc_src)
+            else:
+                asc_src = os.path.join(asc_output, asc_csv_files[0])
+                print(f"-> Loading ASCENDING CSV: {os.path.basename(asc_src)}")
+                df_asc = pd.read_csv(asc_src)
             
             # Drop duplicate points based on LON and LAT (keep first occurrence)
             n_before_desc = len(df_desc)
@@ -2407,7 +2545,7 @@ class StaMPSEXE:
             print(f"   -> All {n_before} points pass neighbour filter (≥ {min_neighbours} within {radius_m} m)")
         return gdf[mask].copy()
 
-    def _recompute_velocity(self, df, min_images=12, min_span_years=1):
+    def _recompute_velocity(self, df, min_images=12, min_span_years=1, verbose=True):
         """Recompute VLOS velocity (mm/yr) from displacement time-series using auto-selected model.
 
         Mirrors the model selection used in flow.py _ps_plot_v_dao:
@@ -2418,6 +2556,7 @@ class StaMPSEXE:
             df: DataFrame with DYYYYMMDD displacement columns (mm) and existing 'VLOS' column
             min_images: Image count threshold for seasonal model (default: 15)
             min_span_years: Time span threshold (years) for seasonal model (default: 0.8)
+            verbose: print model choice (set False for ts_smooth auto trials)
 
         Returns:
             pandas Series with recomputed velocity (mm/yr), same index as df
@@ -2427,7 +2566,8 @@ class StaMPSEXE:
             key=lambda x: x[1:]
         )
         if len(d_cols) < 2:
-            print("   -> Warning: Not enough D columns for velocity recomputation; keeping original VLOS")
+            if verbose:
+                print("   -> Warning: Not enough D columns for velocity recomputation; keeping original VLOS")
             return df['VLOS'].copy()
 
         dates = pd.to_datetime([c[1:] for c in d_cols], format='%Y%m%d')
@@ -2443,10 +2583,12 @@ class StaMPSEXE:
                 np.sin(2 * np.pi * f * t_years),
                 np.ones(n_images),
             ])
-            print(f"   -> Recomputing VLOS with seasonal+linear model (n={n_images}, span={t_span:.2f} yr)")
+            if verbose:
+                print(f"   -> Recomputing VLOS with seasonal+linear model (n={n_images}, span={t_span:.2f} yr)")
         else:
             G = np.column_stack([t_years, np.ones(n_images)])
-            print(f"   -> Recomputing VLOS with linear model (n={n_images}, span={t_span:.2f} yr)")
+            if verbose:
+                print(f"   -> Recomputing VLOS with linear model (n={n_images}, span={t_span:.2f} yr)")
 
         D = df[d_cols].to_numpy(dtype=float)  # (n_ps, n_images)
         velocity = np.full(len(D), np.nan)
@@ -2471,6 +2613,103 @@ class StaMPSEXE:
                 velocity[i] = m_i[0]
 
         return pd.Series(velocity, index=df.index, name='VLOS')
+
+    def _spatial_std_vlos_mm_yr(
+        self,
+        ph_mm,
+        day_cols_ordered,
+        min_images=15,
+        min_span_years=0.8,
+    ):
+        """Std (across PS) of recomputed VLOS in mm/yr; ph_mm columns match day_cols_ordered."""
+        ph_mm = np.asarray(ph_mm, dtype=np.float64)
+        if ph_mm.ndim != 2 or ph_mm.shape[1] < 2:
+            return float("nan")
+        if len(day_cols_ordered) != ph_mm.shape[1]:
+            return float("nan")
+        order = np.argsort(np.array([int(str(x)[1:]) for x in day_cols_ordered], dtype=np.int64))
+        cols = [day_cols_ordered[i] for i in order]
+        mat = ph_mm[:, order]
+        df = pd.DataFrame({c: mat[:, j] for j, c in enumerate(cols)})
+        df["VLOS"] = 0.0
+        v = self._recompute_velocity(
+            df, min_images=min_images, min_span_years=min_span_years, verbose=False
+        )
+        a = v.to_numpy(dtype=float)
+        return float(np.nanstd(a))
+
+    def _auto_select_ts_smooth(
+        self,
+        ph_mm,
+        day_cols,
+        target_mm_yr=2.0,
+        max_rows=8000,
+        candidates=None,
+        seed=42,
+    ):
+        """Pick export smoothing from spatial std of VLOS (mm/yr) across PS.
+
+        - If any candidate has std <= target_mm_yr: choose the one with **largest** std among
+          those (weakest smoothing that still meets the ceiling — preserves displacement).
+        - Else: choose std **closest** to target_mm_yr (original fallback when all are above).
+
+        Returns:
+            (ph_mm_out, mode, sigma_days, sigma_res_days, chosen_std, label_str)
+        """
+        ph_mm = np.asarray(ph_mm, dtype=np.float64)
+        if candidates is None:
+            candidates = list(_TS_SMOOTH_AUTO_CANDIDATES)
+        n_ps = ph_mm.shape[0]
+        rng = np.random.default_rng(seed)
+        if n_ps > max_rows:
+            idx = rng.choice(n_ps, size=max_rows, replace=False)
+            ph_s = ph_mm[idx]
+        else:
+            ph_s = ph_mm
+
+        scored = []
+        for mode, sg, sr in candidates:
+            try:
+                ph_t = _apply_ts_smooth_candidate(ph_s, day_cols, mode, sg, sr)
+                std_v = self._spatial_std_vlos_mm_yr(ph_t, day_cols)
+            except Exception:
+                std_v = float("nan")
+            scored.append((mode, sg, sr, std_v))
+
+        valid = [(m, sg, sr, s) for m, sg, sr, s in scored if np.isfinite(s) and s <= target_mm_yr]
+        if valid:
+            # Max std among valid ⇒ least aggressive smoothing; min(std) over-smoothed the series
+            best = max(valid, key=lambda x: x[3])
+        else:
+            finite = [(m, sg, sr, s) for m, sg, sr, s in scored if np.isfinite(s)]
+            if not finite:
+                return (
+                    ph_mm.astype(np.float32),
+                    "off",
+                    None,
+                    None,
+                    float("nan"),
+                    "auto: no valid candidates",
+                )
+            best = min(finite, key=lambda x: abs(x[3] - target_mm_yr))
+
+        mode, sg, sr, std_sel = best[0], best[1], best[2], best[3]
+        ph_out = _apply_ts_smooth_candidate(ph_mm, day_cols, mode, sg, sr)
+        if mode == "off":
+            label = (
+                f"auto: off (max std among <= {target_mm_yr} mm/yr; spatial std VLOS={std_sel:.4f})"
+            )
+        elif mode == "gaussian":
+            label = (
+                f"auto: gaussian sigma_days={sg} (weakest among <= {target_mm_yr}; "
+                f"spatial std VLOS={std_sel:.4f} mm/yr)"
+            )
+        else:
+            label = (
+                f"auto: trend_preserving residual_sigma_days={sr} (weakest among <= {target_mm_yr}; "
+                f"spatial std VLOS={std_sel:.4f} mm/yr)"
+            )
+        return ph_out, mode, sg, sr, std_sel, label
 
     def _process_single_orbit(self, result_folder, orbit_name="ORBIT"):
         """Process a single orbit folder (StaMPS processing and export)."""
@@ -2531,8 +2770,8 @@ class StaMPSEXE:
                     print(f"-> Error running StaMPS flow for {main_folder_name}: {e}")
                     raise
 
-            # 2. Export CSV data and Shapefiles for this result folder
-            print(f'-> Exporting CSV data and Shapefiles for {main_folder_name}...')
+            # 2. Export shapefiles for this result folder
+            print(f'-> Exporting shapefiles for {main_folder_name}...')
             
             # Use the updated current_result from self.config (which is orbit_main_folder)
             process_dir = os.path.join(orbit_main_folder, "process")
@@ -2556,34 +2795,38 @@ class StaMPSEXE:
                     output_folder = os.path.join(orbit_main_folder, "output")
                     os.makedirs(output_folder, exist_ok=True)
 
-                    csv_filename = os.path.join(output_folder, f"{main_folder_name}_{identity}_cr.csv")
                     shp_filename = os.path.join(output_folder, f"{main_folder_name}_{identity}.shp")
-                    vector_filename = os.path.join(output_folder, f"{main_folder_name}_{identity}_vector.csv")
-                    
-                    # Skip export if _vector.csv already exists and RENEW is False
-                    if os.path.exists(vector_filename) and not getattr(self, 'RENEW', 0):
+                    vector_shp_path = os.path.join(
+                        output_folder, f"{main_folder_name}_{identity}_vector.shp"
+                    )
+
+                    if os.path.exists(vector_shp_path) and not getattr(self, 'RENEW', 0):
                         print(f"   -> Export files for {identity} already exist, skipping...")
-                        self.csv_files.append(csv_filename)
+                        self.csv_files.append(shp_filename)
                         continue
-                    
-                    print(f"   -> Exporting CSV for {identity}...")
-                    self.csv_files.append(csv_filename)
+
+                    print(f"   -> Exporting shapefiles for {identity}...")
+                    self.csv_files.append(shp_filename)
                     self.ps_dem_err(identity)
                     self.ps_lonlat_err(identity)
-                    self.ps_export_gis(csv_filename, shp_filename, None, None, 'ortho', identity)
-                    print(f"   -> Successfully exported CSV for {identity}")
-                    # Write ISO 19115 metadata alongside the CSV
+                    self.ps_export_gis(shp_filename, None, None, 'ortho', identity)
+                    print(f"   -> Successfully exported shapefiles for {identity}")
                     try:
-                        import pandas as _pd
                         _qs = {}
-                        if os.path.exists(csv_filename):
-                            _df = _pd.read_csv(csv_filename)
+                        if os.path.exists(shp_filename):
+                            _df = _read_export_shp_as_dataframe(shp_filename)
                             _qs["n_points"] = len(_df)
                             if "COHERENCE" in _df.columns:
-                                _qs["mean_coherence"] = float(_df["COHERENCE"].mean())
+                                _qs["mean_coherence"] = float(
+                                    pd.to_numeric(_df["COHERENCE"], errors="coerce").mean()
+                                )
                             if "RMSE_RAW" in _df.columns:
-                                _qs["mean_rmse"] = float(_df["RMSE_RAW"].mean())
-                            _dcols = sorted([c for c in _df.columns if c.startswith("D") and len(c) == 9])
+                                _qs["mean_rmse"] = float(
+                                    pd.to_numeric(_df["RMSE_RAW"], errors="coerce").mean()
+                                )
+                            _dcols = sorted(
+                                [c for c in _df.columns if c.startswith("D") and len(c) == 9]
+                            )
                             if _dcols:
                                 _qs["date_min"] = _dcols[0][1:]
                                 _qs["date_max"] = _dcols[-1][1:]
@@ -2592,16 +2835,16 @@ class StaMPSEXE:
                         if os.path.exists(_in_json):
                             with open(_in_json) as _f:
                                 _in_cfg = json.load(_f)
-                        write_metadata(csv_filename, orbit_name, _in_cfg, _qs)
+                        write_metadata(shp_filename, orbit_name, _in_cfg, _qs)
                     except Exception as _meta_err:
                         print(f"   -> Warning: metadata write failed: {_meta_err}")
                 except Exception as e:
                     import traceback
-                    print(f"   -> Error exporting CSV for {identity}: {e}")
+                    print(f"   -> Error exporting shapefiles for {identity}: {e}")
                     print(f"   -> Traceback: {traceback.format_exc()}")
                     continue
 
-            print(f"-> CSV and Shapefile export completed for {main_folder_name}")
+            print(f"-> Shapefile export completed for {main_folder_name}")
 
             # Archive settings into output folder
             self._archive_settings_to_output(orbit_main_folder, orbit_project_name, orbit_config)

@@ -23,7 +23,16 @@ from config.parser import ConfigParser
 
 class MTExtractCands:
     """
-    Extract candidate pixels data from patches
+    Extract candidate pixels data from patches.
+
+    This step runs selpsc_patch/selsbc_patch (binary) + psclonlat/pscdem/pscphase.
+    Output count in pscands.1.ij is controlled mainly by selpsc.in (e.g. DA threshold)
+    and optional mask — not by Python logic here.
+
+    A large drop versus an earlier total (e.g. 580k → ~100k) after "stamps" usually happens
+    in StaMPS steps 2–4, not in MTExtractCands: step 3 (_ps_select) applies coherence thresholds
+    (select_method PERCENT / density), topofit re-estimation, and |K−K2| consistency; step 4 weeds
+    adjacent PS when weed_neighbours=y. Compare line counts in logs below with step 3 prints.
     """
     
     def __init__(self, project_name: str = "default", data_dir: str = None, forced_points_dict: dict = None):
@@ -125,6 +134,16 @@ class MTExtractCands:
             self.logger.error(f"Error executing command: {str(e)}")
             return False
 
+    def _count_pscands_ij(self, ij_path: Path) -> int:
+        """Line count of pscands.1.ij (one candidate per line). Returns 0 if missing/empty."""
+        try:
+            if not ij_path.is_file():
+                return 0
+            with ij_path.open("r", encoding="utf-8", errors="replace") as f:
+                return sum(1 for line in f if line.strip())
+        except OSError:
+            return 0
+    
     def process_patch(self, 
                      patch: str,
                      dophase: bool = True,
@@ -256,6 +275,11 @@ class MTExtractCands:
                         with open(survey_ll_path, "w") as fs:
                             for slon, slat in survey_rows:
                                 fs.write(f"{slon} {slat}\n")
+
+                    n_final_ij = self._count_pscands_ij(Path("pscands.1.ij"))
+                    msg2 = f"      -> {patch_name}: {n_final_ij} candidates in pscands.1.ij after appending forced points"
+                    print(msg2)
+                    self.logger.info(msg2)
                     
                     # Log the addition to the main log file
                     if self.log_file:

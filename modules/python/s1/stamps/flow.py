@@ -118,6 +118,18 @@ def _unwrap_parallel_bool(value):
     return True
 
 
+def _unwrap_grid_auto_enabled(parms):
+    """
+    If True (unwrap_snaphu default): allow grid-size auto pick (IRLS vs SNAPHU) when unwrap_method
+    is not explicitly IRLS / IRLS_REFINED / SNAPHU.
+    If False (unwrap_snaphu=false in in.json): keep unwrap_method from parms (e.g. IRLS vs IRLS_REFINED).
+    """
+    v = parms.get('unwrap_snaphu', 'y')
+    if isinstance(v, str):
+        return v.strip().lower() in ('y', 'yes', '1', 'true')
+    return bool(v)
+
+
 def _subtr_tropo_yes(value):
     """True if subtr_tropo / y-n parms value means subtract troposphere (APS) in unwrap."""
     if value is None:
@@ -2916,8 +2928,8 @@ class StaMPSStep:
         day = ps['day'][0]
         bperp = ps['bperp'][0]
 
-        keep_ix = sl['keep_ix'].astype(bool)
         if 'keep_ix' in sl:
+            keep_ix = sl['keep_ix'].astype(bool)
             ix2 = sl['ix'][0][keep_ix.flatten()]
             K_ps2 = sl['K_ps2'][:, 0][keep_ix.flatten()]
             C_ps2 = sl['C_ps2'][:, 0][keep_ix.flatten()]
@@ -3041,9 +3053,9 @@ class StaMPSStep:
                         neigh_ps[ps_i] = []
                         i2 += 1
                     
-                    same_ps = np.unique(same_ps)
+                    same_ps = np.sort(np.unique(same_ps))
                     # Protect forced points: if any in group is forced, prioritize it
-                    forced_in_group = forced_tag2[same_ps] == 1
+                    forced_in_group = forced_tag2[same_ps].flatten() != 0
                     if np.any(forced_in_group):
                         # Keep the first forced point found (or keep all forced if preferred, but usually we just want to protect the CR)
                         # To be safe, let's keep all forced points in the group and only weed non-forced ones
@@ -3051,7 +3063,10 @@ class StaMPSStep:
                         # Let's mark all non-forced ones in this group for weeding
                         ix_weed[same_ps[~forced_in_group]] = False
                     else:
-                        high_coh_idx = np.argmax(coh_ps2[same_ps])
+                        # Neighbours in a blob often share nearly the same coherence; argmax alone is
+                        # order-dependent. Prefer max coh, then smallest PS index (stable, reproducible).
+                        coh_s = coh_ps2[same_ps].reshape(-1)
+                        high_coh_idx = int(np.lexsort((same_ps, -coh_s))[0])
                         low_coh_idx = np.ones(same_ps.shape[0], dtype=bool)
                         low_coh_idx[high_coh_idx] = False
                         ix_weed[same_ps[low_coh_idx]] = False
@@ -3090,7 +3105,10 @@ class StaMPSStep:
                     if np.any(forced_g):
                         to_drop = glob[~forced_g]
                     else:
-                        best = glob[np.argmax(coh_flat[glob])]
+                        # Same coh on duplicate xy is common; pick max coh then min PS index (stable).
+                        gsort = np.sort(glob)
+                        cg = coh_flat[gsort]
+                        best = int(gsort[np.lexsort((gsort, -cg))[0]])
                         to_drop = glob[glob != best]
                     if to_drop.size > 0:
                         ix_weed[to_drop] = False
@@ -3098,6 +3116,64 @@ class StaMPSStep:
             if n_removed_dup > 0:
                 print(f'         -> {n_removed_dup} PS with duplicate coordinates removed')
                 xy_weed = xy2[ix_weed.flatten(), :]
+
+        # Near-duplicate xy (~0.5–1 m): exact match above misses slightly different local coords with same coh.
+        # Local xy columns 1:2 are km; optional single-linkage merge within weed_proximity_m (meters).
+        weed_proximity_m = float(self.parms.get('weed_proximity_m', 0) or 0)
+        if weed_proximity_m > 0:
+            xy_weed = xy2[ix_weed.flatten(), :]
+            if xy_weed.shape[0] > 1:
+                ix_weed_num = np.flatnonzero(ix_weed.flatten())
+                pts = np.ascontiguousarray(xy_weed[:, 1:3], dtype=np.float64)
+                r_km = weed_proximity_m / 1000.0
+                tree = cKDTree(pts)
+                pairs = tree.query_pairs(r=r_km, p=2, output_type='ndarray')
+                nloc = pts.shape[0]
+                if pairs.size > 0:
+                    parent = np.arange(nloc, dtype=np.int32)
+
+                    def uf_find(x):
+                        while parent[x] != x:
+                            parent[x] = parent[parent[x]]
+                            x = parent[x]
+                        return int(x)
+
+                    def uf_union(a, b):
+                        ra, rb = uf_find(a), uf_find(b)
+                        if ra != rb:
+                            parent[ra] = rb
+
+                    for a, b in pairs:
+                        uf_union(int(a), int(b))
+                    root = np.array([uf_find(i) for i in range(nloc)], dtype=np.int32)
+                    buckets = {}
+                    for i in range(nloc):
+                        r = int(root[i])
+                        buckets.setdefault(r, []).append(i)
+                    coh_flat = coh_ps2.flatten()
+                    forced_flat = forced_tag2.flatten()
+                    n_removed_prox = 0
+                    for members in buckets.values():
+                        if len(members) < 2:
+                            continue
+                        locs = np.array(members, dtype=np.int64)
+                        glob = ix_weed_num[locs]
+                        forced_g = forced_flat[glob] != 0
+                        if np.any(forced_g):
+                            to_drop = glob[~forced_g]
+                        else:
+                            gsort = np.sort(glob)
+                            cg = coh_flat[gsort]
+                            best = int(gsort[np.lexsort((gsort, -cg))[0]])
+                            to_drop = glob[glob != best]
+                        if to_drop.size > 0:
+                            ix_weed[to_drop] = False
+                            n_removed_prox += int(to_drop.size)
+                    if n_removed_prox > 0:
+                        print(
+                            f'         -> {n_removed_prox} PS removed (proximity ≤ {weed_proximity_m:g} m, local xy)'
+                        )
+                    xy_weed = xy2[ix_weed.flatten(), :]
 
         n_ps = len(xy_weed)
         ix_weed2 = np.ones((n_ps, 1), dtype=bool)
@@ -3142,17 +3218,12 @@ class StaMPSStep:
                 n_edge = edgs.shape[0]
                 if n_edge != N:
                     raise RuntimeError('missing lines in psweed.2.edge')
-            except:
-                pass
-                # Assume xy_weed is a NumPy array of shape (n_points, 3)
-                # xy_weed is a (n, 3) numpy array; use columns 1 and 2 like MATLAB
-                points = xy_weed[:, 1:3]  # corresponds to xy_weed(:,2:3) in MATLAB
-
-                # Perform Delaunay triangulation using scipy (triangle package doesn't directly expose delaunay)
+            except Exception as _tri_e:
+                print(f"      -> triangle edge read failed ({_tri_e}); using scipy Delaunay for weeding graph")
+                # xy_weed is (n, 3); columns 1:2 match MATLAB xy(:,2:3)
+                points = xy_weed[:, 1:3]
                 delaunay = Delaunay(points)
-                triangles = delaunay.simplices  # shape (n_tri, 3), indices of triangle vertices
-
-                # Now extract edges from triangles
+                triangles = delaunay.simplices
                 edges = set()
                 for tri in triangles:
                     edges.update([
@@ -3160,8 +3231,7 @@ class StaMPSStep:
                         tuple(sorted((tri[1], tri[2]))),
                         tuple(sorted((tri[2], tri[0])))
                     ])
-
-                edgs = np.array(list(edges))  # convert set to numpy array
+                edgs = np.array(list(edges))
 
             n_edge = edgs.shape[0]
             # Calculate phase for weeded points with proper array shapes
@@ -7983,6 +8053,7 @@ class StaMPSStep:
 
     def _ps_unwrap(self):
         print("   -> Unwrapping...")
+        self.parms.load()
         small_baseline_flag = self.parms.get('small_baseline_flag')
         unwrap_patch_phase = self.parms.get('unwrap_patch_phase')
         scla_deramp = self.parms.get('scla_deramp')
@@ -8167,8 +8238,10 @@ class StaMPSStep:
             n_cols = int(np.ceil((ps['xy'][:, 1].max() - min_x + 1e-3) / grid_size))
         
         # Handle user's unwrap_method setting - prioritize user's choice first
-        user_method = options.get('unwrap_method', '').upper()
-        
+        um = options.get('unwrap_method', '3D')
+        user_method = str(um).upper() if um is not None else '3D'
+        allow_grid_auto = _unwrap_grid_auto_enabled(self.parms)
+
         # Priority 1: If user explicitly set a method, use it (ignore grid size)
         if user_method == 'IRLS':
             # User explicitly chose IRLS - respect their choice regardless of grid size
@@ -8185,16 +8258,21 @@ class StaMPSStep:
             else:
                 options['unwrap_method'] = '3D'
             print(f"      -> Using SNAPHU unwrapping as specified by user (grid size: {n_rows} x {n_cols})")
+        elif not allow_grid_auto:
+            # unwrap_snaphu=false: keep parms unwrap_method (IRLS vs IRLS_REFINED vs 3D/3D_QUICK, etc.)
+            options['unwrap_method'] = self.parms.get('unwrap_method', um)
+            print(
+                f"      -> unwrap_snaphu=false: using unwrap_method={options['unwrap_method']} "
+                f"(grid {n_rows} x {n_cols}; no grid-based IRLS/SNAPHU auto-select)"
+            )
         else:
-            # Priority 2: If no explicit method set, auto-select based on grid size
+            # Priority 2: unwrap_snaphu=true — auto-select based on grid size when method is generic
             auto_select_irls = (n_rows >= 1000) and (n_cols >= 1000)
-            
+
             if auto_select_irls:
-                # Grid is large, auto-select IRLS
                 print(f"      -> Auto-selecting IRLS unwrapping (grid size: {n_rows} x {n_cols} >= 1000)")
                 options['unwrap_method'] = 'IRLS'
             else:
-                # Grid is small, use SNAPHU
                 print(f"      -> Auto-selecting SNAPHU unwrapping (grid size: {n_rows} x {n_cols} < 1000)")
                 if small_baseline_flag != 'y':
                     options['unwrap_method'] = '3D_FULL'
@@ -8666,25 +8744,25 @@ class StaMPSStep:
         # So we skip APS subtraction for the corrected version
         if subtr_tropo == 'y' and not use_corrected:
             if os.path.exists(apsname):
-                # Check if old APS file exists - this indicates APS might have been subtracted before
                 if os.path.exists(apsname_old):
-                    print(f"         -> Warning: Old APS file ({apsname_old}) exists.")
-                    print(f"         -> If APS was already subtracted in a previous step 7 run, this will cause double subtraction.")
-                    print(f"         -> Consider removing old APS file or setting subtr_tropo='n' to avoid double subtraction.")
-                
+                    print(
+                        f"         -> Note: legacy APS file ({apsname_old}) also present; "
+                        f"using TCA ({apsname}) only — not applying both (avoids double subtraction)."
+                    )
+
                 aps = sio.loadmat(apsname)
                 aps_corr, fig_name_tca, tropo_method = self._ps_plot_tca(aps, tropo_method)
-                
+
                 # Align master column between uw["ph_uw"] and aps_corr
                 # IRLS removes master column before saving, SNAPHU keeps it
                 # aps_corr typically has n_ifg columns (includes master)
                 n_ifg_total = ps['n_ifg'][0][0]
                 master_ix = ps['master_ix'][0][0]
-                
+
                 # Check if uw["ph_uw"] has master column
                 uw_has_master = uw["ph_uw"].shape[1] == n_ifg_total
                 aps_has_master = aps_corr.shape[1] == n_ifg_total
-                
+
                 if uw_has_master and not aps_has_master:
                     # uw has master but aps doesn't - add zero column to aps at master position
                     aps_corr = np.hstack([aps_corr[:, :master_ix],
@@ -8696,10 +8774,15 @@ class StaMPSStep:
                 elif uw["ph_uw"].shape[1] != aps_corr.shape[1]:
                     # Shape mismatch that we can't resolve
                     raise ValueError(f"Cannot align APS correction: uw['ph_uw'] has {uw['ph_uw'].shape[1]} columns, aps_corr has {aps_corr.shape[1]} columns")
-                
+
                 uw["ph_uw"] = uw["ph_uw"] - aps_corr
+            elif os.path.exists(apsname_old):
+                # Legacy aps*.mat only (no tca)
+                print(f"         -> TCA not found; using legacy APS file ({apsname_old}) for subtraction.")
+                aps = sio.loadmat(apsname_old)
+                uw["ph_uw"] = uw["ph_uw"] - aps["ph_aps_slave"]
             else:
-                print('         -> Warning: APS file not found, skipping APS subtraction')
+                print('         -> Warning: APS file not found (no tca or legacy aps), skipping APS subtraction')
         else:
             ph_ramp = np.array([])
 
@@ -8713,14 +8796,8 @@ class StaMPSStep:
         unwrap_ifg_index = np.setdiff1d(np.arange(ps['n_ifg'][0][0]), drop_ifg_index)
         unwrap_ifg_index = np.setdiff1d(unwrap_ifg_index, scla_drop_index)
 
-        # Skip old APS subtraction for corrected version (it should not have APS corrections)
+        # Legacy aps*.mat was handled above with tca (prefer one source only). Reference mean on PS.
         if not use_corrected:
-            if os.path.exists(apsname_old):
-                if subtr_tropo == 'y':
-                    print(f"         -> You are removing atmosphere twice. Do not do this, either do:\n         use {apsname_old} with subtr_tropo='n'\n         remove {apsname_old} use subtr_tropo='y'\n")
-                aps = sio.loadmat(apsname_old)
-                uw["ph_uw"] = uw["ph_uw"] - aps["ph_aps_slave"]
-
             ref_ps = self._ps_setref()
             uw["ph_uw"] = uw["ph_uw"] - np.tile(np.nanmean(uw["ph_uw"][ref_ps,:], axis=0), (ps["n_ps"][0][0], 1))
 
@@ -9973,6 +10050,14 @@ def run_normal(project_name=None):
         parms.set('ts_smooth_yearly', _yn)
     if 'ts_smooth_sigma_days' in in_json:
         parms.set('ts_smooth_sigma_days', float(in_json['ts_smooth_sigma_days']))
+    if 'ts_smooth_mode' in in_json:
+        parms.set('ts_smooth_mode', str(in_json['ts_smooth_mode']).strip().lower())
+    if 'ts_smooth_residual_sigma_days' in in_json:
+        parms.set('ts_smooth_residual_sigma_days', float(in_json['ts_smooth_residual_sigma_days']))
+    if 'ts_smooth_auto_target_mm_yr' in in_json:
+        parms.set('ts_smooth_auto_target_mm_yr', float(in_json['ts_smooth_auto_target_mm_yr']))
+    if 'ts_smooth_auto_max_rows' in in_json:
+        parms.set('ts_smooth_auto_max_rows', int(in_json['ts_smooth_auto_max_rows']))
     
     # SCLA parameters
     parms.set('scla_deramp', in_json['scla_deramp'])
