@@ -79,7 +79,6 @@
             "scla_deramp": "y",
             "subtr_tropo": "y",
             "tropo_method": "a_l",
-            "aps_method": "a_l",
             "scn_time_win": 365,
             "dem_vertical_datum": "orthometric",
             "geoid_model": "EGM2008"

@@ -50,7 +50,7 @@ def get_orbit_and_current_result(
     if project_name is None:
         project_name = str(flat.get("PROJECT_NAME", "default"))
 
-    cfg_path = repo / "config" / "config.json"
+    cfg_path = repo / "config.json"
     if not cfg_path.is_file():
         raise FileNotFoundError(
             f"Missing {cfg_path}. Open project config or copy template so processing_parameters.current_result is set."

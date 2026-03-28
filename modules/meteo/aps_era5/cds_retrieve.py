@@ -14,7 +14,8 @@ from __future__ import annotations
 
 import os
 import time
-from typing import List, Optional, Sequence, Tuple
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from typing import Dict, List, Optional, Sequence, Tuple
 
 # Default ERA5 pressure levels (hPa)
 DEFAULT_PRESSURE_LEVELS: List[str] = [
@@ -110,3 +111,57 @@ def download_era5_pressure_levels(
     if sleep_s > 0:
         time.sleep(sleep_s)
     return out
+
+
+def download_era5_pressure_levels_batch(
+    *,
+    era_datapath: str,
+    dates_yyyymmdd: Sequence[str],
+    hour_utc: int,
+    area_nwse: Tuple[float, float, float, float],
+    cds_dataset: str = "reanalysis-era5-pressure-levels",
+    pressure_levels: Optional[Sequence[str]] = None,
+    max_workers: int = 4,
+) -> Dict[str, Optional[str]]:
+    """
+    Download ERA5 pressure-level NetCDFs for multiple dates in parallel.
+
+    Parameters
+    ----------
+    dates_yyyymmdd
+        List of date strings in YYYYMMDD format.
+    max_workers
+        Number of concurrent CDS requests. CDS typically allows a few
+        simultaneous requests per account; 4 is a safe default.
+
+    Returns
+    -------
+    dict mapping each date → output path (or None if download failed).
+    """
+    results: Dict[str, Optional[str]] = {}
+    errors: Dict[str, str] = {}
+
+    def _download_one(ymd: str) -> tuple[str, Optional[str]]:
+        try:
+            out = download_era5_pressure_levels(
+                era_datapath=era_datapath,
+                date_yyyymmdd=ymd,
+                hour_utc=hour_utc,
+                area_nwse=area_nwse,
+                cds_dataset=cds_dataset,
+                pressure_levels=pressure_levels,
+            )
+            return ymd, out
+        except Exception as exc:
+            return ymd, None
+
+    with ThreadPoolExecutor(max_workers=max_workers) as pool:
+        futures = {pool.submit(_download_one, ymd): ymd for ymd in dates_yyyymmdd}
+        for future in as_completed(futures):
+            ymd, out = future.result()
+            if out is not None:
+                results[ymd] = out
+            else:
+                results[ymd] = None
+
+    return results

@@ -8298,9 +8298,9 @@ class StaMPSStep:
         # Handle slave APS subtraction (ONLY in step6(y), i.e., when subtr_tropo='y')
         # Subtract slave APS after SCLA and master AOE have been subtracted
         if os.path.exists(f'{os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, apsname)}') and subtr_tropo == 'y':
-            print('      -> Subtracting Slave APS...')
             aps = sio.loadmat(f'{os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, apsname)}')
-            aps_corr = self._ps_plot_tca(aps, aps_name)[0]
+            aps_corr, fig_name_tca, _ = self._ps_plot_tca(aps, aps_name)
+            print(f'      -> Subtracting Slave APS{fig_name_tca}...')
             ph_w = ph_w * np.exp(-1j * aps_corr)
             self.aps_subtracted_in_unwrap = True  # Mark that APS was subtracted
 

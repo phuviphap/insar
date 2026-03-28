@@ -160,6 +160,118 @@ def load_era5_netcdf_arrays(path: str):
     return Ta, Ra, Za, P_hpa, lats, lons, lev
 
 
+# ── Torch GPU helpers ─────────────────────────────────────────────────────────
+
+def _torch_device():
+    """Return torch device: cuda if available, else cpu."""
+    try:
+        import torch
+        dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        return torch, dev
+    except ImportError:
+        return None, None
+
+
+def _delays_batch_torch(Zp, Tp, Rp, Pp, lat_deg, hgt_m, chunk: int = 10_000):
+    """
+    Chunked torch-based zenith delay computation.
+    Processes ``chunk`` PS at a time to keep GPU memory bounded.
+    Inputs/outputs are numpy arrays; GPU tensors are created/freed per chunk.
+    """
+    torch, device = _torch_device()
+    dtype = torch.float64
+    n_ps = Zp.shape[0]
+
+    # Fixed vertical grid — kept on GPU throughout
+    zref, zincr, vertres = 15000.0, 15.0, 5.0
+    XI = torch.arange(0.0, zref + zincr, zincr, dtype=dtype, device=device)   # (m,)
+    m = int(XI.shape[0])
+
+    # Precompute uniform resampling weights XI(15 m) → cdI(5 m), same for all PS
+    cdI = torch.arange(0.0, float(XI[-1]) + vertres, vertres, dtype=dtype, device=device)
+    p = int(cdI.shape[0])
+    xi_idx = torch.clamp((cdI / zincr).long(), 0, m - 2)          # (p,)
+    t_w    = torch.clamp((cdI - XI[xi_idx]) / zincr, 0.0, 1.0)    # (p,)
+
+    zhd_out = np.zeros(n_ps, dtype=np.float64)
+    zwd_out = np.zeros(n_ps, dtype=np.float64)
+
+    for s in range(0, n_ps, chunk):
+        e = min(s + chunk, n_ps)
+        c = e - s
+
+        # Upload chunk to GPU
+        def _gpu(arr): return torch.as_tensor(np.ascontiguousarray(arr[s:e]), dtype=dtype, device=device)
+        Zp_c  = _gpu(Zp);  Tp_c = _gpu(Tp)
+        Rp_c  = _gpu(Rp);  Pp_c = _gpu(Pp)
+        lat_c = _gpu(lat_deg)
+        hgt_c = _gpu(hgt_m)
+
+        # Geometric height Z_m  (c, nl)
+        lat_r = lat_c * (torch.pi / 180.0)
+        cos2  = torch.cos(2.0 * lat_r)
+        g_loc = 9.80616 * (1.0 - 0.002637 * cos2 + 5.9e-6 * cos2 ** 2)
+        Re    = torch.sqrt(1.0 / (torch.cos(lat_r) ** 2 / Rmax ** 2
+                                  + torch.sin(lat_r) ** 2 / Rmin ** 2))
+        H   = Zp_c / g0
+        Re_ = Re.unsqueeze(1);  gf_ = (g_loc / g0).unsqueeze(1)
+        Z_m = H * Re_ / (gf_ * Re_ - H)                           # (c, nl)
+
+        # Saturation vapour pressure & partial pressures
+        T    = Tp_c
+        svpw = 6.1121 * torch.exp((17.502 * (T - 273.16)) / (240.97 + T - 273.16))
+        svpi = 6.1121 * torch.exp((22.587 * (T - 273.16)) / (273.86 + T - 273.16))
+        wgt  = torch.clamp((T - 250.16) / (273.16 - 250.16), 0.0, 1.0)
+        svp  = svpi + (svpw - svpi) * wgt ** 2
+        svp  = torch.where(T > 273.16, svpw, svp)
+        svp  = torch.where(T < 250.16, svpi, svp)
+        Ye_pa = (Rp_c / 100.0) * svp * 100.0                      # (c, nl)
+        Yp_pa = Pp_c * 100.0
+
+        # Batch interpolate Z_m → XI using torch.searchsorted  (c, m)
+        XI_exp = XI.unsqueeze(0).expand(c, -1).contiguous()        # (c, m)
+        Z_con  = Z_m.contiguous()
+        idx_r  = torch.clamp(torch.searchsorted(Z_con, XI_exp), 1, Z_m.shape[1] - 1)
+        idx_l  = idx_r - 1
+        rows   = torch.arange(c, device=device).unsqueeze(1)       # (c, 1)
+        z0 = Z_m[rows, idx_l];  z1 = Z_m[rows, idx_r]
+        t  = torch.clamp((XI_exp - z0) / (z1 - z0 + 1e-12), 0.0, 1.0)
+
+        def _interp(arr):
+            return arr[rows, idx_l] * (1.0 - t) + arr[rows, idx_r] * t
+
+        YT  = _interp(Tp_c)                                        # (c, m)
+        YeI = _interp(Ye_pa)
+        YPI = _interp(Yp_pa)
+
+        # Wet delay: vectorized cumtrapz on flipped uniform grid
+        tmp1   = (k2 - Rd * k1 / Rv) * YeI / YT + k3 * YeI / YT ** 2
+        tmp1_f = torch.flip(tmp1, dims=[1])
+        mid    = 0.5 * (tmp1_f[:, :-1] + tmp1_f[:, 1:])
+        cum    = torch.cat([
+            torch.zeros(c, 1, dtype=dtype, device=device),
+            torch.cumsum(mid * (-zincr), dim=1),                   # negative step (flipped)
+        ], dim=1)
+        Lw = -1e-6 * torch.flip(cum, dims=[1])                     # (c, m)
+
+        # Hydrostatic delay
+        i_top = min(int(round(zref / zincr)), m - 1)
+        Ld = 1e-6 * (k1 * Rd / g_loc).unsqueeze(1) * (YPI - YPI[:, i_top:i_top + 1])
+
+        # Upsample XI→cdI (precomputed weights) then sample at terrain height
+        LdI = Ld[:, xi_idx] * (1.0 - t_w) + Ld[:, xi_idx + 1] * t_w   # (c, p)
+        LwI = Lw[:, xi_idx] * (1.0 - t_w) + Lw[:, xi_idx + 1] * t_w
+
+        h_idx = torch.clamp(torch.round(torch.clamp(hgt_c, min=0.0) / vertres).long(), 0, p - 1)
+        rows1 = torch.arange(c, device=device)
+        zhd_out[s:e] = LdI[rows1, h_idx].cpu().numpy()
+        zwd_out[s:e] = LwI[rows1, h_idx].cpu().numpy()
+
+    return zhd_out, zwd_out
+
+
+# ── Public API ─────────────────────────────────────────────────────────────────
+
 def delays_ps_for_netcdf(
     path: str,
     lon_deg: np.ndarray,
@@ -168,6 +280,9 @@ def delays_ps_for_netcdf(
 ) -> tuple[np.ndarray, np.ndarray]:
     """
     Zenith hydrostatic and wet delay (m) at each scatterer from one ERA5 NetCDF.
+
+    Uses PyTorch (CUDA if available, else CPU). Falls back to pure NumPy if
+    PyTorch is not installed.
 
     Parameters
     ----------
@@ -178,60 +293,51 @@ def delays_ps_for_netcdf(
 
     Ta, Ra, Za, P_hpa, lats, lons, _lev = load_era5_netcdf_arrays(path)
     n_ps = lon_deg.size
-    # Monotonic increasing axes for RegularGridInterpolator
+
     if lats[0] > lats[-1]:
-        Ta = Ta[::-1, :, :]
-        Ra = Ra[::-1, :, :]
-        Za = Za[::-1, :, :]
-        P_hpa = P_hpa[::-1, :, :]
+        Ta = Ta[::-1]; Ra = Ra[::-1]; Za = Za[::-1]; P_hpa = P_hpa[::-1]
         lats = lats[::-1]
     if lons[0] > lons[-1]:
-        Ta = Ta[:, ::-1, :]
-        Ra = Ra[:, ::-1, :]
-        Za = Za[:, ::-1, :]
-        P_hpa = P_hpa[:, ::-1, :]
+        Ta = Ta[:, ::-1]; Ra = Ra[:, ::-1]; Za = Za[:, ::-1]; P_hpa = P_hpa[:, ::-1]
         lons = lons[::-1]
 
     lonq = np.asarray(lon_deg, dtype=np.float64).ravel()
     latq = np.asarray(lat_deg, dtype=np.float64).ravel()
-    # Match ERA5 longitude convention
-    if np.nanmax(lons) <= 180.5 and np.nanmin(lonq) < 0:
-        pass
-    elif np.nanmax(lons) > 180.5:
+    if np.nanmax(lons) > 180.5:
         lonq = np.where(lonq < 0, lonq + 360.0, lonq)
 
     pts = np.column_stack((latq, lonq))
-    nl = Ta.shape[2]
+    nl  = Ta.shape[2]
+
+    # ── Spatial interpolation on CPU (scipy, all PS × all levels) ─────────────
     Tp = np.zeros((n_ps, nl), dtype=np.float64)
     Rp = np.zeros((n_ps, nl), dtype=np.float64)
     Zp = np.zeros((n_ps, nl), dtype=np.float64)
     Pp = np.zeros((n_ps, nl), dtype=np.float64)
-    for k in range(nl):
-        Ta_k = np.ascontiguousarray(Ta[:, :, k])
-        Ra_k = np.ascontiguousarray(Ra[:, :, k])
-        Za_k = np.ascontiguousarray(Za[:, :, k])
-        P_k = np.ascontiguousarray(P_hpa[:, :, k])
-        fi_T = RegularGridInterpolator((lats, lons), Ta_k, bounds_error=False, fill_value=np.nan)
-        fi_R = RegularGridInterpolator((lats, lons), Ra_k, bounds_error=False, fill_value=np.nan)
-        fi_Z = RegularGridInterpolator((lats, lons), Za_k, bounds_error=False, fill_value=np.nan)
-        fi_P = RegularGridInterpolator((lats, lons), P_k, bounds_error=False, fill_value=np.nan)
-        Tp[:, k] = fi_T(pts)
-        Rp[:, k] = fi_R(pts)
-        Zp[:, k] = fi_Z(pts)
-        Pp[:, k] = fi_P(pts)
+    for lk in range(nl):
+        kw = dict(bounds_error=False, fill_value=np.nan)
+        Tp[:, lk] = RegularGridInterpolator((lats, lons), np.ascontiguousarray(Ta[:, :, lk]), **kw)(pts)
+        Rp[:, lk] = RegularGridInterpolator((lats, lons), np.ascontiguousarray(Ra[:, :, lk]), **kw)(pts)
+        Zp[:, lk] = RegularGridInterpolator((lats, lons), np.ascontiguousarray(Za[:, :, lk]), **kw)(pts)
+        Pp[:, lk] = RegularGridInterpolator((lats, lons), np.ascontiguousarray(P_hpa[:, :, lk]), **kw)(pts)
 
+    # ── Delay computation: torch (GPU/CPU), chunked ────────────────────────────
+    torch_mod, device = _torch_device()
+    if torch_mod is not None:
+        backend = "cuda" if str(device) == "cuda" else "cpu (torch)"
+        print(f"         -> ERA5 delays: torch backend ({backend})", flush=True)
+        return _delays_batch_torch(Zp, Tp, Rp, Pp, latq, hgt_m.ravel())
+
+    # Fallback: pure numpy (sequential per-PS)
+    print("         -> ERA5 delays: numpy fallback (install torch for faster computation)", flush=True)
     zhd = np.zeros(n_ps, dtype=np.float64)
     zwd = np.zeros(n_ps, dtype=np.float64)
-    hgt_m = np.asarray(hgt_m, dtype=np.float64).ravel()
+    hgt_flat = np.asarray(hgt_m, dtype=np.float64).ravel()
     for i in range(n_ps):
         lat_i = float(latq[i])
-        gloc = float(
-            9.80616
-            * (1.0 - 0.002637 * np.cos(np.radians(2 * lat_i)) + 0.0000059 * (np.cos(np.radians(2 * lat_i))) ** 2)
-        )
-        Z_m = _geometric_height_m(Zp[i, :], np.full(Zp.shape[1], lat_i))
-        Ld, Lw, XI = column_ld_lw_m(Z_m, Tp[i, :], Pp[i, :], Rp[i, :], gloc)
-        zh, zw = zenith_delays_at_height_m(Ld, Lw, XI, hgt_m[i])
-        zhd[i] = zh
-        zwd[i] = zw
+        gloc  = 9.80616 * (1.0 - 0.002637 * np.cos(np.radians(2 * lat_i))
+                           + 5.9e-6 * np.cos(np.radians(2 * lat_i)) ** 2)
+        Z_m   = _geometric_height_m(Zp[i], np.full(nl, lat_i))
+        Ld, Lw, XI = column_ld_lw_m(Z_m, Tp[i], Pp[i], Rp[i], gloc)
+        zhd[i], zwd[i] = zenith_delays_at_height_m(Ld, Lw, XI, hgt_flat[i])
     return zhd, zwd

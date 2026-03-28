@@ -11,7 +11,10 @@ from typing import TYPE_CHECKING, Any, Dict, Optional
 import numpy as np
 import scipy.io as sio
 
-from modules.meteo.aps_era5.cds_retrieve import download_era5_pressure_levels, era5_nc_path
+from modules.meteo.aps_era5.cds_retrieve import (
+    download_era5_pressure_levels_batch,
+    era5_nc_path,
+)
 from modules.meteo.aps_era5.delays import delays_ps_for_netcdf
 from modules.meteo.aps_era5.slant_ifg import (
     ifg_phase_from_sar_date_columns,
@@ -122,6 +125,7 @@ def compute_era5_tca(
     cds_dataset = str(aps_parms.get("cds_dataset", "reanalysis-era5-pressure-levels"))
     auto_dl = bool(aps_parms.get("cds_auto_download", False))
     pressure_levels = aps_parms.get("cds_pressure_levels")
+    cds_max_workers = int(aps_parms.get("cds_max_workers", 4))
 
     ps_path = os.path.join(current_result, patch_dir, f"step4/ps{psver}.mat")
     hgt_path = os.path.join(current_result, patch_dir, f"step4/hgt{psver}.mat")
@@ -168,6 +172,42 @@ def compute_era5_tca(
     zhd_sar = np.zeros((lon.size, n_date), dtype=np.float64)
     zwd_sar = np.zeros((lon.size, n_date), dtype=np.float64)
 
+    # ── Phase 1: batch-download tất cả NetCDF còn thiếu ──────────────────────
+    if auto_dl:
+        missing_ymds = []
+        for dord in uniq:
+            if ords_needed is not None and not _ordinal_matches(float(dord), ords_needed):
+                continue
+            ymd = _ordinal_to_yyyymmdd(float(dord))
+            nc_path = era5_nc_path(era_datapath, ymd, hour_utc)
+            if not os.path.isfile(nc_path) or os.path.getsize(nc_path) == 0:
+                missing_ymds.append(ymd)
+
+        if missing_ymds:
+            print(
+                f"         -> ERA5: downloading {len(missing_ymds)} NetCDF(s) in parallel "
+                f"(max_workers={cds_max_workers}) ...",
+                flush=True,
+            )
+            dl_results = download_era5_pressure_levels_batch(
+                era_datapath=era_datapath,
+                dates_yyyymmdd=missing_ymds,
+                hour_utc=hour_utc,
+                area_nwse=area,
+                cds_dataset=cds_dataset,
+                pressure_levels=pressure_levels,
+                max_workers=cds_max_workers,
+            )
+            failed_dl = [ymd for ymd, out in dl_results.items() if out is None]
+            if failed_dl:
+                print(
+                    f"         -> ERA5: WARNING — download failed for {len(failed_dl)} date(s): {failed_dl}. "
+                    "Linear APS will be used for those dates (column = 0).",
+                    flush=True,
+                )
+
+    # ── Phase 2: tính delay tuần tự theo từng ngày ────────────────────────────
+    skipped_ymds: list = []
     for j, dord in enumerate(uniq):
         if ords_needed is not None and not _ordinal_matches(float(dord), ords_needed):
             # No ERA5 for this acquisition; column stays zero → IFGs that only use dropped
@@ -175,20 +215,14 @@ def compute_era5_tca(
             continue
         ymd = _ordinal_to_yyyymmdd(float(dord))
         nc_path = era5_nc_path(era_datapath, ymd, hour_utc)
-        if auto_dl and (not os.path.isfile(nc_path) or os.path.getsize(nc_path) == 0):
-            download_era5_pressure_levels(
-                era_datapath=era_datapath,
-                date_yyyymmdd=ymd,
-                hour_utc=hour_utc,
-                area_nwse=area,
-                cds_dataset=cds_dataset,
-                pressure_levels=pressure_levels,
-                sleep_s=1.0,
-            )
         if not os.path.isfile(nc_path):
-            raise FileNotFoundError(
-                f"ERA5 file missing: {nc_path}. Enable cds_auto_download or place NetCDF there."
+            print(
+                f"         -> ERA5: WARNING — NetCDF missing for {ymd}; "
+                "using linear APS for this date (column = 0).",
+                flush=True,
             )
+            skipped_ymds.append(ymd)
+            continue
         # After CDS returns, most wall time is local: open NetCDF + per-PS column integration (no tqdm).
         _nps = int(lon.size)
         print(
@@ -200,6 +234,12 @@ def compute_era5_tca(
         print(f"         -> ERA5: finished column for SAR date {ymd} (UTC {hour_utc:02d}:00)", flush=True)
         zhd_sar[:, j] = zhd_col
         zwd_sar[:, j] = zwd_col
+
+    if skipped_ymds:
+        print(
+            f"         -> ERA5: {len(skipped_ymds)} date(s) had no NetCDF — linear APS used: {skipped_ymds}",
+            flush=True,
+        )
 
     zd_tot = zhd_sar + zwd_sar
     inc2d = np.broadcast_to(inc[:, np.newaxis], zd_tot.shape)
