@@ -191,7 +191,7 @@ class Download:
                         if date not in self.monthly_data[month_key]['processed']:
                             self.monthly_data[month_key]['processed'].append(date)
 
-            # Slaves folder: when imagery_root is not set, verify actual file completeness
+            # Slaves folder: verify actual file completeness regardless of imagery_root setting
             if os.path.exists(slaves_folder):
                 for subfolder in os.listdir(slaves_folder):
                     date = self._extract_date_from_name(subfolder)
@@ -201,19 +201,15 @@ class Download:
                     if month_key not in self.monthly_data:
                         self.monthly_data[month_key] = {'processed': [], 'incomplete': []}
 
-                    if self.imagery_root:
-                        # imagery_root configured: trust the imagery_root scan below
+                    # Always verify actual content — empty or partial folders are NOT counted
+                    # as processed, even when imagery_root is configured.
+                    # (The imagery_root scan below will add dates that are truly archived there.)
+                    subfolder_path = os.path.join(slaves_folder, subfolder)
+                    if os.path.isdir(subfolder_path) and self._is_local_date_complete(subfolder_path):
                         if date not in self.monthly_data[month_key]['processed']:
                             self.monthly_data[month_key]['processed'].append(date)
-                    else:
-                        # No imagery_root: check actual content so incomplete/empty
-                        # folders are not mistakenly counted as processed
-                        subfolder_path = os.path.join(slaves_folder, subfolder)
-                        if os.path.isdir(subfolder_path) and self._is_local_date_complete(subfolder_path):
-                            if date not in self.monthly_data[month_key]['processed']:
-                                self.monthly_data[month_key]['processed'].append(date)
-                        # else: empty folder / partial ZIP / .tmp only → not counted,
-                        # so _organize_by_months will include it in the download queue
+                    # else: empty folder / partial ZIP / .tmp only → not counted,
+                    # so _organize_by_months will include it in the main download queue
 
         # Also scan imagery_root so already-archived data is not re-downloaded
         if self.imagery_root and os.path.exists(self.imagery_root):
