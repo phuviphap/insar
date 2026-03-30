@@ -3,6 +3,7 @@
 import json
 import os
 import shutil
+import stat
 import sys
 import time
 
@@ -32,6 +33,17 @@ def get_stamps_prep():
         else:
             from modules.snap2stamps.s1.bin._9_0_stamps_prep_py import StaMPSPrep
         return StaMPSPrep
+
+def _force_rmtree(path):
+    """Remove a directory tree, handling Windows read-only/locked files."""
+    def _on_error(func, fpath, exc_info):
+        try:
+            os.chmod(fpath, stat.S_IWRITE)
+            func(fpath)
+        except Exception:
+            pass
+    shutil.rmtree(path, onerror=_on_error)
+
 
 class S1Manager:
     _headers_printed = False
@@ -161,7 +173,7 @@ class S1Manager:
                         _coreg = self.config['project_definition'].get('coreg_folder', '')
                         _process = os.path.dirname(_coreg.rstrip('/\\'))
                         if _process and os.path.exists(_process):
-                            shutil.rmtree(_process)
+                            _force_rmtree(_process)
                             print(f"-> reestimate+renew=1: Cleaned process folder '{_process}'.")
                     else:
                         # Partial clean: remove only .dim/.data products
@@ -178,7 +190,7 @@ class S1Manager:
                                     if item.endswith('.dim'):
                                         os.remove(item_path)
                                     elif item.endswith('.data') and os.path.isdir(item_path):
-                                        shutil.rmtree(item_path)
+                                        _force_rmtree(item_path)
                         print("-> reestimate=1: Cleaned .dim/.data from coreg/ifg folders.")
                 CoregIFG(self.max_perp, self.process_range, self.project_name).process()
 
@@ -230,7 +242,7 @@ class S1Manager:
                     _coreg = self.config['project_definition'].get('coreg_folder', '')
                     _process = os.path.dirname(_coreg.rstrip('/\\'))
                     if _process and os.path.exists(_process):
-                        shutil.rmtree(_process)
+                        _force_rmtree(_process)
                         print(f"-> reestimate+renew=1: Cleaned process folder '{_process}'.")
                 else:
                     # Partial clean: remove only .dim/.data products
@@ -247,7 +259,7 @@ class S1Manager:
                                 if item.endswith('.dim'):
                                     os.remove(item_path)
                                 elif item.endswith('.data') and os.path.isdir(item_path):
-                                    shutil.rmtree(item_path)
+                                    _force_rmtree(item_path)
                     print("-> reestimate=1: Cleaned .dim/.data from coreg/ifg folders.")
             CoregIFG(self.max_perp, self.process_range, self.project_name).process()
         if mgr.get("tiling_run", False):
