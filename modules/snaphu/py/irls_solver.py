@@ -321,19 +321,20 @@ class RefinedIRLSSolver:
         else:
             u = torch.zeros_like(phi)
         
-        # Adaptive PCG iteration cap: large grids need fewer iterations because the DCT
-        # preconditioner is very effective when good init is provided via MCF.
+        # Adaptive PCG iteration cap: scale with grid size.
+        # More iterations needed for large grids where the preconditioner is less effective.
         n_pixels = h * w
         if n_pixels > 1_000_000:
-            max_pcg = 30   # large grid: good init → fast convergence
+            max_pcg = 200
         elif n_pixels > 100_000:
-            max_pcg = 50
+            max_pcg = 300
         else:
-            max_pcg = 100
+            max_pcg = 500
 
         n_irls = max_iter
+        rms = float('inf')
 
-        # External IRLS loop
+        # External IRLS loop — stop early when PCG residual reaches target_rms
         for irls_step in range(n_irls):
             # 1. Update Weights
             if irls_step == 0:
@@ -372,6 +373,10 @@ class RefinedIRLSSolver:
                 rz_new = torch.sum(r * z_new)
                 p = z_new + (rz_new / rz) * p
                 rz = rz_new
+
+            # Stop IRLS early if PCG already converged to target
+            if rms < target_rms:
+                break
 
         # Final centering only if no init_guess was provided, otherwise respect the level
         if init_guess is None:

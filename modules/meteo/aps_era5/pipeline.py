@@ -258,6 +258,26 @@ def compute_era5_tca(
     if ph_tropo_era5.shape[1] != n_ifg:
         raise ValueError(f"ERA5 IFG matrix has {ph_tropo_era5.shape[1]} cols, expected n_ifg={n_ifg}")
 
+    # Reference to ref_ps (same as StaMPS linear APS convention).
+    # ph_tropo must be relative — subtract the value at the reference PS so that
+    # the reference point has zero tropo correction in every IFG.
+    ref_idx = None
+    if "ref_ps" in ps:
+        _rp = np.asarray(ps["ref_ps"]).ravel()
+        if _rp.size > 0 and np.isfinite(_rp[0]):
+            ref_idx = int(_rp[0]) - 1   # MATLAB 1-indexed → 0-indexed
+    if ref_idx is None or ref_idx < 0 or ref_idx >= ph_tropo_era5.shape[0]:
+        # Fallback: use spatial mean across all PS (removes DC offset)
+        print("         -> ERA5: ref_ps not found; referencing to spatial mean per IFG")
+        ph_tropo_era5 -= np.nanmean(ph_tropo_era5, axis=0, keepdims=True)
+        ph_tropo_era5_hydro -= np.nanmean(ph_tropo_era5_hydro, axis=0, keepdims=True)
+        ph_tropo_era5_wet -= np.nanmean(ph_tropo_era5_wet, axis=0, keepdims=True)
+    else:
+        print(f"         -> ERA5: referencing to ref_ps index {ref_idx}")
+        ph_tropo_era5 -= ph_tropo_era5[[ref_idx], :]
+        ph_tropo_era5_hydro -= ph_tropo_era5_hydro[[ref_idx], :]
+        ph_tropo_era5_wet -= ph_tropo_era5_wet[[ref_idx], :]
+
     out_path = os.path.join(current_result, patch_dir, f"step6/tca{psver}.mat")
     prev_linear = out_path if os.path.isfile(out_path) else None
     merge_save_tca(

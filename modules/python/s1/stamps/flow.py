@@ -9714,7 +9714,7 @@ class StaMPSStep:
         if self.start_step <= 7 and self.end_step >= 7:
             # Check subtr_tropo from parms
             self.parms.load()
-            
+
             if self.small_baseline_flag == 'y':
                 self._ps_calc_scla(True, True)
                 self._ps_smooth_scla(True)
@@ -9723,7 +9723,18 @@ class StaMPSStep:
                 self._ps_calc_scla(False, True)
                 self._ps_smooth_scla()
 
+        # Ensure tca*.mat contains the fields required by tropo_method before _ps_plot_v_dao.
+        # This is needed when step6 ran without APS subtraction (subtr_tropo=n) but
+        # tropo_method is a_era5 — tca2.mat exists but lacks ph_tropo_era5.
+        self.parms.load()
         psver = 2
+        small_baseline_flag = self.parms.get('small_baseline_flag', 'n')
+        if small_baseline_flag != 'y':
+            _tca7 = os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'step6/tca{psver}.mat')
+        else:
+            _tca7 = os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'step6/tca_sb{psver}.mat')
+        self._ensure_tca_for_tropo_method(_tca7)
+
         uw = sio.loadmat(os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'step6/phuw{psver}.mat'))
         ps = sio.loadmat(os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'step4/ps{psver}.mat'))
         if 'forced_tag' in ps:
