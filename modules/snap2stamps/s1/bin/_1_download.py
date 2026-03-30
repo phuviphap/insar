@@ -9,6 +9,7 @@ import subprocess
 import threading
 import time
 import shutil
+import stat
 from datetime import datetime, timedelta
 from shapely.geometry import Point, Polygon
 from shapely import from_wkt
@@ -523,8 +524,37 @@ class Download:
         else:
             self.logger.info(message)
 
+    def _force_remove_file(self, path: str):
+        """Remove a single file, chmod-ing it first if PermissionError (Windows)."""
+        try:
+            os.remove(path)
+        except PermissionError:
+            try:
+                os.chmod(path, stat.S_IWRITE)
+                os.remove(path)
+            except Exception as e:
+                self._log_status(f"Warning: Could not remove file {path}: {e}")
+        except FileNotFoundError:
+            pass
+        except Exception as e:
+            self._log_status(f"Warning: Could not remove file {path}: {e}")
+
+    def _force_rmtree(self, path: str):
+        """Remove a directory tree, handling Windows read-only/locked files."""
+        def _on_error(func, fpath, exc_info):
+            try:
+                os.chmod(fpath, stat.S_IWRITE)
+                func(fpath)
+            except Exception:
+                pass
+        try:
+            shutil.rmtree(path, onerror=_on_error)
+        except Exception as e:
+            self._log_status(f"Warning: Could not remove folder {path}: {e}")
+
     def _copy_to_imagery_root(self, local_path: str, file_name: str, direction: str, date_str: str):
-        """Copy a downloaded file from local data folder to imagery_root canonical path."""
+        """Copy a downloaded file from local data folder to imagery_root canonical path,
+        then delete the local copy to free disk space."""
         if not self.idb:
             return
         try:
@@ -532,16 +562,21 @@ class Download:
             dest_dir = imagery_paths['base_dir']
             dest_path = os.path.join(dest_dir, file_name)
             if os.path.exists(dest_path) and os.path.getsize(dest_path) == os.path.getsize(local_path):
-                return  # already there
+                # Already in imagery_root — just remove local copy
+                self._force_remove_file(local_path)
+                return
             os.makedirs(dest_dir, exist_ok=True)
             self._log_status(f"Copying {file_name} to imagery_root: {dest_dir}")
             shutil.copy2(local_path, dest_path)
             self._log_status(f"Copied {file_name} to imagery_root successfully")
+            # Remove local copy after successful copy
+            self._force_remove_file(local_path)
         except Exception as e:
             self._log_status(f"Warning: Could not copy {file_name} to imagery_root: {e}")
 
     def _copy_split_output_to_imagery_root(self, direction: str, date_str: str):
-        """Copy split output (.dim file + .data directory) to imagery_root after splitting."""
+        """Copy split output (.dim + .data) to imagery_root after splitting,
+        then delete the local date folder to free disk space."""
         if not self.idb:
             return
         try:
@@ -552,6 +587,7 @@ class Download:
             imagery_paths = self.idb.build_paths(self.project_name, direction, self.frame, None, date_str)
             dest_dir = imagery_paths['base_dir']
             os.makedirs(dest_dir, exist_ok=True)
+            copied_ok = True
             for item in os.listdir(date_folder):
                 src = os.path.join(date_folder, item)
                 dst = os.path.join(dest_dir, item)
@@ -559,10 +595,18 @@ class Download:
                     if not os.path.exists(dst):
                         self._log_status(f"Copying {item} to imagery_root: {dest_dir}")
                         shutil.copy2(src, dst)
+                    if not os.path.exists(dst):
+                        copied_ok = False
                 elif item.endswith('.data') and os.path.isdir(src):
                     if not os.path.exists(dst):
                         self._log_status(f"Copying {item}/ to imagery_root: {dest_dir}")
                         shutil.copytree(src, dst)
+                    if not os.path.exists(dst):
+                        copied_ok = False
+            # Remove local date folder only after all files are confirmed in imagery_root
+            if copied_ok and os.path.exists(date_folder):
+                self._log_status(f"Removing local folder after copy: {date_folder}")
+                self._force_rmtree(date_folder)
         except Exception as e:
             self._log_status(f"Warning: Could not copy split output to imagery_root for {direction} {date_str}: {e}")
 
