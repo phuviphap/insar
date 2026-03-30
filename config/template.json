@@ -85,7 +85,7 @@
         },
         "aps_ecmwf": {
             "era_datapath": "",
-            "UTC_sat": "06:00:00",
+            "UTC_sat": ["06:00:00", "11:00:00"],
             "region_lat_range": null,
             "region_lon_range": null,
             "region_buffer_deg": 2.0,

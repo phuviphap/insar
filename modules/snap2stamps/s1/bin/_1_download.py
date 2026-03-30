@@ -570,6 +570,24 @@ class Download:
         except Exception as e:
             self._log_status(f"Warning: Could not copy split output to imagery_root for {direction} {date_str}: {e}")
 
+    def _copy_all_split_outputs_to_imagery_root(self):
+        """Copy split outputs (.dim + .data) from all direction slaves folders to imagery_root."""
+        if not self.idb:
+            return
+        for direction in ['DESCENDING', 'ASCENDING']:
+            try:
+                _, slaves_dir = self._get_direction_folders(direction)
+                if not os.path.exists(slaves_dir):
+                    continue
+                for date_str in os.listdir(slaves_dir):
+                    date_folder = os.path.join(slaves_dir, date_str)
+                    if not os.path.isdir(date_folder):
+                        continue
+                    if any(f.endswith('.dim') for f in os.listdir(date_folder)):
+                        self._copy_split_output_to_imagery_root(direction, date_str)
+            except Exception as e:
+                self._log_status(f"Warning: Error copying split outputs to imagery_root for {direction}: {e}")
+
     def _download_products(self, product_results):
         """Download products to direction-specific slaves folders (master selection handled later by _2_master_sel.py)."""
         if not product_results:
@@ -617,7 +635,12 @@ class Download:
                 if is_complete:
                     self._log_status(f"Product {file_name} already exists and is complete ({verification_msg})")
                     successful_downloads.append(file_name)
-                    self._copy_to_imagery_root(file_path, file_name, product_direction, date_str)
+                    with self.split_lock:
+                        self.split_counter += 1
+                        if self.split_counter % 4 == 0:
+                            self._run_interim_splitting()
+                            if self.imagery_root:
+                                self._copy_all_split_outputs_to_imagery_root()
                     continue
                 else:
                     # File exists but is incomplete or corrupted
@@ -653,7 +676,12 @@ class Download:
                         if is_complete:
                             successful_downloads.append(file_name)
                             self._log_status(f"Product {file_name} verified complete after rename ({verification_msg})")
-                            self._copy_to_imagery_root(file_path, file_name, product_direction, date_str)
+                            with self.split_lock:
+                                self.split_counter += 1
+                                if self.split_counter % 4 == 0:
+                                    self._run_interim_splitting()
+                                    if self.imagery_root:
+                                        self._copy_all_split_outputs_to_imagery_root()
                             continue
                         else:
                             self._log_status(f"Product {file_name} renamed but verification failed ({verification_msg}). Re-downloading...")
@@ -682,12 +710,12 @@ class Download:
                     if is_complete:
                         successful_downloads.append(downloaded_file)
                         self._log_status(f"Verified: {downloaded_file} is complete ({verification_msg})")
-                        self._copy_to_imagery_root(final_file_path, downloaded_file, product_direction, date_str)
-                        if not self.imagery_root:
-                            with self.split_lock:
-                                self.split_counter += 1
-                                if self.split_counter % 4 == 0:
-                                    self._run_interim_splitting()
+                        with self.split_lock:
+                            self.split_counter += 1
+                            if self.split_counter % 4 == 0:
+                                self._run_interim_splitting()
+                                if self.imagery_root:
+                                    self._copy_all_split_outputs_to_imagery_root()
                     else:
                         self._log_status(f"Warning: {downloaded_file} download completed but verification failed ({verification_msg})")
                 else:
@@ -955,7 +983,7 @@ class Download:
 
 
     def _run_interim_splitting(self):
-        """Run slaves splitting every 4 downloads when imagery_root is not configured."""
+        """Run slaves splitting every 4 downloads to free disk space and prepare split outputs."""
         try:
             from modules.snap2stamps.s1.bin._5_splitting_slaves import SlavesSplitter
             self._log_status("-> Running interim splitting (every 4 downloads)...")

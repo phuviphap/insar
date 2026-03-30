@@ -105,19 +105,46 @@ def compute_era5_tca(
 
     Returns path to written ``tca`` file.
     """
-    era_datapath = aps_parms.get("era_datapath")
-    if era_datapath is None or (isinstance(era_datapath, str) and not str(era_datapath).strip()):
-        era_datapath = os.environ.get("INSAR_ERA5_CACHE") or str(default_era5_datapath())
-        print(f"         -> ERA5 NetCDF cache (default): {era_datapath}")
-    era_datapath = os.path.abspath(str(era_datapath))
-    os.makedirs(era_datapath, exist_ok=True)
+    # ── Resolve orbit direction (used for both era_datapath and UTC_sat lists) ──
+    # List convention: [0] = DESCENDING, [1] = ASCENDING.
+    _orbit_dir = str(aps_parms.get("orbit_direction", "")).strip().upper()
+    if not _orbit_dir:
+        try:
+            import json as _json
+            _in_path = os.path.join(os.path.dirname(__file__), "..", "..", "..", "in.json")
+            with open(os.path.abspath(_in_path), "r") as _f:
+                _in_cfg = _json.load(_f)
+            _orbit_dir = str(
+                (_in_cfg.get("stamps") or {}).get("orbit", {}).get("direction", "")
+                or (_in_cfg.get("search") or {}).get("direction", "")
+            ).strip().upper()
+        except Exception:
+            pass
+    if not _orbit_dir:
+        _orbit_dir = "DESCENDING"
+    _is_asc = _orbit_dir == "ASCENDING"
 
-    utc_sat = aps_parms.get("UTC_sat") or "06:00:00"
+    # ── era_datapath: single root dir; files stored under .../DESCENDING or .../ASCENDING ──
+    era_datapath_root = aps_parms.get("era_datapath")
+    if era_datapath_root is None or (isinstance(era_datapath_root, str) and not str(era_datapath_root).strip()):
+        era_datapath_root = os.environ.get("INSAR_ERA5_CACHE") or str(default_era5_datapath())
+    era_datapath = os.path.abspath(os.path.join(str(era_datapath_root), _orbit_dir))
+    os.makedirs(era_datapath, exist_ok=True)
+    print(f"         -> ERA5 NetCDF cache: {era_datapath}")
+
+    # ── UTC_sat: string "HH:MM:SS" or list ["desc_time", "asc_time"] ────────
+    _utc_sat_raw = aps_parms.get("UTC_sat") or "06:00:00"
+    if isinstance(_utc_sat_raw, list):
+        utc_sat = _utc_sat_raw[1] if (_is_asc and len(_utc_sat_raw) > 1) else _utc_sat_raw[0]
+        print(f"         -> ERA5: UTC_sat selected '{utc_sat}' for orbit direction '{_orbit_dir}'")
+    else:
+        utc_sat = _utc_sat_raw
+
     if isinstance(utc_sat, str):
         parts = utc_sat.replace(";", ":").split(":")
         hour_utc = int(parts[0]) if parts else 6
     else:
-        hour_utc = 6
+        hour_utc = int(utc_sat) if utc_sat else 6
 
     buf = float(aps_parms.get("region_buffer_deg", 2.0))
     rlat = aps_parms.get("region_lat_range")
