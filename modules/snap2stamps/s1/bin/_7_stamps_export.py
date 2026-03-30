@@ -169,7 +169,7 @@ class StaMPSExporter:
                 print(f"->   Will try to find existing folder...")
         
         # Get master based on current direction (if set)
-        master_path = self.config["project_definition"]["master"]
+        master_path = self.config["project_definition"].get("master", "")
         if direction:
             # Use direction-specific master
             data_folder = self.config["project_definition"]["data_folder"]
