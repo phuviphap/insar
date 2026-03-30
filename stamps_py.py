@@ -55,160 +55,6 @@ else:
 from modules.python.prestamps.ps_parms import Parms
 
 
-def _smooth_timeseries_yearly_gaussian(ph_mm, day_columns, sigma_days=365.25):
-    """Low-pass each displacement row along irregular dates (Gaussian kernel in time).
-
-    sigma_days ~ 365.25 damps variability faster than ~1 year; use ts_smooth_sigma_days in parms to tune.
-    day_columns: list of DYYYYMMDD strings, same length as ph_mm.shape[1].
-    """
-    ph_mm = np.asarray(ph_mm, dtype=np.float64)
-    if ph_mm.ndim != 2 or ph_mm.shape[1] < 2:
-        return ph_mm.astype(np.float32)
-    n_t = ph_mm.shape[1]
-    if len(day_columns) != n_t:
-        return ph_mm.astype(np.float32)
-    t_days = np.empty(n_t, dtype=np.float64)
-    for j, d in enumerate(day_columns):
-        s = d[1:] if str(d).startswith('D') else str(d)
-        t_days[j] = np.datetime64(f'{s[:4]}-{s[4:6]}-{s[6:8]}', 'D').astype(np.int64)
-    dt = t_days[:, None] - t_days[None, :]
-    W = np.exp(-0.5 * (dt / float(sigma_days)) ** 2)
-    rs = W.sum(axis=1, keepdims=True)
-    rs[rs <= 0] = 1.0
-    W = W / rs
-    out = ph_mm @ W.T
-    return out.astype(np.float32)
-
-
-def _smooth_timeseries_trend_preserving(
-    ph_mm,
-    day_columns,
-    sigma_res_days=120.0,
-    min_images=15,
-    min_span_years=0.8,
-):
-    """Smooth displacement while keeping long-term linear + annual seasonal fit.
-
-    Per row: fit y ~ a*t + b + c*cos(2πt) + d*sin(2πt) when enough epochs/span (same idea as
-    step7 _ps_plot_v_dao), then Gaussian-smooth only the residual r = y - y_hat in time.
-    This damps short spikes without bending the fitted trend/seasonality.
-
-    Rows containing NaNs are left unchanged (caller may pre-fill if desired).
-    """
-    ph_mm = np.asarray(ph_mm, dtype=np.float64)
-    if ph_mm.ndim != 2 or ph_mm.shape[1] < 2:
-        return ph_mm.astype(np.float32)
-    n_ps, n_t = ph_mm.shape
-    if len(day_columns) != n_t:
-        return ph_mm.astype(np.float32)
-
-    t_days = np.empty(n_t, dtype=np.float64)
-    for j, d in enumerate(day_columns):
-        s = d[1:] if str(d).startswith("D") else str(d)
-        t_days[j] = np.datetime64(f"{s[:4]}-{s[4:6]}-{s[6:8]}", "D").astype(np.int64)
-    t_years = (t_days - t_days[0]) / 365.25
-    t_span = float(t_years[-1] - t_years[0])
-    use_seasonal = n_t >= min_images and t_span >= min_span_years
-    if use_seasonal:
-        f = 1.0
-        G = np.column_stack(
-            [
-                t_years,
-                np.cos(2 * np.pi * f * t_years),
-                np.sin(2 * np.pi * f * t_years),
-                np.ones(n_t),
-            ]
-        )
-    else:
-        G = np.column_stack([t_years, np.ones(n_t)])
-
-    out = ph_mm.copy()
-    has_nan = np.any(np.isnan(ph_mm), axis=1)
-    ok = ~has_nan
-    if np.any(ok):
-        Y = ph_mm[ok]
-        coefs, _, _, _ = np.linalg.lstsq(G, Y.T, rcond=None)
-        y_hat = (G @ coefs).T
-        R = Y - y_hat
-        R_s = _smooth_timeseries_yearly_gaussian(
-            np.ascontiguousarray(R), day_columns, sigma_days=float(sigma_res_days)
-        )
-        out[ok] = y_hat + R_s
-
-    return out.astype(np.float32)
-
-
-def _apply_ts_smooth_candidate(ph_mm, day_cols, mode, sigma_days, sigma_res_days):
-    """Return smoothed ph_mm (float32) for one candidate; mode is off|gaussian|trend_preserving."""
-    x = np.ascontiguousarray(ph_mm, dtype=np.float64)
-    if mode == "off":
-        return x.astype(np.float32)
-    if mode == "gaussian":
-        return _smooth_timeseries_yearly_gaussian(x, day_cols, sigma_days=float(sigma_days))
-    if mode == "trend_preserving":
-        return _smooth_timeseries_trend_preserving(x, day_cols, sigma_res_days=float(sigma_res_days))
-    return x.astype(np.float32)
-
-
-def _terrain_slope_aspect_knn(
-    x_m: np.ndarray,
-    y_m: np.ndarray,
-    z_m: np.ndarray,
-    k: int = 12,
-) -> tuple:
-    """Terrain slope and aspect from scattered heights (local k-NN plane fit in metres).
-
-    x_m, y_m: easting / northing (projected CRS, metres). z_m: HEIGHT (m).
-
-    slope_deg: angle from horizontal (0=flat, 90=vertical).
-    aspect_deg: downslope azimuth, clockwise from north, 0–360; NaN if flat / invalid.
-
-    Gradient (gx, gy) = ∂z/∂east, ∂z/∂north (m/m). Slope = atan(|∇z|). Aspect from (-gx,-gy).
-    """
-    x_m = np.asarray(x_m, dtype=np.float64).reshape(-1)
-    y_m = np.asarray(y_m, dtype=np.float64).reshape(-1)
-    z_m = np.asarray(z_m, dtype=np.float64).reshape(-1)
-    n = x_m.size
-    slope_deg = np.full(n, np.nan, dtype=np.float64)
-    aspect_deg = np.full(n, np.nan, dtype=np.float64)
-    if n < 3:
-        return slope_deg, aspect_deg
-    fin = np.isfinite(x_m) & np.isfinite(y_m) & np.isfinite(z_m)
-    if int(np.sum(fin)) < 3:
-        return slope_deg, aspect_deg
-    idx_fin = np.flatnonzero(fin)
-    xy = np.column_stack((x_m[fin], y_m[fin]))
-    zv = z_m[fin]
-    n_good = xy.shape[0]
-    kk = min(max(4, int(k)), n_good - 1)
-    if kk < 2:
-        return slope_deg, aspect_deg
-    tree = cKDTree(xy)
-    try:
-        _, ind = tree.query(xy, k=kk + 1, workers=-1)
-    except TypeError:
-        _, ind = tree.query(xy, k=kk + 1)
-    for j in range(n_good):
-        g_row = idx_fin[j]
-        neigh = ind[j, 1:]
-        dx = xy[neigh, 0] - xy[j, 0]
-        dy = xy[neigh, 1] - xy[j, 1]
-        dz = zv[neigh] - zv[j]
-        A = np.column_stack((dx, dy))
-        coef, _, rank, _ = np.linalg.lstsq(A, dz, rcond=None)
-        if rank < 1:
-            continue
-        gx = float(coef[0])
-        gy = float(coef[1])
-        hyp = float(np.hypot(gx, gy))
-        slope_deg[g_row] = np.degrees(np.arctan(hyp))
-        if hyp < 1e-14:
-            aspect_deg[g_row] = np.nan
-        else:
-            aspect_deg[g_row] = float(np.mod(np.degrees(np.arctan2(-gx, -gy)), 360.0))
-    return slope_deg, aspect_deg
-
-
 # Default search grid for ts_smooth_mode=auto (spatial std of VLOS mm/yr vs target)
 _TS_SMOOTH_AUTO_CANDIDATES = [("off", None, None)]
 for _sr in (40, 55, 70, 90, 110, 130, 150, 180, 220, 280, 360):
@@ -433,7 +279,10 @@ class StaMPSEXE:
 
         stacked_bands = []
 
-        point_coords = np.array([[geom.x, geom.y] for geom in points_gdf.geometry])
+        point_coords = np.column_stack([
+            np.round(points_gdf.geometry.x.to_numpy(dtype=np.float64), 6),
+            np.round(points_gdf.geometry.y.to_numpy(dtype=np.float64), 6)
+        ])
 
         for col in columns:
             values = points_gdf[col].values
@@ -468,7 +317,8 @@ class StaMPSEXE:
             raise ValueError("GeoDataFrame must use a projected CRS in meters.")
         
         # Get point coordinates
-        point_coords = np.array([[geom.x, geom.y] for geom in points_gdf.geometry])
+        point_coords = np.column_stack([points_gdf.geometry.x.to_numpy(dtype=np.float64),
+                                        points_gdf.geometry.y.to_numpy(dtype=np.float64)])
         
         # Calculate grid bounds
         minx, miny = np.min(point_coords, axis=0)
@@ -689,6 +539,311 @@ class StaMPSEXE:
 
         return out
 
+
+    @staticmethod
+    def _smooth_timeseries_yearly_gaussian(ph_mm, day_columns, sigma_days=365.25):
+        """Low-pass each displacement row along irregular dates (Gaussian kernel in time).
+
+        sigma_days controls smoothing width; use ts_smooth_sigma_days in parms to tune.
+        day_columns: list of DYYYYMMDD strings, same length as ph_mm.shape[1].
+
+        Amplitude guard: if the smoothed amplitude (max−min) per point drops below
+        _GAUSS_AMP_FLOOR (30 %) of the original, the output is linearly blended back
+        toward the original data.  This prevents a large-sigma kernel from erasing
+        real displacement events (e.g. rapid subsidence) that are shorter than sigma.
+        """
+        _GAUSS_AMP_FLOOR = 0.30   # keep at least 30 % of original amplitude per point
+        ph_mm = np.asarray(ph_mm, dtype=np.float64)
+        if ph_mm.ndim != 2 or ph_mm.shape[1] < 2:
+            return ph_mm.astype(np.float32)
+        n_t = ph_mm.shape[1]
+        if len(day_columns) != n_t:
+            return ph_mm.astype(np.float32)
+        t_days = np.empty(n_t, dtype=np.float64)
+        for j, d in enumerate(day_columns):
+            s = d[1:] if str(d).startswith('D') else str(d)
+            t_days[j] = np.datetime64(f'{s[:4]}-{s[4:6]}-{s[6:8]}', 'D').astype(np.int64)
+        dt = t_days[:, None] - t_days[None, :]
+        W = np.exp(-0.5 * (dt / float(sigma_days)) ** 2)
+        rs = W.sum(axis=1, keepdims=True)
+        rs[rs <= 0] = 1.0
+        W = W / rs
+        out = ph_mm @ W.T   # (n_ps, n_t)
+
+        # --- Amplitude guard ---
+        # ratio = smoothed_amplitude / original_amplitude  (per PS point)
+        orig_range = np.nanmax(ph_mm, axis=1) - np.nanmin(ph_mm, axis=1)   # (n_ps,)
+        smth_range = np.nanmax(out,   axis=1) - np.nanmin(out,   axis=1)
+        ratio = np.where(orig_range > 1.0, smth_range / orig_range, 1.0)
+        # alpha = 1 → fully smoothed (amplitude OK)
+        # alpha → 0 → blend back toward original (amplitude over-attenuated)
+        alpha = np.clip(ratio / _GAUSS_AMP_FLOOR, 0.0, 1.0)[:, np.newaxis]
+        out = alpha * out + (1.0 - alpha) * ph_mm
+
+        return out.astype(np.float32)
+
+    @staticmethod
+    def _smooth_timeseries_trend_preserving(
+        ph_mm,
+        day_columns,
+        sigma_res_days=120.0,
+        min_images=15,
+        min_span_years=0.8,
+    ):
+        """Smooth displacement while keeping long-term linear + annual seasonal fit.
+
+        Per row: fit y ~ a*t + b + c*cos(2πt) + d*sin(2πt) when enough epochs/span (same idea as
+        step7 _ps_plot_v_dao), then Gaussian-smooth only the residual r = y - y_hat in time.
+        This damps short spikes without bending the fitted trend/seasonality.
+
+        Rows containing NaNs are left unchanged (caller may pre-fill if desired).
+        """
+        ph_mm = np.asarray(ph_mm, dtype=np.float64)
+        if ph_mm.ndim != 2 or ph_mm.shape[1] < 2:
+            return ph_mm.astype(np.float32)
+        n_ps, n_t = ph_mm.shape
+        if len(day_columns) != n_t:
+            return ph_mm.astype(np.float32)
+
+        t_days = np.empty(n_t, dtype=np.float64)
+        for j, d in enumerate(day_columns):
+            s = d[1:] if str(d).startswith("D") else str(d)
+            t_days[j] = np.datetime64(f"{s[:4]}-{s[4:6]}-{s[6:8]}", "D").astype(np.int64)
+        t_years = (t_days - t_days[0]) / 365.25
+        t_span = float(t_years[-1] - t_years[0])
+        use_seasonal = n_t >= min_images and t_span >= min_span_years
+        if use_seasonal:
+            f = 1.0
+            G = np.column_stack(
+                [
+                    t_years,
+                    np.cos(2 * np.pi * f * t_years),
+                    np.sin(2 * np.pi * f * t_years),
+                    np.ones(n_t),
+                ]
+            )
+        else:
+            G = np.column_stack([t_years, np.ones(n_t)])
+
+        out = ph_mm.copy()
+        has_nan = np.any(np.isnan(ph_mm), axis=1)
+        ok = ~has_nan
+        if np.any(ok):
+            Y = ph_mm[ok]                          # (n_ok, n_t)
+            coefs, _, _, _ = np.linalg.lstsq(G, Y.T, rcond=None)
+            y_hat = (G @ coefs).T                  # (n_ok, n_t) — full model fit
+
+            if use_seasonal:
+                # F-test: is the seasonal component statistically significant?
+                # Reduced model (linear only): G_lin = [t_years, 1]
+                G_lin = np.column_stack([t_years, np.ones(n_t)])
+                coefs_lin, _, _, _ = np.linalg.lstsq(G_lin, Y.T, rcond=None)
+                y_hat_lin = (G_lin @ coefs_lin).T  # (n_ok, n_t)
+
+                RSS_full = np.sum((Y - y_hat) ** 2, axis=1)       # (n_ok,)
+                RSS_lin  = np.sum((Y - y_hat_lin) ** 2, axis=1)   # (n_ok,)
+                df_full  = max(n_t - 4, 1)   # 4 params: v, cos, sin, intercept
+                df_extra = 2                 # 2 extra params: cos + sin
+
+                # Avoid divide-by-zero for near-zero RSS_full
+                with np.errstate(divide='ignore', invalid='ignore'):
+                    F = ((RSS_lin - RSS_full) / df_extra) / (RSS_full / df_full)
+                F = np.where(np.isfinite(F), F, 0.0)
+
+                from scipy.stats import f as _f_dist
+                p_val = 1.0 - _f_dist.cdf(F, df_extra, df_full)   # (n_ok,)
+
+                # Where seasonal is NOT significant (p >= 0.05), fall back to linear-only fit
+                not_sig = p_val >= 0.05
+                y_hat[not_sig] = y_hat_lin[not_sig]
+
+            R = Y - y_hat
+            R_s = StaMPSEXE._smooth_timeseries_yearly_gaussian(
+                np.ascontiguousarray(R), day_columns, sigma_days=float(sigma_res_days)
+            )
+            out[ok] = y_hat + R_s
+
+        return out.astype(np.float32)
+
+    @staticmethod
+    def _apply_ts_smooth_candidate(ph_mm, day_cols, mode, sigma_days, sigma_res_days):
+        """Return smoothed ph_mm (float32) for one candidate; mode is off|gaussian|trend_preserving."""
+        x = np.ascontiguousarray(ph_mm, dtype=np.float64)
+        if mode == "off":
+            return x.astype(np.float32)
+        if mode == "gaussian":
+            return StaMPSEXE._smooth_timeseries_yearly_gaussian(x, day_cols, sigma_days=float(sigma_days))
+        if mode == "trend_preserving":
+            return StaMPSEXE._smooth_timeseries_trend_preserving(x, day_cols, sigma_res_days=float(sigma_res_days))
+        return x.astype(np.float32)
+
+    @staticmethod
+    def _fit_annual_seasonal(d_mat: np.ndarray, day_col_labels: list) -> dict:
+        """Fit linear + annual sinusoidal model per PS point (vectorized).
+
+        Model: d(t) = v*(t/365.25) + A*sin(2π*t/365.25) + B*cos(2π*t/365.25)
+
+        Parameters
+        ----------
+        d_mat : (n_pts, n_t) float64 — displacement matrix referenced to first epoch (mm)
+        day_col_labels : list of 'DYYYYMMDD' strings, length n_t
+
+        Returns
+        -------
+        dict with:
+          v_lin         : (n_pts,) linear LOS velocity (mm/yr)
+          seas_amp      : (n_pts,) annual seasonal amplitude = sqrt(A²+B²) (mm)
+          seas_phase_doy: (n_pts,) day-of-year of seasonal peak (0–365)
+          seasonal_mat  : (n_pts, n_t) seasonal component time-series (mm)
+        """
+        d_mat = np.asarray(d_mat, dtype=np.float64)
+        n_pts, n_t = d_mat.shape
+        empty = {
+            'v_lin': np.full(n_pts, np.nan),
+            'seas_amp': np.zeros(n_pts),
+            'seas_phase_doy': np.zeros(n_pts),
+            'seasonal_mat': np.zeros_like(d_mat),
+        }
+        if n_t < 3 or len(day_col_labels) != n_t:
+            return empty
+        try:
+            dates = pd.to_datetime([c[1:] for c in day_col_labels], format='%Y%m%d')
+        except Exception:
+            return empty
+        t_days = (dates - dates[0]).days.to_numpy(dtype=np.float64)
+        omega = 2.0 * np.pi / 365.25
+        X = np.column_stack([t_days / 365.25, np.sin(omega * t_days), np.cos(omega * t_days)])
+        coef, _, _, _ = np.linalg.lstsq(X, d_mat.T, rcond=None)  # (3, n_pts)
+        v_lin = coef[0]
+        A, B = coef[1], coef[2]
+        seas_amp = np.sqrt(A ** 2 + B ** 2)
+        seas_phase_doy = (np.arctan2(A, B) / (2.0 * np.pi) * 365.25) % 365.25
+        seasonal_mat = (A[:, None] * np.sin(omega * t_days)[None, :]
+                        + B[:, None] * np.cos(omega * t_days)[None, :])
+        return {
+            'v_lin': v_lin,
+            'seas_amp': seas_amp,
+            'seas_phase_doy': seas_phase_doy,
+            'seasonal_mat': seasonal_mat,
+        }
+
+    @staticmethod
+    def _save_gnss_calib_shp(gdf, r_cols: list, out_path: str) -> None:
+        """Save raw (unsmoothed) displacement time-series shapefile for GNSS/total-station calibration.
+
+        Column mapping: '_R_DYYYYMMDD' → 'DYYYYMMDD' (9 chars, within DBF 10-char limit).
+        """
+        meta = [c for c in ['CODE', 'LON', 'LAT', 'HEIGHT', 'COHERENCE', 'VLOS', 'FORCED'] if c in gdf.columns]
+        rename = {c: c[3:] for c in r_cols}   # '_R_DYYYYMMDD' → 'DYYYYMMDD'
+        df = gdf[meta + r_cols].copy()
+        df = df.rename(columns=rename)
+        lon_col = df['LON'] if 'LON' in df.columns else gdf.geometry.x
+        lat_col = df['LAT'] if 'LAT' in df.columns else gdf.geometry.y
+        out_gdf = gpd.GeoDataFrame(
+            df.drop(columns=['LON', 'LAT'], errors='ignore'),
+            geometry=gpd.points_from_xy(lon_col, lat_col),
+            crs='EPSG:4326',
+        )
+        out_gdf.to_file(out_path, driver='ESRI Shapefile')
+        print(f"   -> GNSS calib shapefile (raw ts) saved to {out_path} ({len(out_gdf)} pts)")
+
+    @staticmethod
+    def _save_seasonal_shp(gdf, r_cols: list, out_path: str) -> None:
+        """Fit annual seasonal model on raw time-series and save per-point + per-epoch shapefile.
+
+        Column mapping (DBF 10-char limit):
+          V_LIN (5), SEAS_AMP (8), SEAS_DOY (8), S_YYYYMMDD (10).
+        """
+        r_sorted = sorted(r_cols, key=lambda x: x[4:])   # sort by 'YYYYMMDD' part after '_R_D'
+        d_labels = [c[3:] for c in r_sorted]              # 'DYYYYMMDD'
+        raw_mat = gdf[r_sorted].to_numpy(dtype=float)     # (n_pts, n_t)
+        nan_rows = np.all(~np.isfinite(raw_mat), axis=1)
+        raw_mat = np.nan_to_num(raw_mat, nan=0.0)
+        fit = StaMPSEXE._fit_annual_seasonal(raw_mat, d_labels)
+        fit['v_lin'][nan_rows] = np.nan
+        fit['seas_amp'][nan_rows] = np.nan
+        fit['seas_phase_doy'][nan_rows] = np.nan
+
+        meta = [c for c in ['CODE', 'LON', 'LAT', 'HEIGHT', 'COHERENCE', 'FORCED'] if c in gdf.columns]
+        df = gdf[meta].copy()
+        df['V_LIN'] = np.round(fit['v_lin'], 4)
+        df['SEAS_AMP'] = np.round(fit['seas_amp'], 4)
+        df['SEAS_DOY'] = np.round(fit['seas_phase_doy'], 1)   # day-of-year of annual peak
+        seas_mat = fit['seasonal_mat']                         # (n_pts, n_t)
+        for k, dc in enumerate(d_labels):
+            # 'DYYYYMMDD' (9) → 'S_YYYYMMDD' (10) — strips the leading 'D' to stay within 10-char limit
+            df[f'S_{dc[1:]}'] = np.round(seas_mat[:, k], 4)
+        lon_col = df['LON'] if 'LON' in df.columns else gdf.geometry.x
+        lat_col = df['LAT'] if 'LAT' in df.columns else gdf.geometry.y
+        out_gdf = gpd.GeoDataFrame(
+            df.drop(columns=['LON', 'LAT'], errors='ignore'),
+            geometry=gpd.points_from_xy(lon_col, lat_col),
+            crs='EPSG:4326',
+        )
+        out_gdf.to_file(out_path, driver='ESRI Shapefile')
+        v_mean = np.nanmean(fit['v_lin'])
+        amp_mean = np.nanmean(fit['seas_amp'])
+        print(f"   -> Seasonal shapefile saved to {out_path} ({len(out_gdf)} pts, {len(d_labels)} epochs)")
+        print(f"      V_LIN mean={v_mean:.2f} mm/yr  |  SEAS_AMP mean={amp_mean:.2f} mm")
+
+    @staticmethod
+    def _terrain_slope_aspect_knn(
+        x_m: np.ndarray,
+        y_m: np.ndarray,
+        z_m: np.ndarray,
+        k: int = 12,
+    ) -> tuple:
+        """Terrain slope and aspect from scattered heights (local k-NN plane fit in metres).
+
+        x_m, y_m: easting / northing (projected CRS, metres). z_m: HEIGHT (m).
+
+        slope_deg: angle from horizontal (0=flat, 90=vertical).
+        aspect_deg: downslope azimuth, clockwise from north, 0–360; NaN if flat / invalid.
+
+        Gradient (gx, gy) = ∂z/∂east, ∂z/∂north (m/m). Slope = atan(|∇z|). Aspect from (-gx,-gy).
+        """
+        x_m = np.asarray(x_m, dtype=np.float64).reshape(-1)
+        y_m = np.asarray(y_m, dtype=np.float64).reshape(-1)
+        z_m = np.asarray(z_m, dtype=np.float64).reshape(-1)
+        n = x_m.size
+        slope_deg = np.full(n, np.nan, dtype=np.float64)
+        aspect_deg = np.full(n, np.nan, dtype=np.float64)
+        if n < 3:
+            return slope_deg, aspect_deg
+        fin = np.isfinite(x_m) & np.isfinite(y_m) & np.isfinite(z_m)
+        if int(np.sum(fin)) < 3:
+            return slope_deg, aspect_deg
+        idx_fin = np.flatnonzero(fin)
+        xy = np.column_stack((x_m[fin], y_m[fin]))
+        zv = z_m[fin]
+        n_good = xy.shape[0]
+        kk = min(max(4, int(k)), n_good - 1)
+        if kk < 2:
+            return slope_deg, aspect_deg
+        tree = cKDTree(xy)
+        try:
+            _, ind = tree.query(xy, k=kk + 1, workers=-1)
+        except TypeError:
+            _, ind = tree.query(xy, k=kk + 1)
+        for j in range(n_good):
+            g_row = idx_fin[j]
+            neigh = ind[j, 1:]
+            dx = xy[neigh, 0] - xy[j, 0]
+            dy = xy[neigh, 1] - xy[j, 1]
+            dz = zv[neigh] - zv[j]
+            A = np.column_stack((dx, dy))
+            coef, _, rank, _ = np.linalg.lstsq(A, dz, rcond=None)
+            if rank < 1:
+                continue
+            gx = float(coef[0])
+            gy = float(coef[1])
+            hyp = float(np.hypot(gx, gy))
+            slope_deg[g_row] = np.degrees(np.arctan(hyp))
+            if hyp < 1e-14:
+                aspect_deg[g_row] = np.nan
+            else:
+                aspect_deg[g_row] = float(np.mod(np.degrees(np.arctan2(-gx, -gy)), 360.0))
+        return slope_deg, aspect_deg
 
     def extract_seasonal(self, ts_df, min_points=6, season_period_months=3, hampel_window=12, hampel_n_sigma=3, savgol_window=12, savgol_polyorder=2):
         """
@@ -1043,6 +1198,7 @@ class StaMPSEXE:
         ph_disp = sio.loadmat(os.path.join(self.config["processing_parameters"]["current_result"], "process", identity, 'step7/ps_plot_v-dao.mat'))['ph_disp'].flatten()
         ts_data = sio.loadmat(os.path.join(self.config["processing_parameters"]["current_result"], "process", identity, 'step7/ps_plot_ts_v-dao.mat'))
         ph_mm = ts_data['ph_mm']
+        ph_mm_raw = np.asarray(ph_mm, dtype=np.float64).copy()  # preserve before any smoothing
         ps2_data = sio.loadmat(os.path.join(self.config["processing_parameters"]["current_result"], "process", identity, 'step4/ps2.mat'))
         lonlat = np.asarray(ps2_data['lonlat'], dtype=float)
         n_pts = lonlat.shape[0]
@@ -1098,6 +1254,7 @@ class StaMPSEXE:
         coh_ps = coh_ps[mask]
         ph_disp = ph_disp[mask]
         ph_mm = ph_mm[mask]
+        ph_mm_raw = ph_mm_raw[mask]
         inc = inc[mask]
         forced_masked = forced_tag[mask].astype(np.uint8)
 
@@ -1237,10 +1394,10 @@ class StaMPSEXE:
                     f'!= ph_mm columns {ph_mm.shape[1]}); use day[] in ps_plot_ts_v-dao.mat or match RSLC list'
                 )
             elif ts_smooth_mode == "gaussian":
-                ph_mm = _smooth_timeseries_yearly_gaussian(np.ascontiguousarray(ph_mm), day_cols, sigma_days)
+                ph_mm = self._smooth_timeseries_yearly_gaussian(np.ascontiguousarray(ph_mm), day_cols, sigma_days)
                 print(f'   -> Time-series smoothed for export (full Gaussian, sigma={sigma_days} days)')
             else:
-                ph_mm = _smooth_timeseries_trend_preserving(
+                ph_mm = self._smooth_timeseries_trend_preserving(
                     np.ascontiguousarray(ph_mm), day_cols, sigma_res_days=sigma_res_days
                 )
                 print(
@@ -1251,38 +1408,51 @@ class StaMPSEXE:
             print("   -> Export time-series smoothing: off (set stamps.ps_parms.ts_smooth_mode in in.json)")
         elif ts_smooth_mode == "auto" and ph_mm.shape[1] < 2:
             print("   -> Warning: ts_smooth_mode=auto needs >=2 epochs; export smoothing skipped")
-        d_mm0 = ph_mm - ph_mm[:, [0]]  # First measurement as reference
-        d_mm = d_mm0.tolist()
+        d_mm0 = ph_mm - ph_mm[:, [0]]            # smoothed, ref to first epoch
+        d_mm_raw0 = ph_mm_raw - ph_mm_raw[:, [0]]  # raw (unsmoothed), same reference
 
-        # Create DataFrame
-        header = ['CODE', 'LON', 'LAT', 'HEIGHT', 'COHERENCE', 'VLOS', 'INC', 'FORCED'] + days
-        data = list(zip(ids, lon, lat, hgt, coh, vlos, inc, forced_masked, *zip(*d_mm)))
-        
-        # Verify length match again just to be safe
-        if len(header) != len(data[0]):
-             print(f"   -> Error: Header length {len(header)} != Data row length {len(data[0])}")
-             # Force match
-             header = header[:len(data[0])]
-             
-        gis_data = pd.DataFrame(data, columns=header)
-        gis_data = gis_data[['CODE', 'LON', 'LAT', 'HEIGHT', 'COHERENCE', 'VLOS', 'INC', 'FORCED'] + list(sorted(days, key=lambda x: int(x[1:])))]
+        # Build DataFrame directly from numpy arrays — avoids costly .tolist() + zip transpose
+        # on 500K×91 arrays. Align day labels with ph_mm column count.
+        _days_sorted = list(sorted(days, key=lambda x: int(x[1:])))
+        n_ts_cols = d_mm0.shape[1]
+        n_day = min(len(_days_sorted), n_ts_cols)
+        _days_used = _days_sorted[:n_day]
+
+        gis_data = pd.DataFrame({
+            'CODE': ids,
+            'LON': np.asarray(lon, dtype=np.float64),
+            'LAT': np.asarray(lat, dtype=np.float64),
+            'HEIGHT': np.asarray(hgt, dtype=np.float64),
+            'COHERENCE': np.asarray(coh, dtype=np.float64),
+            'VLOS': np.asarray(vlos, dtype=np.float64),
+            'INC': np.asarray(inc, dtype=np.float64),
+            'FORCED': np.asarray(forced_masked, dtype=np.uint8),
+        })
+        # Attach smoothed D* and hidden raw _R_D* in one pass (before any row filtering)
+        _d_arr = d_mm0[:, :n_day].astype(np.float32)
+        _dr_arr = d_mm_raw0[:, :n_day].astype(np.float32)
+        for _ki, _dc in enumerate(_days_used):
+            gis_data[_dc] = _d_arr[:, _ki]
+            gis_data[f'_R_{_dc}'] = _dr_arr[:, _ki]
+
         gis_data = gis_data.dropna(subset=["LON", "LAT"])
         _meta = {'CODE', 'LON', 'LAT', 'HEIGHT', 'COHERENCE', 'VLOS', 'INC', 'FORCED'}
-        cols_ts = [c for c in gis_data.columns if c not in _meta]
+        cols_ts = [c for c in gis_data.columns if c not in _meta and not c.startswith('_R_')]
         mask_nz = ~(gis_data[cols_ts] == 0).all(axis=1)
         gis_data = gis_data[mask_nz | (gis_data['FORCED'].astype(bool))]
-        
+
         n_before = len(gis_data)
         gis_data = gis_data.sort_values('FORCED', ascending=False, kind='mergesort')
         gis_data = gis_data.drop_duplicates(subset=['LON', 'LAT'], keep='first')
         n_after = len(gis_data)
         if n_before > n_after:
             print(f"   -> Dropped {n_before - n_after} duplicate points (same LON/LAT; forced kept preferentially)")
-        
-        # Keep only required columns: CODE, LON, LAT, HEIGHT, COHERENCE, INC, VLOS, FORCED, DYYYYMMDD
+
+        # Keep required columns + hidden raw columns
         required_cols = ['CODE', 'LON', 'LAT', 'HEIGHT', 'COHERENCE', 'INC', 'VLOS', 'FORCED']
         d_cols = [c for c in gis_data.columns if c.startswith('D') and len(c) == 9]
-        cols_to_keep = [col for col in required_cols if col in gis_data.columns] + d_cols
+        r_cols_hidden = [c for c in gis_data.columns if c.startswith('_R_D')]
+        cols_to_keep = [col for col in required_cols if col in gis_data.columns] + d_cols + r_cols_hidden
         gis_data = gis_data[cols_to_keep]
 
         gdf = gpd.GeoDataFrame(
@@ -1292,7 +1462,8 @@ class StaMPSEXE:
         )
         gdf = gdf.dropna(subset=["LON", "LAT"])
         temp_shp_path = os.path.join(temp_geom_dir, 'temp_cr.shp')
-        gdf.to_file(temp_shp_path, driver='ESRI Shapefile')
+        _gdf_for_temp = gdf.drop(columns=[c for c in gdf.columns if c.startswith('_R_D')], errors='ignore')
+        _gdf_for_temp.to_file(temp_shp_path, driver='ESRI Shapefile')
 
         # Neighbour filter in UTM — use an in-memory copy. Do not gpd.read_file(): DBF rounds
         # LON/LAT and breaks PS grid spacing vs step7 / uw_phaseuw scatter.
@@ -1305,7 +1476,7 @@ class StaMPSEXE:
             _xm = gdf_metric.geometry.x.to_numpy(dtype=np.float64)
             _ym = gdf_metric.geometry.y.to_numpy(dtype=np.float64)
             _hz = pd.to_numeric(gdf_metric['HEIGHT'], errors='coerce').to_numpy(dtype=np.float64)
-            _slp, _asp = _terrain_slope_aspect_knn(_xm, _ym, _hz, k=12)
+            _slp, _asp = self._terrain_slope_aspect_knn(_xm, _ym, _hz, k=12)
             gdf_metric['SLOPE'] = np.round(_slp, 4)
             gdf_metric['ASPECT'] = np.round(_asp, 4)
             print(
@@ -1376,20 +1547,7 @@ class StaMPSEXE:
         # Generate unique PS codes
         interpolated_data["CODE"] = [f"PS_{i}" for i in range(len(interpolated_data))]
 
-        # Update VLOS column with the new VLOS values
-        print("   -> Extracting time-series components...")
-        season_df = self.extract_seasonal(interpolated_data)
-        print("   -> Updating time-series...")
-        interpolated_data = self.update_ts_auto(interpolated_data, season_df, residual_threshold=0.0, master_date_str=os.path.basename(self.current_result_base).split('_')[1])
-        # Re-subtract the first date column (re-reference) for all D* columns
-        d_cols = [c for c in interpolated_data.columns if isinstance(c, str) and c.startswith('D')]
-        if d_cols:
-            first_col = sorted(d_cols, key=lambda x: int(x[1:]))[0]
-            first_vals = interpolated_data[first_col].values
-            for c in d_cols:
-                interpolated_data[c] = interpolated_data[c] - first_vals
-
-        # Recompute VLOS velocity from the cleaned/re-referenced time-series using auto-detected model
+        # Recompute VLOS velocity from the displacement time-series using auto-detected model
         print("   -> Recomputing VLOS velocity from displacement time-series...")
         try:
             recomputed_vlos = self._recompute_velocity(interpolated_data)
@@ -1398,6 +1556,18 @@ class StaMPSEXE:
             print(f"   -> VLOS updated (mean: {recomputed_vlos.mean():.4f} mm/yr, std: {recomputed_vlos.std():.4f} mm/yr)")
         except Exception as e:
             print(f"   -> Warning: Could not recompute VLOS: {e}")
+
+        # Compute RMSE_RAW / RMSE_LIN / RMSE_SEAS (vectorized, no per-point loops)
+        print("   -> Computing fit RMSE...")
+        try:
+            rmse_df = self._compute_fit_rmse(interpolated_data)
+            interpolated_data['S_LIN']     = rmse_df['S_LIN'].values
+            interpolated_data['S_SEAS']    = rmse_df['S_SEAS'].values
+            interpolated_data['SEAS_PVAL'] = rmse_df['SEAS_PVAL'].values
+            sig_pct = (rmse_df['SEAS_PVAL'] < 0.05).mean() * 100
+            print(f"   -> S_SEAS mean: {rmse_df['S_SEAS'].mean():.3f} mm | seasonal significant (p<0.05): {sig_pct:.1f}% of PS")
+        except Exception as e:
+            print(f"   -> Warning: RMSE not computed: {e}")
 
         # Compute residual sigma for original time-series
         print("   -> Computing residual sigma for original time-series...")
@@ -1423,6 +1593,57 @@ class StaMPSEXE:
             # Set default sigma values (NaN) if computation fails
             interpolated_data['_SIGMA_RESIDUALS'] = np.nan
         
+        # Spatial thinning: keep best point within 1m radius
+        print("   -> Spatial thinning (1m radius, keep lowest RMSE_RAW)...")
+        try:
+            _lon_t = pd.to_numeric(interpolated_data['LON'], errors='coerce').to_numpy(dtype=np.float64)
+            _lat_t = pd.to_numeric(interpolated_data['LAT'], errors='coerce').to_numpy(dtype=np.float64)
+            _mean_lat_t = float(np.nanmean(_lat_t))
+            _x_m = _lon_t * 111111.0 * np.cos(np.radians(_mean_lat_t))
+            _y_m = _lat_t * 111111.0
+            _coords_m = np.column_stack([_x_m, _y_m])
+
+            if 'RMSE_RAW' in interpolated_data.columns:
+                _quality = pd.to_numeric(interpolated_data['RMSE_RAW'], errors='coerce').fillna(np.inf).to_numpy(dtype=np.float64)
+            elif '_SIGMA_RESIDUALS' in interpolated_data.columns:
+                _quality = pd.to_numeric(interpolated_data['_SIGMA_RESIDUALS'], errors='coerce').fillna(np.inf).to_numpy(dtype=np.float64)
+            else:
+                _quality = np.zeros(len(interpolated_data), dtype=np.float64)
+
+            _forced_t = np.zeros(len(interpolated_data), dtype=bool)
+            if 'FORCED' in interpolated_data.columns:
+                _forced_t = pd.to_numeric(interpolated_data['FORCED'], errors='coerce').fillna(0).astype(bool).to_numpy()
+
+            # Priority: forced always kept (-inf), then ascending RMSE (lower = better)
+            _priority = _quality.copy()
+            _priority[_forced_t] = -np.inf
+            _sort_order = np.argsort(_priority)
+
+            _n_thin = len(interpolated_data)
+            _keep_mask = np.zeros(_n_thin, dtype=bool)
+            _eliminated = np.zeros(_n_thin, dtype=bool)
+            _tree_thin = cKDTree(_coords_m)
+
+            for _idx in _sort_order:
+                if _forced_t[_idx]:
+                    _keep_mask[_idx] = True
+                elif _eliminated[_idx]:
+                    continue
+                else:
+                    _keep_mask[_idx] = True
+                for _nb in _tree_thin.query_ball_point(_coords_m[_idx], 1.0):
+                    if _nb != _idx and not _forced_t[_nb]:
+                        _eliminated[_nb] = True
+
+            interpolated_data = interpolated_data.iloc[_keep_mask].copy()
+            n_thin_removed = _n_thin - int(_keep_mask.sum())
+            if n_thin_removed > 0:
+                print(f"   -> Spatial thinning: removed {n_thin_removed} near-duplicate points within 1m radius")
+            else:
+                print(f"   -> Spatial thinning: no near-duplicate points within 1m radius found")
+        except Exception as _thin_e:
+            print(f"   -> Warning: Spatial thinning failed: {_thin_e}")
+
         del gis_data
         del gdf
         # Temporarily disabled: Adding color schema
@@ -1494,10 +1715,28 @@ class StaMPSEXE:
         # Temporarily disabled: COLOR column is not created anymore
         # interpolated_data_scalar_shp = interpolated_data_scalar.drop(columns=["COLOR"]).copy()
         interpolated_data_scalar_shp = interpolated_data_scalar.copy()
+        # Drop hidden raw columns before writing to shapefile
+        _r_hidden = [c for c in interpolated_data_scalar_shp.columns if c.startswith('_R_D')]
+        if _r_hidden:
+            interpolated_data_scalar_shp = interpolated_data_scalar_shp.drop(columns=_r_hidden)
         interpolated_data_scalar_shp.geometry = [Point(x, y) for x, y in zip(interpolated_data_scalar['LON'], interpolated_data_scalar['LAT'])]
         interpolated_data_scalar_shp.drop(columns=["LON", "LAT"], inplace=True)
         interpolated_data_scalar_shp.to_file(shapefile_name, driver='ESRI Shapefile')
         print(f"   -> Scalar shapefile saved to {shapefile_name}")
+
+        # Export GNSS calib shapefile (raw time-series) and seasonal shapefile
+        _r_cols_avail = [c for c in interpolated_data_scalar.columns if c.startswith('_R_D') and len(c) == 12]
+        if _r_cols_avail:
+            try:
+                _gnss_path = shapefile_name.replace('.shp', '_GNSS.shp')
+                self._save_gnss_calib_shp(interpolated_data_scalar, _r_cols_avail, _gnss_path)
+            except Exception as _e:
+                print(f"   -> Warning: GNSS calib shapefile not saved: {_e}")
+            try:
+                _seas_path = shapefile_name.replace('.shp', '_SEA.shp')
+                self._save_seasonal_shp(interpolated_data_scalar, _r_cols_avail, _seas_path)
+            except Exception as _e:
+                print(f"   -> Warning: Seasonal shapefile not saved: {_e}")
         
         # Convert VLOS, VLOS_UPDATED, and D columns to vector format [global_value, NaN, NaN, NaN]
         # This is for single orbit mode (not dual mode with 3D decomposition)
@@ -1538,10 +1777,13 @@ class StaMPSEXE:
             interpolated_data[col] = [[d, np.nan, np.nan, np.nan, sigma, np.nan, np.nan, np.nan] 
                                      for d, sigma in zip(d_values, sigma_residuals)]
         
-        # Remove temporary sigma column
+        # Remove temporary sigma column and raw hidden columns before vector shapefile
         if '_SIGMA_RESIDUALS' in interpolated_data.columns:
             interpolated_data.drop(columns=['_SIGMA_RESIDUALS'], inplace=True)
-        
+        _r_vec_hidden = [c for c in interpolated_data.columns if c.startswith('_R_D')]
+        if _r_vec_hidden:
+            interpolated_data.drop(columns=_r_vec_hidden, inplace=True)
+
         # Save shapefile with vector format (for consistency with 3D decomposition)
         print("   -> Saving shapefile with vector format...")
         vector_shp_path = shapefile_name.replace('.shp', '_vector.shp')
@@ -2603,7 +2845,8 @@ class StaMPSEXE:
         if gdf.crs.is_geographic:
             raise ValueError("GeoDataFrame must be in a projected CRS (meters) for neighbour filtering.")
 
-        coords = np.array([[geom.x, geom.y] for geom in gdf.geometry])
+        coords = np.column_stack([gdf.geometry.x.to_numpy(dtype=np.float64),
+                                   gdf.geometry.y.to_numpy(dtype=np.float64)])
         tree = cKDTree(coords)
 
         # query_ball_point counts include the point itself → subtract 1
@@ -2684,14 +2927,106 @@ class StaMPSEXE:
                 m_clean = (np.linalg.pinv(G) @ D_clean.T).T
                 velocity[~has_nan] = m_clean[:, 0]
 
-        # Slow path: rows with NaN — fit each point individually with valid obs
-        for i in np.where(has_nan)[0]:
-            valid = ~np.isnan(D[i])
-            if valid.sum() >= G.shape[1]:
-                m_i, _, _, _ = np.linalg.lstsq(G[valid], D[i, valid], rcond=None)
-                velocity[i] = m_i[0]
+        # NaN rows: fill with row-mean then solve in one batch (avoids per-point Python loop)
+        if np.any(has_nan):
+            n_params = G.shape[1]
+            valid_counts = (~np.isnan(D)).sum(axis=1)
+            row_means = np.nanmean(D, axis=1, keepdims=True)
+            D_filled = np.where(np.isnan(D), row_means, D)
+            D_nan_rows = D_filled[has_nan]
+            try:
+                GtG_inv = np.linalg.inv(G.T @ G)
+                m_nan = (GtG_inv @ G.T @ D_nan_rows.T).T
+            except np.linalg.LinAlgError:
+                m_nan = (np.linalg.pinv(G) @ D_nan_rows.T).T
+            velocity[has_nan] = m_nan[:, 0]
+            # Null out points with too few valid observations
+            velocity[has_nan & (valid_counts < n_params)] = np.nan
 
         return pd.Series(velocity, index=df.index, name='VLOS')
+
+    def _compute_fit_rmse(self, df, min_images=12, min_span_years=1) -> pd.DataFrame:
+        """Compute fit quality metrics per PS point (vectorized).
+
+        Columns returned
+        ----------------
+        S_LIN    : residual standard error of linear model  = sqrt(RSS_lin  / (n-2))  [mm]
+        S_SEAS   : residual standard error of seasonal model= sqrt(RSS_seas / (n-4))  [mm]
+                   Accounts for extra degrees of freedom — comparable to S_LIN.
+        SEAS_PVAL: F-test p-value for H0: cos/sin coefficients are zero.
+                   p < 0.05  → seasonal signal is statistically significant.
+                   p >= 0.05 → seasonal may just be noise (don't trust S_SEAS < S_LIN).
+
+        Note: raw RMSE_SEAS < RMSE_LIN is always true by OLS (more params → lower RSS).
+        S_SEAS < S_LIN AND SEAS_PVAL < 0.05 together confirm real seasonal signal.
+        """
+        from scipy.stats import f as _f_dist
+
+        d_cols = sorted(
+            [c for c in df.columns if isinstance(c, str) and c.startswith('D') and len(c) == 9],
+            key=lambda x: x[1:]
+        )
+        n_idx = len(df)
+        nan_result = pd.DataFrame({
+            'S_LIN':     np.full(n_idx, np.nan),
+            'S_SEAS':    np.full(n_idx, np.nan),
+            'SEAS_PVAL': np.full(n_idx, np.nan),
+        }, index=df.index)
+        if len(d_cols) < 5:   # need at least n > 4 params for seasonal df
+            return nan_result
+
+        dates = pd.to_datetime([c[1:] for c in d_cols], format='%Y%m%d')
+        t_years = (dates - dates[0]).days.to_numpy(dtype=np.float64) / 365.25
+        t_span = float(t_years[-1])
+        n_t = len(d_cols)
+
+        D = df[d_cols].to_numpy(dtype=np.float64)          # (n_ps, n_t)
+        D_filled = np.where(np.isnan(D),
+                            np.nanmean(D, axis=1, keepdims=True), D)
+
+        # Linear model: G_lin = [t, 1]  (p=2)
+        G_lin = np.column_stack([t_years, np.ones(n_t)])
+        try:
+            c_lin = (np.linalg.inv(G_lin.T @ G_lin) @ G_lin.T @ D_filled.T).T
+        except np.linalg.LinAlgError:
+            c_lin = (np.linalg.pinv(G_lin) @ D_filled.T).T
+        RSS_lin = np.sum((D_filled - (G_lin @ c_lin.T).T) ** 2, axis=1)   # (n_ps,)
+        df_lin  = max(n_t - 2, 1)
+        s_lin   = np.sqrt(RSS_lin / df_lin)
+
+        if n_t >= min_images and t_span >= min_span_years:
+            # Seasonal model: G_seas = [t, cos(2πt), sin(2πt), 1]  (p=4)
+            omega = 2.0 * np.pi
+            G_seas = np.column_stack([
+                t_years,
+                np.cos(omega * t_years),
+                np.sin(omega * t_years),
+                np.ones(n_t),
+            ])
+            try:
+                c_seas = (np.linalg.inv(G_seas.T @ G_seas) @ G_seas.T @ D_filled.T).T
+            except np.linalg.LinAlgError:
+                c_seas = (np.linalg.pinv(G_seas) @ D_filled.T).T
+            RSS_seas = np.sum((D_filled - (G_seas @ c_seas.T).T) ** 2, axis=1)
+            df_seas  = max(n_t - 4, 1)
+            s_seas   = np.sqrt(RSS_seas / df_seas)
+
+            # F-test: H0: cos+sin coefficients = 0
+            # F = ((RSS_lin - RSS_seas) / 2) / (RSS_seas / df_seas)
+            df_extra = 2
+            with np.errstate(divide='ignore', invalid='ignore'):
+                F = ((RSS_lin - RSS_seas) / df_extra) / (RSS_seas / df_seas)
+            F = np.where(np.isfinite(F) & (F >= 0), F, 0.0)
+            seas_pval = 1.0 - _f_dist.cdf(F, df_extra, df_seas)
+        else:
+            s_seas    = s_lin.copy()
+            seas_pval = np.ones(n_idx)
+
+        return pd.DataFrame({
+            'S_LIN':     np.round(s_lin,    4),
+            'S_SEAS':    np.round(s_seas,   4),
+            'SEAS_PVAL': np.round(seas_pval, 4),
+        }, index=df.index)
 
     def _spatial_std_vlos_mm_yr(
         self,
@@ -2749,7 +3084,7 @@ class StaMPSEXE:
         scored = []
         for mode, sg, sr in candidates:
             try:
-                ph_t = _apply_ts_smooth_candidate(ph_s, day_cols, mode, sg, sr)
+                ph_t = self._apply_ts_smooth_candidate(ph_s, day_cols, mode, sg, sr)
                 std_v = self._spatial_std_vlos_mm_yr(ph_t, day_cols)
             except Exception:
                 std_v = float("nan")
@@ -2773,7 +3108,7 @@ class StaMPSEXE:
             best = min(finite, key=lambda x: abs(x[3] - target_mm_yr))
 
         mode, sg, sr, std_sel = best[0], best[1], best[2], best[3]
-        ph_out = _apply_ts_smooth_candidate(ph_mm, day_cols, mode, sg, sr)
+        ph_out = self._apply_ts_smooth_candidate(ph_mm, day_cols, mode, sg, sr)
         if mode == "off":
             label = (
                 f"auto: off (max std among <= {target_mm_yr} mm/yr; spatial std VLOS={std_sel:.4f})"

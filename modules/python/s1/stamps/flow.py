@@ -6486,6 +6486,8 @@ class StaMPSStep:
                 print(f"         -> STAT IFG checkpoint: resume from IFG {stat_start_ifg}/{n_ifg} (subtr_tropo={cur_subtr_stat}).")
 
         failed_ifgs = []
+        # IRLS_REFINED: collect final PCG RMS (rad) per IFG for irls_refined_rms_residual_report.txt
+        irls_refined_rms_residuals = []
 
         if not stat_skip_all:
             loop_list = [k for k in _ifg_idx_list if k >= stat_start_ifg]
@@ -6627,6 +6629,7 @@ class StaMPSStep:
             with tqdm(loop_list, desc='         -> Processing IFGs', unit='IFGs') as pbar:
                 for _loop_idx, i1 in enumerate(loop_list):
                     try:
+                        irls_pcg_rms = np.nan  # IRLS_REFINED: last PCG inner RMS from _irls_core (rad)
                         if unwrap_method.upper() == 'IRLS_REFINED':
                             # ── CPU data already prepared by background thread ──────────
                             _, phase, ifgw, costs_i, jumps = _cpu_futures.pop(i1).result()
@@ -6655,12 +6658,13 @@ class StaMPSStep:
 
                             # ── GPU: integrate + IRLS PCG (no file I/O) ────────────────
                             init_guess = _direct_solver._integrate_phase(phase, jumps)
-                            unwrapped, _ = _direct_solver._irls_core(
+                            unwrapped, rms_pcg = _direct_solver._irls_core(
                                 phase, weights=costs_i, init_guess=init_guess,
                                 max_iter=_irls_config.irls_iter,
                                 target_rms=_irls_config.irls_target_rms,
                                 epsilon=_irls_config.irls_epsilon
                             )
+                            irls_pcg_rms = float(rms_pcg) if np.isfinite(rms_pcg) else np.nan
                             ifguw = unwrapped.reshape(nrow, ncol)
                             # Fix residual 2π streak artifacts from MCF branch-cuts.
                             # Only keep if MSD improves — large phase gradients can fool
@@ -6788,7 +6792,7 @@ class StaMPSStep:
                         if (unwrap_method.upper() == 'IRLS_REFINED'
                                 and not np.isnan(msd[i1, 0])
                                 and float(msd[i1, 0]) > _msd_retry_thresh):
-                            _retry_unwrapped, _ = _direct_solver._irls_core(
+                            _retry_unwrapped, rms_retry = _direct_solver._irls_core(
                                 phase, weights=costs_i,
                                 init_guess=ifguw.ravel(),
                                 max_iter=_irls_config.irls_iter * 3,
@@ -6808,6 +6812,8 @@ class StaMPSStep:
                                 )
                                 ifguw = _retry_ifguw
                                 msd[i1] = _msd_after
+                                if np.isfinite(rms_retry):
+                                    irls_pcg_rms = float(rms_retry)
 
                         ps_ifguw = ifguw[row_idx, col_idx].ravel()
 
@@ -6824,6 +6830,8 @@ class StaMPSStep:
                         plt.close()
 
                         ph_uw[:, i1] = ps_ifguw.ravel()
+                        if unwrap_method.upper() == 'IRLS_REFINED':
+                            irls_refined_rms_residuals.append((str(days[i1]), float(irls_pcg_rms)))
                         pbar.set_postfix({'MSD': f'{np.sqrt(msd[i1, 0]):.4f}', 'Failed': len(failed_ifgs)})
                         pbar.update(1)
                         try:
@@ -6849,6 +6857,41 @@ class StaMPSStep:
                         print(f'         -> Error traceback:\n{error_details}')
                         continue
 
+            # IRLS_REFINED: write PCG RMS report (same rad unit as irls_rms_residual_report.txt for grid IRLS)
+            if unwrap_method.upper() == 'IRLS_REFINED' and irls_refined_rms_residuals:
+                _step6_rpt = os.path.join(
+                    self.config["processing_parameters"]["current_result"], self.patch_dir, "step6"
+                )
+                os.makedirs(_step6_rpt, exist_ok=True)
+                _rpt_path = os.path.join(_step6_rpt, "irls_refined_rms_residual_report.txt")
+                with open(_rpt_path, "w", encoding="utf-8") as _rf:
+                    _rf.write("IRLS_REFINED — PCG residual RMS (last inner PCG iteration), per IFG\n")
+                    _rf.write("(Comparable to irls_rms_residual_report.txt from grid IRLS; units: rad)\n")
+                    _rf.write("=" * 60 + "\n")
+                    _rf.write(f"Total IFGs recorded: {len(irls_refined_rms_residuals)}\n")
+                    _rf.write("=" * 60 + "\n\n")
+                    _rf.write(f"{'IFG ID':<30} {'PCG RMS residual (rad)':<24}\n")
+                    _rf.write("-" * 60 + "\n")
+                    _rms_vals = []
+                    for _lbl, _rv in irls_refined_rms_residuals:
+                        try:
+                            _fv = float(_rv)
+                            if np.isfinite(_fv):
+                                _rms_vals.append(_fv)
+                            _rf.write(f"{_lbl:<30} {_fv:<24.6e}\n")
+                        except (TypeError, ValueError):
+                            _rf.write(f"{_lbl:<30} {'NaN':<24}\n")
+                    _rf.write("-" * 60 + "\n")
+                    if _rms_vals:
+                        _rf.write("\nStatistics:\n")
+                        _rf.write(f"  Mean PCG RMS: {np.mean(_rms_vals):.6e} rad\n")
+                        _rf.write(f"  Median PCG RMS: {np.median(_rms_vals):.6e} rad\n")
+                        _rf.write(f"  Min PCG RMS: {np.min(_rms_vals):.6e} rad\n")
+                        _rf.write(f"  Max PCG RMS: {np.max(_rms_vals):.6e} rad\n")
+                        _rf.write(f"  Std PCG RMS: {np.std(_rms_vals):.6e} rad\n")
+                        _rf.write("\n")
+                print(f"         -> Wrote {_rpt_path}")
+
             # Shutdown sequential prefetch pool (Refined IRLS sequential path only)
             if unwrap_method.upper() == 'IRLS_REFINED' and _cpu_pool is not None:
                 _cpu_pool.shutdown(wait=False)
@@ -6866,16 +6909,24 @@ class StaMPSStep:
 
         _lonlat_out = ps2['lonlat'] if stat_skip_all else np.column_stack([ps_lons_v, ps_lats_v])
         if not stat_skip_all:
+            _uw_mat = {
+                'ph_uw': ph_uw,
+                'msd': msd,
+                'lonlat': _lonlat_out,
+                'subtr_tropo': cur_subtr_stat,
+                'unwrap_backend': cur_backend_stat,
+                'phase_hash': ph_hash_stat if ph_hash_stat else '',
+            }
+            if unwrap_method.upper() == 'IRLS_REFINED' and irls_refined_rms_residuals:
+                _uw_mat['irls_refined_ifg_labels'] = np.array(
+                    [x[0] for x in irls_refined_rms_residuals], dtype=object
+                )
+                _uw_mat['irls_refined_pcg_rms_rad'] = np.array(
+                    [x[1] for x in irls_refined_rms_residuals], dtype=np.float64
+                )
             sio.savemat(
                 f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/step6/uw_phaseuw.mat',
-                {
-                    'ph_uw': ph_uw,
-                    'msd': msd,
-                    'lonlat': _lonlat_out,
-                    'subtr_tropo': cur_subtr_stat,
-                    'unwrap_backend': cur_backend_stat,
-                    'phase_hash': ph_hash_stat if ph_hash_stat else '',
-                },
+                _uw_mat,
             )
             if os.path.exists(ck_stat_path):
                 try:
