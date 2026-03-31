@@ -103,6 +103,46 @@ def _collect_imagery_master_dims(imagery_root, base_proj, direction, frame_int, 
     return candidates
 
 
+def _path_has_orbit_segment(path, direction):
+    """True if path contains ASCENDING or DESCENDING as a folder segment."""
+    parts = os.path.normpath(path).replace("\\", "/").upper().split("/")
+    return (direction or "").upper() in parts
+
+
+def _norm_dim_path(p):
+    try:
+        return os.path.normpath(os.path.abspath(p)).replace("\\", "/").lower()
+    except Exception:
+        return os.path.normpath(p).replace("\\", "/").lower()
+
+
+def _is_slave_dim_path(candidate_path, master_path):
+    """Slave stack products are any .dim that is not the configured master file (no *_M.dim rule)."""
+    if not master_path:
+        return True
+    return _norm_dim_path(candidate_path) != _norm_dim_path(master_path)
+
+
+def _collect_imagery_slaves_walk(imagery_root, base_proj, direction, master_dim):
+    """Full-tree walk: collect *.dim under the given orbit; skip the master file path only."""
+    proj_img_dir = os.path.join(imagery_root, base_proj)
+    if not os.path.exists(proj_img_dir):
+        return []
+    master_norm = _norm_dim_path(master_dim)
+    out = []
+    for dirpath, _, filenames in os.walk(proj_img_dir):
+        if not _path_has_orbit_segment(dirpath, direction):
+            continue
+        for fn in filenames:
+            if not fn.endswith(".dim"):
+                continue
+            full = os.path.join(dirpath, fn)
+            if _norm_dim_path(full) == master_norm:
+                continue
+            out.append(full)
+    return sorted(set(out))
+
+
 class CoregIFG:
     ######################################################################################
     ## TOPSAR Coregistration and Interferogram formation ##
@@ -541,16 +581,20 @@ class CoregIFG:
         if cfg_master and os.path.isfile(cfg_master) and cfg_master.endswith('.dim'):
             master_dim = cfg_master
         else:
-            # 2nd fallback: scan local master_folder for _M.dim
+            # 2nd fallback: scan local master_folder — prefer legacy *_M.dim, else any .dim
             if os.path.exists(master_folder):
                 for folder in os.listdir(master_folder):
                     folder_path = os.path.join(master_folder, folder)
                     if os.path.isdir(folder_path):
-                        for file in os.listdir(folder_path):
-                            if file.endswith('_M.dim'):
-                                master_dim = os.path.join(folder_path, file)
-                                break
-                        if master_dim:
+                        dim_files = [f for f in os.listdir(folder_path) if f.endswith(".dim")]
+                        pick = None
+                        m_legacy = [f for f in dim_files if f.endswith("_M.dim")]
+                        if m_legacy:
+                            pick = sorted(m_legacy)[0]
+                        elif dim_files:
+                            pick = sorted(dim_files)[0]
+                        if pick:
+                            master_dim = os.path.join(folder_path, pick)
                             break
 
             # 3rd fallback: scan imagery_root for this direction/frame (frame list [D,A] resolved per orbit)
@@ -610,8 +654,14 @@ class CoregIFG:
                 folder_path = os.path.join(slaves_folder, folder)
                 if os.path.isdir(folder_path):
                     for file in os.listdir(folder_path):
-                        if file.endswith('.dim') and not file.endswith('_M.dim'):
-                            sorted_slavesplittedfolder.append(os.path.join(folder_path, file))
+                        if not file.endswith(".dim"):
+                            continue
+                        fullp = os.path.join(folder_path, file)
+                        if _is_slave_dim_path(fullp, master_dim):
+                            sorted_slavesplittedfolder.append(fullp)
+                elif folder.endswith(".dim"):
+                    if _is_slave_dim_path(folder_path, master_dim):
+                        sorted_slavesplittedfolder.append(folder_path)
         # If slaves_folder is empty, look for .dim files in imagery_root
         if not sorted_slavesplittedfolder and imagery_root:
             proj_img_dir = os.path.join(imagery_root, base_proj)
@@ -631,10 +681,29 @@ class CoregIFG:
                             if not (os.path.isdir(date_p) and len(date_d) == 8 and date_d.isdigit()):
                                 continue
                             for file in os.listdir(date_p):
-                                if file.endswith('.dim') and not file.endswith('_M.dim'):
-                                    sorted_slavesplittedfolder.append(os.path.join(date_p, file))
+                                if not file.endswith(".dim"):
+                                    continue
+                                fullp = os.path.join(date_p, file)
+                                if _is_slave_dim_path(fullp, master_dim):
+                                    sorted_slavesplittedfolder.append(fullp)
+        # Fallback: full walk under imagery (handles frame/layout mismatch vs [desc,asc] frame list)
+        if not sorted_slavesplittedfolder and imagery_root:
+            walked = _collect_imagery_slaves_walk(imagery_root, base_proj, direction, master_dim)
+            if walked:
+                sorted_slavesplittedfolder = walked
+                print(
+                    f"-> Found {len(walked)} slave stack .dim file(s) under imagery_root "
+                    f"({direction}) via full tree walk."
+                )
+
         sorted_slavesplittedfolder = sorted(sorted_slavesplittedfolder)
-        
+
+        if not sorted_slavesplittedfolder:
+            print(
+                f"-> Warning: No slave .dim files for {direction}. "
+                f"slaves_folder={slaves_folder}, imagery_root={imagery_root or '(empty)'}, frame={frame_int}."
+            )
+
         # Extract master date from master_dim path
         tailm = os.path.basename(master_dim).split('_')[0] if master_dim else "00000000"
         

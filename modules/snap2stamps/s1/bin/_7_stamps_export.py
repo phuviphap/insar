@@ -180,13 +180,14 @@ class StaMPSExporter:
                 for folder in os.listdir(master_folder):
                     folder_path = os.path.join(master_folder, folder)
                     if os.path.isdir(folder_path):
-                        for file in os.listdir(folder_path):
-                            if file.endswith('_M.dim'):
-                                master_path = os.path.join(folder_path, file)
-                                found_master = True
-                                break
-                        if found_master:
-                            break
+                        dim_files = [f for f in os.listdir(folder_path) if f.endswith('.dim')]
+                        if not dim_files:
+                            continue
+                        legacy = [f for f in dim_files if f.endswith('_M.dim')]
+                        pick = sorted(legacy)[0] if legacy else sorted(dim_files)[0]
+                        master_path = os.path.join(folder_path, pick)
+                        found_master = True
+                        break
                 if not found_master:
                     print(f"-> Warning: Could not find master .dim file in {master_folder}, using default master")
         
