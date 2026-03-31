@@ -1446,10 +1446,15 @@ class Download:
                         )
                         imagery_base = imagery_paths['base_dir']
                         if os.path.exists(imagery_base):
-                            imagery_zips = [f for f in os.listdir(imagery_base) if f.endswith('.zip')]
+                            imagery_files = os.listdir(imagery_base)
+                            imagery_zips = [f for f in imagery_files if f.endswith('.zip')]
+                            imagery_dims = [f for f in imagery_files if f.endswith('.dim')]
                             if imagery_zips:
                                 found_in_slaves = True
                                 print(f"-> Found {date_str} zip file(s) in imagery_root: {imagery_base}")
+                            elif imagery_dims:
+                                found_in_slaves = True
+                                print(f"-> Found {date_str} split output (.dim) in imagery_root: {imagery_base}")
                     except Exception:
                         pass
                 
