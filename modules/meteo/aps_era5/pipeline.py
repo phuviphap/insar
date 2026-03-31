@@ -64,6 +64,33 @@ def _drop_ifg_0based(parms: "Parms") -> np.ndarray:
     return (arr - 1).astype(int)
 
 
+def _orbit_direction_from_stack(current_result: str) -> Optional[str]:
+    """
+    Read StaMPS ``input/orbit.txt`` (first line: ASCENDING / DESCENDING).
+
+    ``current_result`` in the Python flow is usually ``.../<stack>/process``; ``orbit.txt``
+    lives next to ``process`` under ``.../<stack>/input/orbit.txt``. We try both layouts.
+    """
+    cr = os.path.abspath(str(current_result))
+    candidates = [
+        os.path.join(cr, "input", "orbit.txt"),
+        os.path.join(os.path.dirname(cr), "input", "orbit.txt"),
+    ]
+    p = next((c for c in candidates if os.path.isfile(c)), None)
+    if not p:
+        return None
+    try:
+        with open(p, encoding="utf-8", errors="ignore") as f:
+            line = f.readline().strip().upper()
+    except OSError:
+        return None
+    if line.startswith("ASC") or "ASCENDING" in line:
+        return "ASCENDING"
+    if line.startswith("DESC") or "DESCENDING" in line:
+        return "DESCENDING"
+    return None
+
+
 def _era5_ordinals_needed_for_ifgs(
     ifgday: np.ndarray,
     n_ifg: int,
@@ -107,7 +134,10 @@ def compute_era5_tca(
     """
     # ── Resolve orbit direction (used for both era_datapath and UTC_sat lists) ──
     # List convention: [0] = DESCENDING, [1] = ASCENDING.
+    # Priority: parms_aps orbit_direction → stack input/orbit.txt → in.json → DESCENDING.
     _orbit_dir = str(aps_parms.get("orbit_direction", "")).strip().upper()
+    if not _orbit_dir:
+        _orbit_dir = _orbit_direction_from_stack(current_result) or ""
     if not _orbit_dir:
         try:
             import json as _json
@@ -122,6 +152,8 @@ def compute_era5_tca(
             pass
     if not _orbit_dir:
         _orbit_dir = "DESCENDING"
+    if _orbit_dir not in ("ASCENDING", "DESCENDING"):
+        _orbit_dir = "ASCENDING" if "ASC" in _orbit_dir else "DESCENDING"
     _is_asc = _orbit_dir == "ASCENDING"
 
     # ── era_datapath: single root dir; files stored under .../DESCENDING or .../ASCENDING ──
