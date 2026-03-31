@@ -187,7 +187,12 @@ class ConfigParser:
         
         # Get project_definition
         project_def = config.get('project_definition', {})
-        
+
+        # Always keep project_name consistent with the project key
+        # (prevents DESC project_name leaking into ASC config via merge)
+        if project_name.endswith(('_DESC', '_ASC')):
+            config['project_name'] = project_name
+
         # Always update project folder to use self.project_path
         project_def['project_folder'] = project_path
         
@@ -361,25 +366,41 @@ class ConfigParser:
                 # Merge config_data into DESC config (preserve direction-specific values)
                 desc_config = projects[desc_name]
                 for key, value in config_data.items():
+                    # Never overwrite project_name — sub-project must keep its own name
+                    if key == 'project_name':
+                        continue
                     if isinstance(value, dict) and isinstance(desc_config.get(key), dict):
-                        # Merge dictionaries
-                        desc_config[key].update(value)
+                        # Merge dictionaries, but skip direction-specific fields
+                        sub_dict = dict(value)
+                        if key == 'project_definition':
+                            sub_dict.pop('master', None)  # master is direction-specific
+                        desc_config[key].update(sub_dict)
                     else:
                         desc_config[key] = value
+                # Always force project_name to the correct sub-project name
+                desc_config['project_name'] = desc_name
                 projects[desc_name] = desc_config
                 # Always validate and fix paths after update
                 projects[desc_name] = self._validate_and_fix_paths(projects[desc_name], desc_name)
-            
+
             # Update ASC sub-project if it exists
             if asc_name in projects:
                 # Merge config_data into ASC config (preserve direction-specific values)
                 asc_config = projects[asc_name]
                 for key, value in config_data.items():
+                    # Never overwrite project_name — sub-project must keep its own name
+                    if key == 'project_name':
+                        continue
                     if isinstance(value, dict) and isinstance(asc_config.get(key), dict):
-                        # Merge dictionaries
-                        asc_config[key].update(value)
+                        # Merge dictionaries, but skip direction-specific fields
+                        sub_dict = dict(value)
+                        if key == 'project_definition':
+                            sub_dict.pop('master', None)  # master is direction-specific
+                        asc_config[key].update(sub_dict)
                     else:
                         asc_config[key] = value
+                # Always force project_name to the correct sub-project name
+                asc_config['project_name'] = asc_name
                 projects[asc_name] = asc_config
                 # Always validate and fix paths after update
                 projects[asc_name] = self._validate_and_fix_paths(projects[asc_name], asc_name)

@@ -606,7 +606,7 @@ class MasterSelect:
 
         # Also include dates from imagery_root not already found locally (single walk)
         seen_dates = {d for d, _, _ in date_info}
-        for d, dim in self._get_imagery_root_date_dim_map().items():
+        for d, dim in self._get_imagery_root_date_dim_map(self.config).items():
             if d not in seen_dates:
                 date_info.append((d, datetime.strptime(d, "%Y%m%d").date(), dim))
 
@@ -814,7 +814,7 @@ class MasterSelect:
 
         # Also include dates from imagery_root not already found locally (single walk)
         seen_dates = {d for d, _, _ in date_info}
-        for d, dim in self._get_imagery_root_date_dim_map().items():
+        for d, dim in self._get_imagery_root_date_dim_map(self.config).items():
             if d not in seen_dates:
                 date_info.append((d, datetime.strptime(d, "%Y%m%d").date(), dim))
 
@@ -1043,6 +1043,33 @@ class MasterSelect:
             f for f in os.listdir(directory) if (not extension or f.endswith(extension))
         ))
 
+    def _orbit_from_config(self, config=None):
+        """Return 'ASCENDING' or 'DESCENDING' from data/master|slaves paths or project_name."""
+        config = config or self.config
+        pd = config.get('project_definition') or {}
+        for key in ('master_folder', 'slaves_folder'):
+            p = (pd.get(key) or '').strip()
+            if not p:
+                continue
+            parts = os.path.normpath(p).replace('\\', '/').upper().split('/')
+            if 'ASCENDING' in parts:
+                return 'ASCENDING'
+            if 'DESCENDING' in parts:
+                return 'DESCENDING'
+        pn = str(config.get('project_name', self.project_name))
+        if pn.endswith('_ASC'):
+            return 'ASCENDING'
+        if pn.endswith('_DESC'):
+            return 'DESCENDING'
+        return None
+
+    def _path_has_orbit(self, path, orbit):
+        """True if normalized path contains ASCENDING or DESCENDING as a folder segment."""
+        if not orbit:
+            return True
+        parts = os.path.normpath(path).replace('\\', '/').upper().split('/')
+        return orbit.upper() in parts
+
     def _get_imagery_root_date_dim_map(self, config=None):
         """Single os.walk pass returning {date_str: dim_path} for imagery_root.
         Avoids the N-separate-walk cost when building date_info for master selection.
@@ -1074,8 +1101,11 @@ class MasterSelect:
         proj_dir = os.path.join(imagery_root, base_proj)
         if not os.path.exists(proj_dir):
             return {}
+        orbit = self._orbit_from_config(config)
         date_dim_map = {}
         for dirpath, _, filenames in os.walk(proj_dir):
+            if orbit and not self._path_has_orbit(dirpath, orbit):
+                continue
             dim_files = [f for f in filenames if f.endswith('.dim')]
             if not dim_files:
                 continue
@@ -1122,8 +1152,11 @@ class MasterSelect:
         proj_dir = os.path.join(imagery_root, base_proj)
         if not os.path.exists(proj_dir):
             return []
+        orbit = self._orbit_from_config(config)
         dates = set()
         for dirpath, _, filenames in os.walk(proj_dir):
+            if orbit and not self._path_has_orbit(dirpath, orbit):
+                continue
             dim_files = [f for f in filenames if f.endswith('.dim')]
             if dim_files:
                 folder_name = os.path.basename(dirpath)
@@ -1135,9 +1168,11 @@ class MasterSelect:
                         dates.add(parent)
         return sorted(dates)
 
-    def _find_dim_in_root_folder(self, date):
+    def _find_dim_in_root_folder(self, date, orbit_direction=None):
         """Returns the .dim file path for a date in root_folder, or None.
         Walks imagery_root/project/**/<date>/*.dim regardless of intermediate structure.
+        When orbit_direction is 'ASCENDING' or 'DESCENDING', only paths under that orbit
+        are returned (avoids picking DESC data when configuring the ASC sub-project).
         """
         config = self.config
         imagery_root = config.get('imagery', {}).get('root_folder', '').strip()
@@ -1165,12 +1200,34 @@ class MasterSelect:
         proj_dir = os.path.join(imagery_root, base_proj)
         if not os.path.exists(proj_dir):
             return None
+
+        if not orbit_direction:
+            pn = str(project_name)
+            if pn.endswith('_ASC'):
+                orbit_direction = 'ASCENDING'
+            elif pn.endswith('_DESC'):
+                orbit_direction = 'DESCENDING'
+
+        candidates = []
         for dirpath, _, filenames in os.walk(proj_dir):
             if os.path.basename(dirpath) == date:
                 dim_files = [f for f in filenames if f.endswith('.dim')]
                 if dim_files:
-                    return os.path.join(dirpath, dim_files[0])
-        return None
+                    candidates.append(os.path.join(dirpath, dim_files[0]))
+        if not candidates:
+            return None
+        if orbit_direction:
+            od = orbit_direction.upper()
+            path_parts_upper = lambda p: os.path.normpath(p).replace('\\', '/').upper().split('/')
+            filtered = [p for p in candidates if od in path_parts_upper(p)]
+            if filtered:
+                return filtered[0]
+            print(
+                f"-> Warning: No master .dim under {orbit_direction} in root_folder for date {date} "
+                f"(found {len(candidates)} path(s) for other orbit(s))."
+            )
+            return None
+        return candidates[0]
 
     def move_slaves(self, exclude=None):
         # raw_data_folder is no longer used - files are already in slaves_folder
@@ -1413,7 +1470,7 @@ class MasterSelect:
             # --- root_folder shortcut ---
             if (len(selected_master) == 8 and selected_master.isdigit()
                     and self.config.get('imagery', {}).get('root_folder', '').strip()):
-                dim_in_root = self._find_dim_in_root_folder(selected_master)
+                dim_in_root = self._find_dim_in_root_folder(selected_master, direction)
                 if dim_in_root:
                     print(f"-> root_folder mode: master stays in root_folder at {dim_in_root}")
                     self.modify_master([dim_in_root, old_master])
@@ -1542,7 +1599,7 @@ class MasterSelect:
                 # Just record the master .dim path in config; no file moving or conversion needed.
                 if (len(selected_master) == 8 and selected_master.isdigit()
                         and self.config.get('imagery', {}).get('root_folder', '').strip()):
-                    dim_in_root = self._find_dim_in_root_folder(selected_master)
+                    dim_in_root = self._find_dim_in_root_folder(selected_master, direction)
                     if dim_in_root:
                         print(f"-> root_folder mode: master stays in root_folder at {dim_in_root}")
                         self.modify_master([dim_in_root, old_master])

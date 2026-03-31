@@ -262,15 +262,29 @@ class Manager:
             # This step processes both DESCENDING and ASCENDING in one call
             if control["coreg_ifg_run"]:
                 print(f"\n############## Running: Step 4: Coregistration and Interferogram (Both Directions) ##############")
-                if bool(self.renew_flag):
+                _coreg = self.config['project_definition'].get('coreg_folder', '')
+                _coreg_desc = os.path.join(_coreg, 'DESCENDING') if _coreg else ''
+                _coreg_asc  = os.path.join(_coreg, 'ASCENDING')  if _coreg else ''
+                _desc_has_data = bool(_coreg_desc and os.path.exists(_coreg_desc)
+                                      and any(f.endswith('.dim') for f in os.listdir(_coreg_desc)))
+                _asc_has_data  = bool(_coreg_asc  and os.path.exists(_coreg_asc)
+                                      and any(f.endswith('.dim') for f in os.listdir(_coreg_asc)))
+                _dual_partial  = _desc_has_data or _asc_has_data  # at least one direction already processed
+
+                if bool(self.renew_flag) and not _dual_partial:
                     with open(self.config['cache_files']['baseline_cache'], 'w') as f:
                         f.close()
                 if bool(self.reest_flag) and bool(self.renew_flag):
-                    _coreg = self.config['project_definition'].get('coreg_folder', '')
-                    _process = os.path.dirname(_coreg.rstrip('/\\'))
-                    if _process and os.path.exists(_process):
-                        shutil.rmtree(_process)
-                        print(f"-> reestimate+renew=1: Cleaned process folder '{_process}'.")
+                    if _dual_partial:
+                        # One or both directions already have processed data — never wipe in dual-mode.
+                        # Run additively so the finished direction is not lost, and skip reestimate.
+                        print(f"-> Dual-mode: existing coreg data detected in process/. "
+                              f"Skipping reestimate+renew deletion — running additively.")
+                    else:
+                        _process = os.path.dirname(_coreg.rstrip('/\\'))
+                        if _process and os.path.exists(_process):
+                            shutil.rmtree(_process)
+                            print(f"-> reestimate+renew=1: Cleaned process folder '{_process}'.")
 
                 time.sleep(2)
                 # Call CoregIFG once - it will process both DESCENDING and ASCENDING internally
