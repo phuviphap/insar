@@ -319,11 +319,39 @@ class CoregIFG:
         has_asc = os.path.exists(slaves_asc_folder) and any(os.listdir(slaves_asc_folder))
 
         # If slaves_folder is empty, check imagery root_folder for available dates
+        # Scan both DESCENDING and ASCENDING in imagery_root to correctly detect dual-mode.
         imagery_root = self.config.get('imagery', {}).get('root_folder', '').strip()
-        if not has_desc and not has_asc and imagery_root:
-            direction_from_config = self.config.get('search_parameters', {}).get('direction', 'DESCENDING').upper()
-            has_desc = direction_from_config == 'DESCENDING'
-            has_asc = direction_from_config == 'ASCENDING'
+        if (not has_desc or not has_asc) and imagery_root:
+            base_proj = (self.project_name.rsplit('_', 1)[0]
+                         if self.project_name.endswith(('_DESC', '_ASC'))
+                         else self.project_name)
+            proj_img_dir = os.path.join(imagery_root, base_proj)
+            if os.path.exists(proj_img_dir):
+                for year_d in os.listdir(proj_img_dir):
+                    year_p = os.path.join(proj_img_dir, year_d)
+                    if not os.path.isdir(year_p) or not year_d.isdigit():
+                        continue
+                    for _dir, _flag in [('DESCENDING', 'has_desc'), ('ASCENDING', 'has_asc')]:
+                        dir_p = os.path.join(year_p, _dir)
+                        if not os.path.exists(dir_p):
+                            continue
+                        # Walk one level deeper (may have frame sub-folder)
+                        for entry in os.listdir(dir_p):
+                            entry_p = os.path.join(dir_p, entry)
+                            if os.path.isdir(entry_p):
+                                sub_entries = os.listdir(entry_p)
+                                if any(len(e) == 8 and e.isdigit()
+                                       for e in sub_entries):
+                                    if _flag == 'has_desc':
+                                        has_desc = True
+                                    else:
+                                        has_asc = True
+                                elif len(entry) == 8 and entry.isdigit():
+                                    # date folder directly under direction
+                                    if _flag == 'has_desc':
+                                        has_desc = True
+                                    else:
+                                        has_asc = True
 
         _in_json = os.path.join(project_path, "in.json")
         _in_cfg = json.load(open(_in_json)) if os.path.exists(_in_json) else {}
@@ -348,21 +376,32 @@ class CoregIFG:
     def _process_direction(self, direction, slaves_folder):
         """Process coregistration and interferogram formation for a specific direction."""
         print(f"\n-> Processing {direction} direction...")
-        
-        # Always use direction-specific output folders
+
+        # For dual-mode base projects, load direction-specific sub-project config so that
+        # master path, frame, and subswath are correct for each direction.
+        dir_config = self.config
+        if not self.project_name.endswith(('_DESC', '_ASC')):
+            suffix = '_DESC' if direction == 'DESCENDING' else '_ASC'
+            sub_project_name = f"{self.project_name}{suffix}"
+            try:
+                dir_config = self.config_parser.get_project_config(sub_project_name)
+            except Exception:
+                pass  # Fall back to base config if sub-project config unavailable
+
+        # Always use direction-specific output folders (from base config paths)
         coreg_folder = os.path.join(self.config["project_definition"]["coreg_folder"], direction)
         ifg_folder = os.path.join(self.config["project_definition"]["ifg_folder"], direction)
-        
+
         # Get master folder for this direction
         data_folder = self.config["project_definition"]["data_folder"]
         master_folder = os.path.join(data_folder, "master", direction)
         if not os.path.exists(master_folder):
             master_folder = os.path.join(data_folder, "master", "DESCENDING")  # Fallback
-        
+
         # Find master .dim file
-        # First: check config's project_definition.master (set by master_sel, may point to root_folder)
+        # First: check direction-specific config's master path (set by master_sel)
         master_dim = None
-        cfg_master = self.config.get("project_definition", {}).get("master", "")
+        cfg_master = dir_config.get("project_definition", {}).get("master", "")
         if cfg_master and os.path.isfile(cfg_master) and cfg_master.endswith('.dim'):
             master_dim = cfg_master
         else:
@@ -392,12 +431,13 @@ class CoregIFG:
                         if file.endswith('.dim') and not file.endswith('_M.dim'):
                             sorted_slavesplittedfolder.append(os.path.join(folder_path, file))
         # If slaves_folder is empty, look for .dim files in root_folder
-        imagery_root = self.config.get('imagery', {}).get('root_folder', '').strip()
+        # Use dir_config (direction-specific) for frame — DESC and ASC may differ.
+        imagery_root = dir_config.get('imagery', {}).get('root_folder', '').strip()
         if not sorted_slavesplittedfolder and imagery_root:
-            project_name = self.config.get('project_name', self.project_name)
-            base_proj = (project_name.rsplit('_', 1)[0]
-                         if project_name.endswith(('_DESC', '_ASC')) else project_name)
-            frame = self.config.get('search_parameters', {}).get('frame')
+            base_proj = (self.project_name.rsplit('_', 1)[0]
+                         if self.project_name.endswith(('_DESC', '_ASC'))
+                         else self.project_name)
+            frame = dir_config.get('search_parameters', {}).get('frame')
             proj_img_dir = os.path.join(imagery_root, base_proj)
             if os.path.exists(proj_img_dir):
                 for year_d in sorted(os.listdir(proj_img_dir)):
