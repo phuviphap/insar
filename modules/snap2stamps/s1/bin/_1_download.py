@@ -144,15 +144,12 @@ class Download:
             return self.master_desc_folder, self.slaves_desc_folder
 
     def _get_download_folder(self, direction: str, date_str: str) -> str:
-        """Return the folder where a product should be downloaded.
+        """Return the local data/slaves folder where a product is downloaded.
 
-        When imagery_root is configured the canonical ImageryDB path is used so
-        that the splitting step can find the raw ZIPs in the archive directly.
-        Falls back to the standard data/slaves/DIRECTION/DATE/ structure.
+        Always returns the local data/slaves/DIRECTION/DATE/ path.
+        Downloads always go to data/ first; copying to imagery_root happens
+        only after successful splitting.
         """
-        if self.idb:
-            paths = self.idb.build_paths(self.project_name, direction, self.frame, None, date_str)
-            return paths['base_dir']
         _, slaves_folder = self._get_direction_folders(direction)
         return os.path.join(slaves_folder, date_str)
 
@@ -1175,6 +1172,7 @@ class Download:
                             self._log_status(f"Verification failed for {file_name}: {verification_msg}")
                 else:
                     # zip may have been deleted by interim splitting — check for .dim/.data
+                    # in local dir first, then in imagery_root (where split output is copied)
                     master_dir, slave_dir = self._get_direction_folders(product_direction)
                     split_found = False
                     for check_dir in [os.path.join(slave_dir, date_str), os.path.join(master_dir, date_str)]:
@@ -1184,6 +1182,23 @@ class Download:
                                 verified_count += 1
                                 split_found = True
                                 break
+                    # Also check imagery_root: after split+copy, .dim/.data live there
+                    if not split_found and self.idb:
+                        try:
+                            base_proj = (self.project_name.rsplit('_', 1)[0]
+                                         if self.project_name.endswith(('_DESC', '_ASC'))
+                                         else self.project_name)
+                            imagery_paths = self.idb.build_paths(
+                                base_proj, product_direction, self.frame, None, date_str
+                            )
+                            imagery_base = imagery_paths['base_dir']
+                            if os.path.exists(imagery_base):
+                                imagery_files = os.listdir(imagery_base)
+                                if any(f.endswith('.dim') for f in imagery_files):
+                                    verified_count += 1
+                                    split_found = True
+                        except Exception:
+                            pass
                     if not split_found:
                         if file_name not in failed_downloads:
                             failed_downloads.append(file_name)
