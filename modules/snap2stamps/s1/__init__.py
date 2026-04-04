@@ -3,6 +3,7 @@
 import json
 import os
 import shutil
+import stat
 import sys
 import time
 
@@ -32,6 +33,35 @@ def get_stamps_prep():
         else:
             from modules.snap2stamps.s1.bin._9_0_stamps_prep_py import StaMPSPrep
         return StaMPSPrep
+
+def _force_rmtree(path):
+    """Remove a directory tree, handling Windows read-only/locked files."""
+    def _on_error(func, fpath, exc_info):
+        try:
+            os.chmod(fpath, stat.S_IWRITE)
+            func(fpath)
+        except Exception:
+            pass
+    shutil.rmtree(path, onerror=_on_error)
+
+
+def _dual_coreg_has_existing_output(config):
+    """True if DESC or ASC coreg folder already has at least one .dim (dual-mode additive)."""
+    _coreg = config.get("project_definition", {}).get("coreg_folder", "")
+    if not _coreg:
+        return False
+    _coreg_desc = os.path.join(_coreg, "DESCENDING")
+    _coreg_asc = os.path.join(_coreg, "ASCENDING")
+    _desc = bool(
+        os.path.exists(_coreg_desc)
+        and any(f.endswith(".dim") for f in os.listdir(_coreg_desc))
+    )
+    _asc = bool(
+        os.path.exists(_coreg_asc)
+        and any(f.endswith(".dim") for f in os.listdir(_coreg_asc))
+    )
+    return _desc or _asc
+
 
 class S1Manager:
     _headers_printed = False
@@ -148,30 +178,52 @@ class S1Manager:
 
             # Run coreg/ifg
             if mgr.get("coreg_ifg_run", False):
+                self.config_parser.reload_config()
+                self.config = self.config_parser.get_project_config(self.project_name)
+                _dual_partial = _dual_coreg_has_existing_output(self.config)
                 if bool(self.reest_flag):
-                    # Clear baseline cache
-                    if os.path.exists(self.config['cache_files']['baseline_cache']):
-                        with open(self.config['cache_files']['baseline_cache'], 'w') as f: pass
-                    # Clear broken cache
+                    if bool(self.renew_flag) and not _dual_partial:
+                        if os.path.exists(self.config['cache_files']['baseline_cache']):
+                            with open(self.config['cache_files']['baseline_cache'], 'w') as f:
+                                pass
                     broken_cache = self.config['cache_files'].get('broken_cache')
                     if broken_cache and os.path.exists(broken_cache):
-                        with open(broken_cache, 'w') as f: pass
-                    # Remove all .dim/.data in coreg and ifg folders (direction subfolders)
-                    for folder_key in ('coreg_folder', 'ifg_folder'):
-                        base = self.config['project_definition'].get(folder_key, '')
-                        if not base:
-                            continue
-                        for subdir in os.listdir(base) if os.path.exists(base) else []:
-                            subpath = os.path.join(base, subdir)
-                            if not os.path.isdir(subpath):
-                                continue
-                            for item in os.listdir(subpath):
-                                item_path = os.path.join(subpath, item)
-                                if item.endswith('.dim'):
-                                    os.remove(item_path)
-                                elif item.endswith('.data') and os.path.isdir(item_path):
-                                    shutil.rmtree(item_path)
-                    print("-> reestimate=1: Cleaned coreg/ifg folders and caches.")
+                        with open(broken_cache, 'w') as f:
+                            pass
+                    if bool(self.renew_flag):
+                        if _dual_partial:
+                            print(
+                                "-> Dual-mode: existing coreg data detected in process/. "
+                                "Skipping reestimate+renew deletion — running additively."
+                            )
+                        else:
+                            _coreg = self.config['project_definition'].get('coreg_folder', '')
+                            _process = os.path.dirname(_coreg.rstrip('/\\'))
+                            if _process and os.path.exists(_process):
+                                _force_rmtree(_process)
+                                print(f"-> reestimate+renew=1: Cleaned process folder '{_process}'.")
+                    else:
+                        if _dual_partial:
+                            print(
+                                "-> Dual-mode: existing coreg data detected. "
+                                "Skipping reestimate .dim/.data cleanup — running additively."
+                            )
+                        else:
+                            for folder_key in ('coreg_folder', 'ifg_folder'):
+                                base = self.config['project_definition'].get(folder_key, '')
+                                if not base:
+                                    continue
+                                for subdir in os.listdir(base) if os.path.exists(base) else []:
+                                    subpath = os.path.join(base, subdir)
+                                    if not os.path.isdir(subpath):
+                                        continue
+                                    for item in os.listdir(subpath):
+                                        item_path = os.path.join(subpath, item)
+                                        if item.endswith('.dim'):
+                                            os.remove(item_path)
+                                        elif item.endswith('.data') and os.path.isdir(item_path):
+                                            _force_rmtree(item_path)
+                            print("-> reestimate=1: Cleaned .dim/.data from coreg/ifg folders.")
                 CoregIFG(self.max_perp, self.process_range, self.project_name).process()
 
             # Run StaMPS export
@@ -209,6 +261,52 @@ class S1Manager:
         if mgr.get("master_select_run", False):
             MasterSelect(self.reest_flag, self.identity_master, False, self.project_name).select_master()
         if mgr.get("coreg_ifg_run", False):
+            self.config_parser.reload_config()
+            self.config = self.config_parser.get_project_config(self.project_name)
+            _dual_partial = _dual_coreg_has_existing_output(self.config)
+            if bool(self.reest_flag):
+                if bool(self.renew_flag) and not _dual_partial:
+                    if os.path.exists(self.config['cache_files']['baseline_cache']):
+                        with open(self.config['cache_files']['baseline_cache'], 'w') as f:
+                            pass
+                broken_cache = self.config['cache_files'].get('broken_cache')
+                if broken_cache and os.path.exists(broken_cache):
+                    with open(broken_cache, 'w') as f:
+                        pass
+                if bool(self.renew_flag):
+                    if _dual_partial:
+                        print(
+                            "-> Dual-mode: existing coreg data detected in process/. "
+                            "Skipping reestimate+renew deletion — running additively."
+                        )
+                    else:
+                        _coreg = self.config['project_definition'].get('coreg_folder', '')
+                        _process = os.path.dirname(_coreg.rstrip('/\\'))
+                        if _process and os.path.exists(_process):
+                            _force_rmtree(_process)
+                            print(f"-> reestimate+renew=1: Cleaned process folder '{_process}'.")
+                else:
+                    if _dual_partial:
+                        print(
+                            "-> Dual-mode: existing coreg data detected. "
+                            "Skipping reestimate .dim/.data cleanup — running additively."
+                        )
+                    else:
+                        for folder_key in ('coreg_folder', 'ifg_folder'):
+                            base = self.config['project_definition'].get(folder_key, '')
+                            if not base:
+                                continue
+                            for subdir in os.listdir(base) if os.path.exists(base) else []:
+                                subpath = os.path.join(base, subdir)
+                                if not os.path.isdir(subpath):
+                                    continue
+                                for item in os.listdir(subpath):
+                                    item_path = os.path.join(subpath, item)
+                                    if item.endswith('.dim'):
+                                        os.remove(item_path)
+                                    elif item.endswith('.data') and os.path.isdir(item_path):
+                                        _force_rmtree(item_path)
+                        print("-> reestimate=1: Cleaned .dim/.data from coreg/ifg folders.")
             CoregIFG(self.max_perp, self.process_range, self.project_name).process()
         if mgr.get("tiling_run", False):
             ImageTiler(self.project_name).process()

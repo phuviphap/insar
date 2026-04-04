@@ -83,12 +83,24 @@ class Parms:
             'weed_time_win': 730,
             'weed_max_noise': float('inf'),
             'weed_zero_elevation': 'n',
+            # 0 = off. Else: drop extra PS within this distance (m) in local xy (single-linkage clusters).
+            'weed_proximity_m': 0,
             'weed_neighbours': 'n',
             'unwrap_patch_phase': 'n',
             'drop_ifg_index': [],
             'unwrap_la_error_flag': 'y',
             'unwrap_spatial_cost_func_flag': 'n',
             'unwrap_prefilter_flag': 'y',
+            # y: allow grid-based auto IRLS vs SNAPHU when unwrap_method is generic; n: follow unwrap_method only
+            'unwrap_snaphu': 'y',
+            'unwrap_parallel': True,
+            'ts_smooth_yearly': 'n',
+            'ts_smooth_sigma_days': 365.25,
+            # off | gaussian | trend_preserving | auto (GIS export: pick smoothing by spatial std of VLOS)
+            'ts_smooth_mode': 'off',
+            'ts_smooth_residual_sigma_days': 120.0,
+            'ts_smooth_auto_target_mm_yr': 2.0,
+            'ts_smooth_auto_max_rows': 8000,
             'unwrap_grid_size': 200,
             'unwrap_gold_n_win': 32,
             'unwrap_alpha': 8,
@@ -116,7 +128,10 @@ class Parms:
             'scla_method': 'L2',
             'scla_deramp': 'n',
             'subtr_tropo': 'n',
-            'tropo_method': 'a_l'
+            'unwrap_needs_aps_pass2': 'n',
+            'tropo_method': 'a_l',
+            'dem_vertical_datum': 'orthometric',
+            'geoid_model': 'EGM2008'
         }
         
         # Set SB-specific defaults

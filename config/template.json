@@ -23,7 +23,6 @@
         "subswath": "IW1",
         "master": "",
         "max_perp": 150.0,
-        "ministack_size": 5,
         "reestimate": 1,
         "renew": 1,
         "process_range": []
@@ -50,17 +49,19 @@
             "reest_gamma_flag": "y",
             "weed_zero_elevation": "n",
             "weed_neighbours": "n",
+            "weed_proximity_m": 0,
+            "weed_standard_dev": 1.3,
             "merge_resample_size": 10,
             "max_topo_err": 20.0,
             "temporal_irls_lambda": 1.0,
             "temporal_irls_max_iter": 10,
             "temporal_irls_tol": 0.001,
-            "goldfilt_flag": false,
             "unwrap_snaphu": false,
             "unwrap_method": "IRLS_REFINED",
             "unwrap_irls_iter": 50,
             "unwrap_irls_target_rms": 0.01,
             "unwrap_irls_epsilon": 0.001,
+            "unwrap_msd_retry_thresh": 0.6,
             "unwrap_prefilter_flag": "n",
             "unwrap_lowfilt_flag": "y",
             "unwrap_grid_size": 10,
@@ -69,16 +70,49 @@
             "unwrap_gold_n_win": 8,
             "unwrap_gold_alpha": 0.3,
             "unwrap_parallel": true,
+            "ts_smooth_yearly": false,
+            "ts_smooth_mode": "trend_preserving",
+            "ts_smooth_sigma_days": 365.25,
+            "ts_smooth_residual_sigma_days": 120,
+            "ts_smooth_auto_target_mm_yr": 2,
+            "ts_smooth_auto_max_rows": 8000,
             "scla_deramp": "y",
             "subtr_tropo": "y",
-            "scn_time_win": 365
+            "tropo_method": "a_l",
+            "scn_time_win": 365,
+            "dem_vertical_datum": "orthometric",
+            "geoid_model": "EGM2008"
+        },
+        "aps_ecmwf": {
+            "era_datapath": "",
+            "UTC_sat": ["06:00:00", "11:00:00"],
+            "region_lat_range": null,
+            "region_lon_range": null,
+            "region_buffer_deg": 2.0,
+            "cds_auto_download": false,
+            "cds_dataset": "reanalysis-era5-pressure-levels",
+            "cds_pressure_levels": null
         }
     },
     "tomo": {
         "type": 0,
         "unified": 0,
+        "ministack_size": 5,
         "phase_linking_method": "pta",
-        "shp_test": "ad"
+        "shp_test": "ad",
+        "psds_optimization": {
+          "max_mle_iterations": 10,
+          "early_stopping_tolerance": 0.0001,
+          "block_processing_size": 1,
+          "adaptive_coherence_threshold": 0.6
+        },
+        "coherence_optimization": {
+          "vectorized_processing": true,
+          "parallel_chunks": true,
+          "n_coherence_workers": 32,
+          "use_stride_tricks": true,
+          "chunk_size_lines": 50
+        }
     },
     "vsar": {
         "enabled": false,
@@ -116,6 +150,9 @@
         "snap_combine": "any"
     },
     "crlink": {
+        "remote_gnssfile": "",
+        "server_name": "",
+        "server_ip": "",
         "n_rovers": 2
     }
 }

@@ -94,13 +94,9 @@ class StaMPSExporter:
 
         # If renew_flag=0, try to use current_result from config first
         if not self.renew_flag:
-            # Check if direction is set (means we're in _process_direction, not __init__)
-            if not hasattr(self, 'direction') or not self.direction:
-                # Direction not set yet - skip folder setup, will be handled in _process_direction
-                # This prevents using wrong config when called from __init__
-                return
-            
-            # Direction is set - determine the correct project config to check (sub-project in dual-direction mode)
+            # Use inferred `direction` above (filesystem + search_parameters), not only self.direction:
+            # single-direction runs never set self.direction on the instance, which caused an early
+            # return here and left main_result_folder unset (AttributeError in _export_original).
             config_to_check = self.config
             if not self.project_name.endswith("_DESC") and not self.project_name.endswith("_ASC"):
                 # Base project: use direction-specific sub-project config
@@ -173,7 +169,7 @@ class StaMPSExporter:
                 print(f"->   Will try to find existing folder...")
         
         # Get master based on current direction (if set)
-        master_path = self.config["project_definition"]["master"]
+        master_path = self.config["project_definition"].get("master", "")
         if direction:
             # Use direction-specific master
             data_folder = self.config["project_definition"]["data_folder"]
@@ -184,13 +180,14 @@ class StaMPSExporter:
                 for folder in os.listdir(master_folder):
                     folder_path = os.path.join(master_folder, folder)
                     if os.path.isdir(folder_path):
-                        for file in os.listdir(folder_path):
-                            if file.endswith('_M.dim'):
-                                master_path = os.path.join(folder_path, file)
-                                found_master = True
-                                break
-                        if found_master:
-                            break
+                        dim_files = [f for f in os.listdir(folder_path) if f.endswith('.dim')]
+                        if not dim_files:
+                            continue
+                        legacy = [f for f in dim_files if f.endswith('_M.dim')]
+                        pick = sorted(legacy)[0] if legacy else sorted(dim_files)[0]
+                        master_path = os.path.join(folder_path, pick)
+                        found_master = True
+                        break
                 if not found_master:
                     print(f"-> Warning: Could not find master .dim file in {master_folder}, using default master")
         

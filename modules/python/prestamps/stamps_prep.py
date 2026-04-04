@@ -249,7 +249,7 @@ class StampsPrep:
             # Subsample for faster tree building if image is huge? 
             # For now, build on full grid.
             # To be efficient, only use valid pixels (non-zero)
-            mask = (lon_grid != 0) & (lat_grid != 0)
+            mask = (lon_grid != 0) & (lat_grid != 0) & np.isfinite(lon_grid) & np.isfinite(lat_grid)
             y_coords, x_coords = np.where(mask)
             grid_points = np.column_stack([lon_grid[mask], lat_grid[mask]])
             
@@ -266,18 +266,20 @@ class StampsPrep:
             # 0.01 degree is ~1km, reasonable threshold?
             valid = dist < 0.1 
             
-            patch_points = {} # patch_name -> list of (y, x)
+            patch_points = {}  # patch_name -> list of (y, x, survey_lon, survey_lat)
             for i in range(len(df)):
                 if not valid[i]: continue
                 
                 # Convert to 1-based for Stamps/mt_extract_cands compatibility
                 y1, x1 = res_y[i] + 1, res_x[i] + 1
+                slon = float(df['lon'].iloc[i])
+                slat = float(df['lat'].iloc[i])
                 
                 target_patches = self._get_patch_for_pixel(y1, x1)
                 for p_name in target_patches:
                     if p_name not in patch_points:
                         patch_points[p_name] = []
-                    patch_points[p_name].append((y1, x1))
+                    patch_points[p_name].append((y1, x1, slon, slat))
             
             print(f"   -> Successfully mapped {len(patch_points)} patches with forced points.")
             return patch_points

@@ -9,6 +9,7 @@ import subprocess
 import threading
 import time
 import shutil
+import stat
 from datetime import datetime, timedelta
 from shapely.geometry import Point, Polygon
 from shapely import from_wkt
@@ -143,15 +144,12 @@ class Download:
             return self.master_desc_folder, self.slaves_desc_folder
 
     def _get_download_folder(self, direction: str, date_str: str) -> str:
-        """Return the folder where a product should be downloaded.
+        """Return the local data/slaves folder where a product is downloaded.
 
-        When imagery_root is configured the canonical ImageryDB path is used so
-        that the splitting step can find the raw ZIPs in the archive directly.
-        Falls back to the standard data/slaves/DIRECTION/DATE/ structure.
+        Always returns the local data/slaves/DIRECTION/DATE/ path.
+        Downloads always go to data/ first; copying to imagery_root happens
+        only after successful splitting.
         """
-        if self.idb:
-            paths = self.idb.build_paths(self.project_name, direction, self.frame, None, date_str)
-            return paths['base_dir']
         _, slaves_folder = self._get_direction_folders(direction)
         return os.path.join(slaves_folder, date_str)
 
@@ -191,7 +189,7 @@ class Download:
                         if date not in self.monthly_data[month_key]['processed']:
                             self.monthly_data[month_key]['processed'].append(date)
 
-            # Slaves folder: when imagery_root is not set, verify actual file completeness
+            # Slaves folder: verify actual file completeness regardless of imagery_root setting
             if os.path.exists(slaves_folder):
                 for subfolder in os.listdir(slaves_folder):
                     date = self._extract_date_from_name(subfolder)
@@ -201,19 +199,15 @@ class Download:
                     if month_key not in self.monthly_data:
                         self.monthly_data[month_key] = {'processed': [], 'incomplete': []}
 
-                    if self.imagery_root:
-                        # imagery_root configured: trust the imagery_root scan below
+                    # Always verify actual content — empty or partial folders are NOT counted
+                    # as processed, even when imagery_root is configured.
+                    # (The imagery_root scan below will add dates that are truly archived there.)
+                    subfolder_path = os.path.join(slaves_folder, subfolder)
+                    if os.path.isdir(subfolder_path) and self._is_local_date_complete(subfolder_path):
                         if date not in self.monthly_data[month_key]['processed']:
                             self.monthly_data[month_key]['processed'].append(date)
-                    else:
-                        # No imagery_root: check actual content so incomplete/empty
-                        # folders are not mistakenly counted as processed
-                        subfolder_path = os.path.join(slaves_folder, subfolder)
-                        if os.path.isdir(subfolder_path) and self._is_local_date_complete(subfolder_path):
-                            if date not in self.monthly_data[month_key]['processed']:
-                                self.monthly_data[month_key]['processed'].append(date)
-                        # else: empty folder / partial ZIP / .tmp only → not counted,
-                        # so _organize_by_months will include it in the download queue
+                    # else: empty folder / partial ZIP / .tmp only → not counted,
+                    # so _organize_by_months will include it in the main download queue
 
         # Also scan imagery_root so already-archived data is not re-downloaded
         if self.imagery_root and os.path.exists(self.imagery_root):
@@ -527,8 +521,37 @@ class Download:
         else:
             self.logger.info(message)
 
+    def _force_remove_file(self, path: str):
+        """Remove a single file, chmod-ing it first if PermissionError (Windows)."""
+        try:
+            os.remove(path)
+        except PermissionError:
+            try:
+                os.chmod(path, stat.S_IWRITE)
+                os.remove(path)
+            except Exception as e:
+                self._log_status(f"Warning: Could not remove file {path}: {e}")
+        except FileNotFoundError:
+            pass
+        except Exception as e:
+            self._log_status(f"Warning: Could not remove file {path}: {e}")
+
+    def _force_rmtree(self, path: str):
+        """Remove a directory tree, handling Windows read-only/locked files."""
+        def _on_error(func, fpath, exc_info):
+            try:
+                os.chmod(fpath, stat.S_IWRITE)
+                func(fpath)
+            except Exception:
+                pass
+        try:
+            shutil.rmtree(path, onerror=_on_error)
+        except Exception as e:
+            self._log_status(f"Warning: Could not remove folder {path}: {e}")
+
     def _copy_to_imagery_root(self, local_path: str, file_name: str, direction: str, date_str: str):
-        """Copy a downloaded file from local data folder to imagery_root canonical path."""
+        """Copy a downloaded file from local data folder to imagery_root canonical path,
+        then delete the local copy to free disk space."""
         if not self.idb:
             return
         try:
@@ -536,16 +559,21 @@ class Download:
             dest_dir = imagery_paths['base_dir']
             dest_path = os.path.join(dest_dir, file_name)
             if os.path.exists(dest_path) and os.path.getsize(dest_path) == os.path.getsize(local_path):
-                return  # already there
+                # Already in imagery_root — just remove local copy
+                self._force_remove_file(local_path)
+                return
             os.makedirs(dest_dir, exist_ok=True)
             self._log_status(f"Copying {file_name} to imagery_root: {dest_dir}")
             shutil.copy2(local_path, dest_path)
             self._log_status(f"Copied {file_name} to imagery_root successfully")
+            # Remove local copy after successful copy
+            self._force_remove_file(local_path)
         except Exception as e:
             self._log_status(f"Warning: Could not copy {file_name} to imagery_root: {e}")
 
     def _copy_split_output_to_imagery_root(self, direction: str, date_str: str):
-        """Copy split output (.dim file + .data directory) to imagery_root after splitting."""
+        """Copy split output (.dim + .data) to imagery_root after splitting,
+        then delete the local date folder to free disk space."""
         if not self.idb:
             return
         try:
@@ -556,6 +584,7 @@ class Download:
             imagery_paths = self.idb.build_paths(self.project_name, direction, self.frame, None, date_str)
             dest_dir = imagery_paths['base_dir']
             os.makedirs(dest_dir, exist_ok=True)
+            copied_ok = True
             for item in os.listdir(date_folder):
                 src = os.path.join(date_folder, item)
                 dst = os.path.join(dest_dir, item)
@@ -563,12 +592,38 @@ class Download:
                     if not os.path.exists(dst):
                         self._log_status(f"Copying {item} to imagery_root: {dest_dir}")
                         shutil.copy2(src, dst)
+                    if not os.path.exists(dst):
+                        copied_ok = False
                 elif item.endswith('.data') and os.path.isdir(src):
                     if not os.path.exists(dst):
                         self._log_status(f"Copying {item}/ to imagery_root: {dest_dir}")
                         shutil.copytree(src, dst)
+                    if not os.path.exists(dst):
+                        copied_ok = False
+            # Remove local date folder only after all files are confirmed in imagery_root
+            if copied_ok and os.path.exists(date_folder):
+                self._log_status(f"Removing local folder after copy: {date_folder}")
+                self._force_rmtree(date_folder)
         except Exception as e:
             self._log_status(f"Warning: Could not copy split output to imagery_root for {direction} {date_str}: {e}")
+
+    def _copy_all_split_outputs_to_imagery_root(self):
+        """Copy split outputs (.dim + .data) from all direction slaves folders to imagery_root."""
+        if not self.idb:
+            return
+        for direction in ['DESCENDING', 'ASCENDING']:
+            try:
+                _, slaves_dir = self._get_direction_folders(direction)
+                if not os.path.exists(slaves_dir):
+                    continue
+                for date_str in os.listdir(slaves_dir):
+                    date_folder = os.path.join(slaves_dir, date_str)
+                    if not os.path.isdir(date_folder):
+                        continue
+                    if any(f.endswith('.dim') for f in os.listdir(date_folder)):
+                        self._copy_split_output_to_imagery_root(direction, date_str)
+            except Exception as e:
+                self._log_status(f"Warning: Error copying split outputs to imagery_root for {direction}: {e}")
 
     def _download_products(self, product_results):
         """Download products to direction-specific slaves folders (master selection handled later by _2_master_sel.py)."""
@@ -617,7 +672,12 @@ class Download:
                 if is_complete:
                     self._log_status(f"Product {file_name} already exists and is complete ({verification_msg})")
                     successful_downloads.append(file_name)
-                    self._copy_to_imagery_root(file_path, file_name, product_direction, date_str)
+                    with self.split_lock:
+                        self.split_counter += 1
+                        if self.split_counter % 4 == 0:
+                            self._run_interim_splitting()
+                            if self.imagery_root:
+                                self._copy_all_split_outputs_to_imagery_root()
                     continue
                 else:
                     # File exists but is incomplete or corrupted
@@ -653,7 +713,12 @@ class Download:
                         if is_complete:
                             successful_downloads.append(file_name)
                             self._log_status(f"Product {file_name} verified complete after rename ({verification_msg})")
-                            self._copy_to_imagery_root(file_path, file_name, product_direction, date_str)
+                            with self.split_lock:
+                                self.split_counter += 1
+                                if self.split_counter % 4 == 0:
+                                    self._run_interim_splitting()
+                                    if self.imagery_root:
+                                        self._copy_all_split_outputs_to_imagery_root()
                             continue
                         else:
                             self._log_status(f"Product {file_name} renamed but verification failed ({verification_msg}). Re-downloading...")
@@ -682,12 +747,12 @@ class Download:
                     if is_complete:
                         successful_downloads.append(downloaded_file)
                         self._log_status(f"Verified: {downloaded_file} is complete ({verification_msg})")
-                        self._copy_to_imagery_root(final_file_path, downloaded_file, product_direction, date_str)
-                        if not self.imagery_root:
-                            with self.split_lock:
-                                self.split_counter += 1
-                                if self.split_counter % 4 == 0:
-                                    self._run_interim_splitting()
+                        with self.split_lock:
+                            self.split_counter += 1
+                            if self.split_counter % 4 == 0:
+                                self._run_interim_splitting()
+                                if self.imagery_root:
+                                    self._copy_all_split_outputs_to_imagery_root()
                     else:
                         self._log_status(f"Warning: {downloaded_file} download completed but verification failed ({verification_msg})")
                 else:
@@ -955,7 +1020,7 @@ class Download:
 
 
     def _run_interim_splitting(self):
-        """Run slaves splitting every 4 downloads when imagery_root is not configured."""
+        """Run slaves splitting every 4 downloads to free disk space and prepare split outputs."""
         try:
             from modules.snap2stamps.s1.bin._5_splitting_slaves import SlavesSplitter
             self._log_status("-> Running interim splitting (every 4 downloads)...")
@@ -1107,6 +1172,7 @@ class Download:
                             self._log_status(f"Verification failed for {file_name}: {verification_msg}")
                 else:
                     # zip may have been deleted by interim splitting — check for .dim/.data
+                    # in local dir first, then in imagery_root (where split output is copied)
                     master_dir, slave_dir = self._get_direction_folders(product_direction)
                     split_found = False
                     for check_dir in [os.path.join(slave_dir, date_str), os.path.join(master_dir, date_str)]:
@@ -1116,6 +1182,23 @@ class Download:
                                 verified_count += 1
                                 split_found = True
                                 break
+                    # Also check imagery_root: after split+copy, .dim/.data live there
+                    if not split_found and self.idb:
+                        try:
+                            base_proj = (self.project_name.rsplit('_', 1)[0]
+                                         if self.project_name.endswith(('_DESC', '_ASC'))
+                                         else self.project_name)
+                            imagery_paths = self.idb.build_paths(
+                                base_proj, product_direction, self.frame, None, date_str
+                            )
+                            imagery_base = imagery_paths['base_dir']
+                            if os.path.exists(imagery_base):
+                                imagery_files = os.listdir(imagery_base)
+                                if any(f.endswith('.dim') for f in imagery_files):
+                                    verified_count += 1
+                                    split_found = True
+                        except Exception:
+                            pass
                     if not split_found:
                         if file_name not in failed_downloads:
                             failed_downloads.append(file_name)
@@ -1378,10 +1461,15 @@ class Download:
                         )
                         imagery_base = imagery_paths['base_dir']
                         if os.path.exists(imagery_base):
-                            imagery_zips = [f for f in os.listdir(imagery_base) if f.endswith('.zip')]
+                            imagery_files = os.listdir(imagery_base)
+                            imagery_zips = [f for f in imagery_files if f.endswith('.zip')]
+                            imagery_dims = [f for f in imagery_files if f.endswith('.dim')]
                             if imagery_zips:
                                 found_in_slaves = True
                                 print(f"-> Found {date_str} zip file(s) in imagery_root: {imagery_base}")
+                            elif imagery_dims:
+                                found_in_slaves = True
+                                print(f"-> Found {date_str} split output (.dim) in imagery_root: {imagery_base}")
                     except Exception:
                         pass
                 

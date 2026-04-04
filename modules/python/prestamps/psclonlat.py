@@ -133,7 +133,7 @@ class PSLonLat:
     def write_output(self, lonlat_values):
         """Write lon/lat values to output file"""
         try:
-            np.savetxt(self.ll_file, lonlat_values, fmt='%g %g')
+            np.savetxt(self.ll_file, lonlat_values, fmt='%.8f %.8f')
             self._log(f"Successfully wrote lon/lat values to {self.ll_file}")
         except Exception as e:
             self._log(f"Error writing output file: {str(e)}", "ERROR")

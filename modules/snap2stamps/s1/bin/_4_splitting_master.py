@@ -140,7 +140,9 @@ class MasterSplitter:
                     continue
                 
                 _, tail = os.path.split(files[0])
-                outputname = tail[17:25] + '_M.dim'
+                _iw = (current_config.get('processing_parameters') or {}).get('iw1') or 'IW1'
+                if isinstance(_iw, str) and _iw.upper().startswith('IW'):
+                    outputname = f"{tail[17:25]}_{_iw}.dim"
                 
                 # Check if master is already processed
                 if tail[17:25] in os.listdir(master_folder) and len(os.listdir(folder_path)) > 1:
@@ -149,12 +151,12 @@ class MasterSplitter:
                     if not current_config["processing_parameters"].get("iw1") or current_config["processing_parameters"]["iw1"] == "":
                         print("-> Config missing subswath info. Detecting from existing master or bursts...")
                         # Try to find existing .dim file to extract subswath
-                        dim_files = glob.glob(os.path.join(folder_path, '*_M.dim'))
+                        dim_files = glob.glob(os.path.join(folder_path, '*.dim'))
                         if dim_files:
-                            # Extract subswath from filename pattern (e.g., 20250110_IW1_M.dim)
+                            # Extract subswath from filename (e.g. *_IW1_* or legacy *_M.dim)
                             import re
                             dim_filename = os.path.basename(dim_files[0])
-                            match = re.search(r'_IW([123])_', dim_filename)
+                            match = re.search(r'_IW([123])_', dim_filename) or re.search(r'IW([123])', dim_filename)
                             if match:
                                 detected_subswath = f"IW{match.group(1)}"
                                 current_config["processing_parameters"]["iw1"] = detected_subswath
@@ -202,6 +204,7 @@ class MasterSplitter:
                     current_config["processing_parameters"]["last_burst"] = last_burst
                     self.config_parser.update_project_config(current_project_name, current_config)
                     print(f"-> Auto-detected subswath {subswath} from BBOX overlap (bursts {first_burst}-{last_burst})")
+                    outputname = f"{tail[17:25]}_{subswath}.dim"
                     graphxml = os.path.join(s1_graphs_dir, 'slave_split_applyorbit.xml')
                     with open(graphxml, 'r') as file:
                         filedata = file.read()

@@ -21,6 +21,128 @@ from modules.snap2stamps.s1.bin._3_find_bursts import Burst
 
 warnings.simplefilter("ignore", rasterio.errors.NotGeoreferencedWarning)
 
+
+def _resolve_frame_for_direction(frame_val, direction):
+    """Resolve search.frame to an int: it may be a single number or [desc_frame, asc_frame]."""
+    if frame_val is None:
+        return None
+    d = (direction or "DESCENDING").upper()
+    if isinstance(frame_val, (list, tuple)):
+        if len(frame_val) >= 2:
+            try:
+                idx = 0 if d == "DESCENDING" else 1
+                return int(frame_val[idx])
+            except (TypeError, ValueError, IndexError):
+                return None
+        if len(frame_val) == 1:
+            try:
+                return int(frame_val[0])
+            except (TypeError, ValueError):
+                return None
+        return None
+    try:
+        return int(frame_val)
+    except (TypeError, ValueError):
+        return None
+
+
+def _extract_yyyymmdd_from_path(path):
+    if not path:
+        return None
+    for part in path.replace("\\", "/").split("/"):
+        if len(part) == 8 and part.isdigit():
+            return part
+    return None
+
+
+def _imagery_scan_dirs_for_orbit(dir_p, frame_int):
+    """Prefer ORBIT/FRAME/..., then ORBIT/... (no frame subfolder)."""
+    out = []
+    if frame_int is not None:
+        fs = os.path.join(dir_p, str(frame_int))
+        if os.path.isdir(fs):
+            out.append(fs)
+    out.append(dir_p)
+    return out
+
+
+def _collect_imagery_master_dims(imagery_root, base_proj, direction, frame_int, prefer_date=None):
+    """Return list of (date_str, dim_path) for master candidates under imagery_root."""
+    candidates = []
+    proj_img_dir = os.path.join(imagery_root, base_proj)
+    if not os.path.exists(proj_img_dir):
+        return candidates
+    for year_d in sorted(os.listdir(proj_img_dir)):
+        year_p = os.path.join(proj_img_dir, year_d)
+        if not os.path.isdir(year_p) or not year_d.isdigit():
+            continue
+        dir_p = os.path.join(year_p, direction)
+        if not os.path.exists(dir_p):
+            continue
+        for sd in _imagery_scan_dirs_for_orbit(dir_p, frame_int):
+            for date_d in sorted(os.listdir(sd)):
+                date_p = os.path.join(sd, date_d)
+                if not (os.path.isdir(date_p) and len(date_d) == 8 and date_d.isdigit()):
+                    continue
+                if prefer_date and date_d != prefer_date:
+                    continue
+                chosen = None
+                for file in sorted(os.listdir(date_p)):
+                    if not file.endswith(".dim"):
+                        continue
+                    if file.endswith("_M.dim"):
+                        chosen = os.path.join(date_p, file)
+                        break
+                if chosen is None:
+                    for file in sorted(os.listdir(date_p)):
+                        if file.endswith(".dim"):
+                            chosen = os.path.join(date_p, file)
+                            break
+                if chosen:
+                    candidates.append((date_d, chosen))
+    return candidates
+
+
+def _path_has_orbit_segment(path, direction):
+    """True if path contains ASCENDING or DESCENDING as a folder segment."""
+    parts = os.path.normpath(path).replace("\\", "/").upper().split("/")
+    return (direction or "").upper() in parts
+
+
+def _norm_dim_path(p):
+    try:
+        return os.path.normpath(os.path.abspath(p)).replace("\\", "/").lower()
+    except Exception:
+        return os.path.normpath(p).replace("\\", "/").lower()
+
+
+def _is_slave_dim_path(candidate_path, master_path):
+    """Slave stack products are any .dim that is not the configured master file (no *_M.dim rule)."""
+    if not master_path:
+        return True
+    return _norm_dim_path(candidate_path) != _norm_dim_path(master_path)
+
+
+def _collect_imagery_slaves_walk(imagery_root, base_proj, direction, master_dim):
+    """Full-tree walk: collect *.dim under the given orbit; skip the master file path only."""
+    proj_img_dir = os.path.join(imagery_root, base_proj)
+    if not os.path.exists(proj_img_dir):
+        return []
+    master_norm = _norm_dim_path(master_dim)
+    out = []
+    for dirpath, _, filenames in os.walk(proj_img_dir):
+        if not _path_has_orbit_segment(dirpath, direction):
+            continue
+        for fn in filenames:
+            if not fn.endswith(".dim"):
+                continue
+            full = os.path.join(dirpath, fn)
+            if _norm_dim_path(full) == master_norm:
+                continue
+            out.append(full)
+    return sorted(set(out))
+
+
 class CoregIFG:
     ######################################################################################
     ## TOPSAR Coregistration and Interferogram formation ##
@@ -319,68 +441,211 @@ class CoregIFG:
         has_asc = os.path.exists(slaves_asc_folder) and any(os.listdir(slaves_asc_folder))
 
         # If slaves_folder is empty, check imagery root_folder for available dates
+        # Scan both DESCENDING and ASCENDING in imagery_root to correctly detect dual-mode.
         imagery_root = self.config.get('imagery', {}).get('root_folder', '').strip()
-        if not has_desc and not has_asc and imagery_root:
-            direction_from_config = self.config.get('search_parameters', {}).get('direction', 'DESCENDING').upper()
-            has_desc = direction_from_config == 'DESCENDING'
-            has_asc = direction_from_config == 'ASCENDING'
+        if (not has_desc or not has_asc) and imagery_root:
+            base_proj = (self.project_name.rsplit('_', 1)[0]
+                         if self.project_name.endswith(('_DESC', '_ASC'))
+                         else self.project_name)
+            proj_img_dir = os.path.join(imagery_root, base_proj)
+            if os.path.exists(proj_img_dir):
+                for year_d in os.listdir(proj_img_dir):
+                    year_p = os.path.join(proj_img_dir, year_d)
+                    if not os.path.isdir(year_p) or not year_d.isdigit():
+                        continue
+                    for _dir, _flag in [('DESCENDING', 'has_desc'), ('ASCENDING', 'has_asc')]:
+                        dir_p = os.path.join(year_p, _dir)
+                        if not os.path.exists(dir_p):
+                            continue
+                        # Walk one level deeper (may have frame sub-folder)
+                        for entry in os.listdir(dir_p):
+                            entry_p = os.path.join(dir_p, entry)
+                            if os.path.isdir(entry_p):
+                                sub_entries = os.listdir(entry_p)
+                                if any(len(e) == 8 and e.isdigit()
+                                       for e in sub_entries):
+                                    if _flag == 'has_desc':
+                                        has_desc = True
+                                    else:
+                                        has_asc = True
+                                elif len(entry) == 8 and entry.isdigit():
+                                    # date folder directly under direction
+                                    if _flag == 'has_desc':
+                                        has_desc = True
+                                    else:
+                                        has_asc = True
 
         _in_json = os.path.join(project_path, "in.json")
         _in_cfg = json.load(open(_in_json)) if os.path.exists(_in_json) else {}
-        _in_direction = _in_cfg.get("search", {}).get("direction") or _in_cfg.get("DIRECTION") or None
+        _search = _in_cfg.get("search", {}) if isinstance(_in_cfg, dict) else {}
+        _raw_dir = _search.get("direction") if _search else None
+        if _raw_dir is None:
+            _raw_dir = _in_cfg.get("DIRECTION")
+        if isinstance(_raw_dir, str):
+            _in_direction = _raw_dir.strip() or None
+        else:
+            _in_direction = _raw_dir if _raw_dir else None
+        _force_single = bool(
+            _search.get("force_single_direction") or _in_cfg.get("FORCE_SINGLE_DIRECTION")
+        )
 
-        if has_desc and has_asc and not _in_direction:
-            # Dual direction mode: process both directions separately
-            print("-> Dual direction mode detected. Processing DESCENDING and ASCENDING separately...")
-            self._process_direction("DESCENDING", slaves_desc_folder)
-            self._process_direction("ASCENDING", slaves_asc_folder)
-        elif has_desc and has_asc and _in_direction:
-            # Override to single direction from in.json
-            print(f"-> Single direction from in.json: {_in_direction}")
+        if has_desc and has_asc and _force_single and _in_direction:
+            # Explicit single-direction coreg: both slave trees exist but user only wants one orbit.
+            print(f"-> Single direction (force_single_direction): {_in_direction}")
             slaves_folder = slaves_desc_folder if _in_direction.upper() == "DESCENDING" else slaves_asc_folder
             self._process_direction(_in_direction, slaves_folder)
+        elif has_desc and has_asc:
+            if _force_single and not _in_direction:
+                print(
+                    "-> Warning: force_single_direction is set but search.direction is empty; "
+                    "running dual-orbit coreg (DESCENDING + ASCENDING)."
+                )
+            # Dual direction: both slave trees exist — ignore search.direction unless force_single.
+            coreg_base = self.config["project_definition"]["coreg_folder"]
+            coreg_desc_out = os.path.join(coreg_base, "DESCENDING")
+            coreg_asc_out = os.path.join(coreg_base, "ASCENDING")
+            desc_processed = (os.path.exists(coreg_desc_out)
+                              and any(f.endswith('.dim') for f in os.listdir(coreg_desc_out)))
+            asc_processed = (os.path.exists(coreg_asc_out)
+                             and any(f.endswith('.dim') for f in os.listdir(coreg_asc_out)))
+
+            if desc_processed and not asc_processed:
+                print("-> Dual-mode additive: DESCENDING already processed. Running ASCENDING only.")
+                self._process_direction("ASCENDING", slaves_asc_folder, additive=True)
+            elif asc_processed and not desc_processed:
+                print("-> Dual-mode additive: ASCENDING already processed. Running DESCENDING only.")
+                self._process_direction("DESCENDING", slaves_desc_folder, additive=True)
+            else:
+                additive = desc_processed or asc_processed
+                print("-> Dual direction mode detected. Processing DESCENDING and ASCENDING separately...")
+                self._process_direction("DESCENDING", slaves_desc_folder, additive=additive)
+                self._process_direction("ASCENDING", slaves_asc_folder, additive=additive)
         else:
             # Single direction mode: process current slaves_folder
             direction = "DESCENDING" if has_desc else "ASCENDING" if has_asc else "DESCENDING"
             slaves_folder = slaves_desc_folder if has_desc else slaves_asc_folder if has_asc else self.config["project_definition"]["slaves_folder"]
             self._process_direction(direction, slaves_folder)
     
-    def _process_direction(self, direction, slaves_folder):
-        """Process coregistration and interferogram formation for a specific direction."""
-        print(f"\n-> Processing {direction} direction...")
-        
-        # Always use direction-specific output folders
+    def _process_direction(self, direction, slaves_folder, additive=False):
+        """Process coregistration and interferogram formation for a specific direction.
+
+        additive=True: skip re-validation of already-processed pairs (no check_overlapping /
+        check_coregistration). Only new pairs (no existing coreg .dim) are processed by SNAP.
+        """
+        print(f"\n-> Processing {direction} direction..." + (" [additive mode]" if additive else ""))
+
+        # For dual-mode base projects, load direction-specific sub-project config so that
+        # master path, frame, and subswath are correct for each direction.
+        dir_config = self.config
+        if not self.project_name.endswith(('_DESC', '_ASC')):
+            suffix = '_DESC' if direction == 'DESCENDING' else '_ASC'
+            sub_project_name = f"{self.project_name}{suffix}"
+            try:
+                dir_config = self.config_parser.get_project_config(sub_project_name)
+            except Exception:
+                pass  # Fall back to base config if sub-project config unavailable
+
+        # Always use direction-specific output folders (from base config paths)
         coreg_folder = os.path.join(self.config["project_definition"]["coreg_folder"], direction)
         ifg_folder = os.path.join(self.config["project_definition"]["ifg_folder"], direction)
-        
+
         # Get master folder for this direction
         data_folder = self.config["project_definition"]["data_folder"]
         master_folder = os.path.join(data_folder, "master", direction)
-        if not os.path.exists(master_folder):
-            master_folder = os.path.join(data_folder, "master", "DESCENDING")  # Fallback
-        
+
+        # Compute imagery_root, base_proj, and frame once — used for both master and slave searches.
+        # Use dir_config (direction-specific) for frame — DESC and ASC may differ.
+        # imagery.root_folder may only be set in the base config, so fall back to self.config.
+        imagery_root = (dir_config.get('imagery', {}).get('root_folder', '').strip()
+                        or self.config.get('imagery', {}).get('root_folder', '').strip())
+        base_proj = (self.project_name.rsplit('_', 1)[0]
+                     if self.project_name.endswith(('_DESC', '_ASC'))
+                     else self.project_name)
+        frame_raw = (
+            dir_config.get('search_parameters', {}).get('frame')
+            or self.config.get('search_parameters', {}).get('frame')
+        )
+        _in_json_path = os.path.join(project_path, "in.json")
+        if frame_raw is None and os.path.exists(_in_json_path):
+            try:
+                _inj = json.load(open(_in_json_path))
+                frame_raw = _inj.get("search", {}).get("frame") or _inj.get("FRAME")
+            except Exception:
+                pass
+        frame_int = _resolve_frame_for_direction(frame_raw, direction)
+
         # Find master .dim file
-        # First: check config's project_definition.master (set by master_sel, may point to root_folder)
+        # 1st: check direction-specific config's master path (set by master_sel)
         master_dim = None
-        cfg_master = self.config.get("project_definition", {}).get("master", "")
+        cfg_master = dir_config.get("project_definition", {}).get("master", "")
         if cfg_master and os.path.isfile(cfg_master) and cfg_master.endswith('.dim'):
             master_dim = cfg_master
         else:
-            # Fallback: scan local master_folder for _M.dim
-            for folder in os.listdir(master_folder):
-                folder_path = os.path.join(master_folder, folder)
-                if os.path.isdir(folder_path):
-                    for file in os.listdir(folder_path):
-                        if file.endswith('_M.dim'):
-                            master_dim = os.path.join(folder_path, file)
+            # 2nd fallback: scan local master_folder — prefer legacy *_M.dim, else any .dim
+            if os.path.exists(master_folder):
+                for folder in os.listdir(master_folder):
+                    folder_path = os.path.join(master_folder, folder)
+                    if os.path.isdir(folder_path):
+                        dim_files = [f for f in os.listdir(folder_path) if f.endswith(".dim")]
+                        pick = None
+                        m_legacy = [f for f in dim_files if f.endswith("_M.dim")]
+                        if m_legacy:
+                            pick = sorted(m_legacy)[0]
+                        elif dim_files:
+                            pick = sorted(dim_files)[0]
+                        if pick:
+                            master_dim = os.path.join(folder_path, pick)
                             break
-                    if master_dim:
-                        break
+
+            # 3rd fallback: scan imagery_root for this direction/frame (frame list [D,A] resolved per orbit)
+            if not master_dim and imagery_root:
+                master_date_hint = _extract_yyyymmdd_from_path(cfg_master)
+                candidate_masters = []
+                if master_date_hint:
+                    candidate_masters = _collect_imagery_master_dims(
+                        imagery_root, base_proj, direction, frame_int, prefer_date=master_date_hint
+                    )
+                if not candidate_masters:
+                    candidate_masters = _collect_imagery_master_dims(
+                        imagery_root, base_proj, direction, frame_int, prefer_date=None
+                    )
+                if candidate_masters:
+                    master_dim = candidate_masters[len(candidate_masters) // 2][1]
+                    print(f"-> Found master in imagery_root: {master_dim}")
+
+            # 4th fallback: dual additive — ASC may have no master in config yet; use DESC sub-project + imagery
+            if (
+                not master_dim
+                and imagery_root
+                and direction == "ASCENDING"
+                and not self.project_name.endswith("_DESC")
+            ):
+                desc_name = f"{base_proj}_DESC"
+                try:
+                    desc_cfg = self.config_parser.get_project_config(desc_name)
+                    dm = desc_cfg.get("project_definition", {}).get("master", "")
+                    sibling_date = _extract_yyyymmdd_from_path(dm)
+                    cand = []
+                    if sibling_date:
+                        cand = _collect_imagery_master_dims(
+                            imagery_root, base_proj, direction, frame_int, prefer_date=sibling_date
+                        )
+                    if not cand:
+                        cand = _collect_imagery_master_dims(
+                            imagery_root, base_proj, direction, frame_int, prefer_date=None
+                        )
+                    if cand:
+                        master_dim = cand[len(cand) // 2][1]
+                        print(
+                            f"-> Found ASC master using sibling project {desc_name} + imagery_root: {master_dim}"
+                        )
+                except Exception:
+                    pass
 
         if not master_dim:
-            print(f"-> Warning: No master .dim file found in {master_folder} or config")
+            print(f"-> Warning: No master .dim file found in {master_folder} or imagery_root or config")
             return
-        
+
         k = 0
         sorted_slavesplittedfolder = []
         # Collect slave .dim files from slaves_folder
@@ -389,15 +654,16 @@ class CoregIFG:
                 folder_path = os.path.join(slaves_folder, folder)
                 if os.path.isdir(folder_path):
                     for file in os.listdir(folder_path):
-                        if file.endswith('.dim') and not file.endswith('_M.dim'):
-                            sorted_slavesplittedfolder.append(os.path.join(folder_path, file))
-        # If slaves_folder is empty, look for .dim files in root_folder
-        imagery_root = self.config.get('imagery', {}).get('root_folder', '').strip()
+                        if not file.endswith(".dim"):
+                            continue
+                        fullp = os.path.join(folder_path, file)
+                        if _is_slave_dim_path(fullp, master_dim):
+                            sorted_slavesplittedfolder.append(fullp)
+                elif folder.endswith(".dim"):
+                    if _is_slave_dim_path(folder_path, master_dim):
+                        sorted_slavesplittedfolder.append(folder_path)
+        # If slaves_folder is empty, look for .dim files in imagery_root
         if not sorted_slavesplittedfolder and imagery_root:
-            project_name = self.config.get('project_name', self.project_name)
-            base_proj = (project_name.rsplit('_', 1)[0]
-                         if project_name.endswith(('_DESC', '_ASC')) else project_name)
-            frame = self.config.get('search_parameters', {}).get('frame')
             proj_img_dir = os.path.join(imagery_root, base_proj)
             if os.path.exists(proj_img_dir):
                 for year_d in sorted(os.listdir(proj_img_dir)):
@@ -407,8 +673,7 @@ class CoregIFG:
                     dir_p = os.path.join(year_p, direction)
                     if not os.path.exists(dir_p):
                         continue
-                    scan_dirs = [os.path.join(dir_p, str(int(frame)))] if frame is not None else [dir_p]
-                    for sd in scan_dirs:
+                    for sd in _imagery_scan_dirs_for_orbit(dir_p, frame_int):
                         if not os.path.exists(sd):
                             continue
                         for date_d in sorted(os.listdir(sd)):
@@ -416,10 +681,29 @@ class CoregIFG:
                             if not (os.path.isdir(date_p) and len(date_d) == 8 and date_d.isdigit()):
                                 continue
                             for file in os.listdir(date_p):
-                                if file.endswith('.dim') and not file.endswith('_M.dim'):
-                                    sorted_slavesplittedfolder.append(os.path.join(date_p, file))
+                                if not file.endswith(".dim"):
+                                    continue
+                                fullp = os.path.join(date_p, file)
+                                if _is_slave_dim_path(fullp, master_dim):
+                                    sorted_slavesplittedfolder.append(fullp)
+        # Fallback: full walk under imagery (handles frame/layout mismatch vs [desc,asc] frame list)
+        if not sorted_slavesplittedfolder and imagery_root:
+            walked = _collect_imagery_slaves_walk(imagery_root, base_proj, direction, master_dim)
+            if walked:
+                sorted_slavesplittedfolder = walked
+                print(
+                    f"-> Found {len(walked)} slave stack .dim file(s) under imagery_root "
+                    f"({direction}) via full tree walk."
+                )
+
         sorted_slavesplittedfolder = sorted(sorted_slavesplittedfolder)
-        
+
+        if not sorted_slavesplittedfolder:
+            print(
+                f"-> Warning: No slave .dim files for {direction}. "
+                f"slaves_folder={slaves_folder}, imagery_root={imagery_root or '(empty)'}, frame={frame_int}."
+            )
+
         # Extract master date from master_dim path
         tailm = os.path.basename(master_dim).split('_')[0] if master_dim else "00000000"
         
@@ -453,6 +737,13 @@ class CoregIFG:
                 check_outputname = [outputname + '.dim', outputname + '.data']
 
                 if any(f in os.listdir(coreg_folder) for f in check_outputname) or any(f in os.listdir(ifg_folder) for f in check_outputname):
+                    if additive:
+                        # Additive mode: trust existing results, skip expensive re-validation.
+                        print(f"-> {outputname}: already processed. Skipping re-validation (additive mode).\n")
+                        successful_pairs += 1
+                        percent = (successful_pairs / total_pairs * 100) if total_pairs > 0 else 100
+                        print(f"PROGRESS:coreg_ifg_{direction}:{successful_pairs}/{total_pairs}:{percent:.1f}")
+                        continue
                     print(f"Slave {tail[0:8]} is coregistered and does have interferogram. Validating spatial coverage...\n")
                     done_overlap = self.check_overlapping(master_dim, os.path.join(coreg_folder, outputname+'.dim'))
                     if not done_overlap:

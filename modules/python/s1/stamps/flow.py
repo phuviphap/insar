@@ -38,6 +38,7 @@ sys.path.append(os.path.join(project_path, 'modules/triangle'))
 
 from config.parser import ConfigParser
 from modules.python.prestamps.ps_parms import Parms
+from modules.python.s1.stamps.console_log import install_stamps_console_tee
 
 
 def _flatten_in_json(cfg):
@@ -96,6 +97,290 @@ def _flatten_in_json(cfg):
     return flat
 
 
+def _unwrap_prefilter_yn(value):
+    """Normalize unwrap prefilter / parms value to StaMPS 'y' or 'n' (Goldstein path vs wavelet)."""
+    if value is None:
+        return 'n'
+    if isinstance(value, (bool, np.bool_)):
+        return 'y' if value else 'n'
+    if isinstance(value, str):
+        return 'y' if value.strip().lower() in ('y', 'yes', '1', 'true') else 'n'
+    return 'n'
+
+
+def _unwrap_parallel_bool(value):
+    """Normalize unwrap_parallel (IFG-level threading) to bool; default True."""
+    if value is None:
+        return True
+    if isinstance(value, (bool, np.bool_)):
+        return bool(value)
+    if isinstance(value, str):
+        return value.strip().lower() in ('y', 'yes', '1', 'true')
+    return True
+
+
+def _triangle_run_exe(triangle_exe: str, node_path: str, log_path: str) -> int:
+    """Run Triangle-2D with stdout/stderr to log_path (avoids shell ``>`` / cwd quirks on Windows)."""
+    triangle_cwd = os.path.join(project_path, "modules", "triangle")
+    os.makedirs(os.path.dirname(log_path), exist_ok=True)
+    node_abs = os.path.abspath(node_path)
+    with open(log_path, "wb") as logf:
+        p = subprocess.run(
+            [triangle_exe, "-e", node_abs],
+            cwd=triangle_cwd,
+            stdout=logf,
+            stderr=subprocess.STDOUT,
+        )
+    return p.returncode
+
+
+def _merge_parms_aps_json(orbit_result_dir: str, updates: dict) -> None:
+    """Merge keys into ``<orbit>/process/parms_aps.json`` (StaMPS process folder)."""
+    if not updates:
+        return
+    root = os.path.normpath(orbit_result_dir)
+    # Callers sometimes pass ``.../INSAR_*/process`` by mistake — avoid ``.../process/process/parms_aps.json``.
+    _bn = os.path.basename(root.rstrip(os.sep))
+    if _bn.lower() == "process":
+        root = os.path.dirname(root)
+    proc = os.path.join(root, "process")
+    os.makedirs(proc, exist_ok=True)
+    p = os.path.join(proc, "parms_aps.json")
+    data = {}
+    if os.path.exists(p):
+        try:
+            with open(p, "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except Exception:
+            data = {}
+    data.update(updates)
+    with open(p, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=4)
+
+
+def _tropo_method_uses_era5(tm) -> bool:
+    """True if tropo_method selects ERA5 fields in tca (see _ps_plot_tca flags 39–41)."""
+    if tm is None:
+        return False
+    s = str(tm).strip().lower()
+    # Do not match a_eh / a_ew — those are ERA-I shortcuts in _ps_plot_tca
+    return s in ("a_era5", "a_era5-h", "a_era5-w") or s.startswith("a_era5")
+
+
+def _unwrap_grid_auto_enabled(parms):
+    """
+    If True (unwrap_snaphu default): allow grid-size auto pick (IRLS vs SNAPHU) when unwrap_method
+    is not explicitly IRLS / IRLS_REFINED / SNAPHU.
+    If False (unwrap_snaphu=false in in.json): keep unwrap_method from parms (e.g. IRLS vs IRLS_REFINED).
+    """
+    v = parms.get('unwrap_snaphu', 'y')
+    if isinstance(v, str):
+        return v.strip().lower() in ('y', 'yes', '1', 'true')
+    return bool(v)
+
+
+def _subtr_tropo_yes(value):
+    """True if subtr_tropo / y-n parms value means subtract troposphere (APS) in unwrap."""
+    if value is None:
+        return False
+    if isinstance(value, (bool, np.bool_)):
+        return bool(value)
+    if isinstance(value, np.ndarray):
+        value = value.item()
+    if isinstance(value, str):
+        return value.strip().lower() in ('y', 'yes', '1', 'true')
+    return str(value).lower() in ('y', 'yes', '1', 'true')
+
+
+# Step-6 IFG checkpoint: shared filename (backed by subtr_tropo + unwrap_backend + phase_hash).
+UNWRAP_IFG_CHECKPOINT_FILE = 'uw_ifg_checkpoint.mat'
+UNWRAP_LEGACY_IRLS_CHECKPOINT_FILE = 'uw_irls_checkpoint.mat'
+UNWRAP_BACKEND_IRLS_GRID = 'IRLS_GRID'
+
+
+def _unwrap_stat_backend_key(unwrap_method):
+    return f'STAT:{str(unwrap_method).upper()}'
+
+
+def _unwrap_norm_subtr(value):
+    """StaMPS-style 'n' / 'y' for subtr_tropo."""
+    return 'y' if _subtr_tropo_yes(value) else 'n'
+
+
+def _unwrap_phase_hash(ph_arr):
+    import hashlib
+    try:
+        flat = np.asarray(ph_arr).flatten()
+        step = max(1, flat.size // 10000)
+        return hashlib.md5(flat[::step].tobytes()).hexdigest()
+    except Exception:
+        return None
+
+
+def _unwrap_ph_grid_2d(ph, n_ps, n_ifg):
+    """
+    loadmat(..., squeeze_me=True) turns (n_ps, 1) phase into (n_ps,) — restore 2D IFG axis.
+    """
+    ph = np.asarray(ph)
+    n_ps = int(n_ps)
+    n_ifg = int(n_ifg)
+    if ph.ndim == 1:
+        ph = ph.reshape(n_ps, n_ifg)
+    return ph
+
+
+def _unwrap_safe_bperp_range(bperp_arr):
+    """
+    Positive baseline span for unwrap trial scaling. A single IFG gives max-min == 0;
+    fall back to max |bperp| so ratios stay finite.
+    """
+    b = np.asarray(bperp_arr, dtype=np.float64).ravel()
+    if b.size == 0:
+        return 1.0
+    br = float(np.max(b) - np.min(b))
+    if np.isfinite(br) and br > 0:
+        return br
+    br = float(np.max(np.abs(b)))
+    if np.isfinite(br) and br > 0:
+        return br
+    return 1.0
+
+
+def _unwrap_edge_ifg_2d_dense(dph, n_ifg):
+    """
+    uw_space_time dph_noise is (n_edge, n_ifg); loadmat(squeeze_me=True) can drop the IFG
+    axis when n_ifg==1. Return dense (n_edge, n_ifg).
+    """
+    from scipy.sparse import issparse
+
+    if issparse(dph):
+        dph = dph.toarray()
+    else:
+        dph = np.asarray(dph)
+    n_ifg = int(n_ifg)
+    if dph.ndim == 1:
+        dph = dph.reshape(-1, n_ifg)
+    return dph
+
+
+def _unwrap_mat_get_str(d, key, default=None):
+    if key not in d:
+        return default
+    v = d[key]
+    if isinstance(v, np.ndarray):
+        v = np.squeeze(v)
+        if v.shape == ():
+            v = v.item()
+    return str(v) if v is not None else default
+
+
+def _unwrap_saved_subtr_from_mat(final_data):
+    """'subtr_tropo' if present; else None (legacy file)."""
+    raw = _unwrap_mat_get_str(final_data, 'subtr_tropo', None)
+    if raw is None:
+        return None
+    return _unwrap_norm_subtr(raw)
+
+
+def _unwrap_final_skip_ok(
+    final_data, n_ps, n_ifg, cur_subtr, cur_backend, phase_hash_now,
+):
+    """
+    True if uw_phaseuw.mat can be reused as a full unwrap result.
+    n→y: legacy or saved subtr 'n' while cur_subtr is 'y' → False.
+    """
+    if 'ph_uw' not in final_data:
+        return False
+    phu = final_data['ph_uw']
+    if phu.shape != (n_ps, n_ifg):
+        return False
+    if int(np.sum(np.any(phu != 0, axis=0))) != n_ifg:
+        return False
+    saved_subtr = _unwrap_saved_subtr_from_mat(final_data)
+    if saved_subtr is None:
+        if cur_subtr == 'y':
+            return False
+    else:
+        if saved_subtr != cur_subtr:
+            return False
+    saved_b = _unwrap_mat_get_str(final_data, 'unwrap_backend', None)
+    if saved_b is not None and str(saved_b) != str(cur_backend):
+        return False
+    if phase_hash_now:
+        fh = _unwrap_mat_get_str(final_data, 'phase_hash', '')
+        if fh and str(fh) != str(phase_hash_now):
+            return False
+    return True
+
+
+def _unwrap_ckpt_load_valid(
+    path,
+    n_ps,
+    n_ifg,
+    cur_subtr,
+    cur_backend,
+    phase_hash_now,
+    require_backend=False,
+):
+    """Load IFG checkpoint; return dict or None."""
+    if not os.path.exists(path):
+        return None
+    try:
+        cd = sio.loadmat(path, squeeze_me=True)
+    except Exception:
+        return None
+    need = ('ph_uw_all', 'n_ps', 'n_ifg', 'start_ifg')
+    if not all(k in cd for k in need):
+        return None
+    if int(cd['n_ps']) != n_ps or int(cd['n_ifg']) != n_ifg:
+        return None
+    ck_sub = _unwrap_mat_get_str(cd, 'subtr_tropo', None)
+    if ck_sub is not None:
+        if _unwrap_norm_subtr(ck_sub) != cur_subtr:
+            return None
+    else:
+        if cur_subtr == 'y':
+            return None
+    ck_b = _unwrap_mat_get_str(cd, 'unwrap_backend', None)
+    if require_backend and ck_b is None:
+        return None
+    if ck_b is not None and str(ck_b) != str(cur_backend):
+        return None
+    if phase_hash_now:
+        h = _unwrap_mat_get_str(cd, 'phase_hash', '')
+        if h and str(h) != str(phase_hash_now):
+            return None
+    return cd
+
+
+def _unwrap_ckpt_pack(
+    ph_uw_all,
+    n_ps,
+    n_ifg,
+    start_ifg,
+    cur_subtr,
+    cur_backend,
+    phase_hash_now,
+    rms_residuals=None,
+    msd=None,
+):
+    d = {
+        'ph_uw_all': ph_uw_all.astype(np.float32),
+        'n_ps': n_ps,
+        'n_ifg': n_ifg,
+        'start_ifg': int(start_ifg),
+        'subtr_tropo': cur_subtr,
+        'unwrap_backend': str(cur_backend),
+    }
+    if phase_hash_now:
+        d['phase_hash'] = str(phase_hash_now)
+    if rms_residuals is not None:
+        d['rms_residuals'] = rms_residuals
+    if msd is not None:
+        d['msd'] = msd
+    return d
+
+
 def _clap_strip_worker(args):
     """Top-level picklable worker: run _clap_filt_batch_cpu on one horizontal strip.
 
@@ -115,6 +400,100 @@ def _clap_strip_worker(args):
     )
     trim_end = pad_top + (row_end - row_start)
     return row_start, row_end, ph_filtered[pad_top:trim_end, :, :]
+
+
+def _ps_weed_arc_noise_smooth(
+    dph_space,
+    W_mat,
+    W_loo,
+    G_all,
+    W_sqrt_all,
+    GwTGw_all,
+    GwT_all,
+):
+    """Vectorized StaMPS arc noise smoothing (two weighted LS passes per epoch).
+
+    Uses chunked (n_edge,) processing so memory stays ~O(chunk * n_use^2). When CUDA is
+    available and a conservative memory estimate fits, chunks run on the GPU; otherwise
+    NumPy (multi-threaded BLAS) is used. No user flags — behavior is automatic.
+    """
+    n_edge, n_use = dph_space.shape
+    dph_smooth2 = (dph_space @ W_loo.T).astype(np.complex64)
+    if n_use == 0:
+        return np.zeros((n_edge, 0), dtype=np.complex64), dph_smooth2
+
+    dph_smooth = np.zeros((n_edge, n_use), dtype=np.complex64)
+    chunk = max(1, min(n_edge, int(200_000_000 // max(1, n_use * n_use * 8))))
+
+    torch_mod = None
+    use_cuda = False
+    dev = None
+    try:
+        import torch
+
+        torch_mod = torch
+        if torch.cuda.is_available():
+            dev = torch.device("cuda")
+            est_peak = chunk * n_use * n_use * 40 + (n_use ** 3) * 256
+            try:
+                free_b, _ = torch.cuda.mem_get_info()
+                use_cuda = est_peak < 0.40 * float(free_b)
+            except Exception:
+                use_cuda = n_edge * n_use < 800_000
+    except Exception:
+        pass
+
+    if use_cuda and torch_mod is not None and dev is not None:
+        G_t = torch_mod.from_numpy(G_all).to(dev)
+        GwTGw_t = torch_mod.from_numpy(GwTGw_all).to(dev)
+        GwT_t = torch_mod.from_numpy(GwT_all).to(dev)
+        Wsqrt_t = torch_mod.from_numpy(W_sqrt_all).to(dev)
+        Wm_c = torch_mod.from_numpy(W_mat).to(dev, torch_mod.complex64)
+        cuda_ok = True
+        try:
+            for e0 in range(0, n_edge, chunk):
+                e1 = min(e0 + chunk, n_edge)
+                ds = torch_mod.from_numpy(dph_space[e0:e1]).to(dev, torch_mod.complex64)
+                dmean = ds @ Wm_c.T
+                dma = torch_mod.angle(
+                    ds.unsqueeze(1) * torch_mod.conj(dmean).unsqueeze(2)
+                )
+                bw = dma.permute(1, 2, 0) * Wsqrt_t.unsqueeze(2)
+                rhs = torch_mod.einsum("uik,uke->uie", GwT_t, bw)
+                m = torch_mod.linalg.solve(GwTGw_t, rhs)
+                fit = torch_mod.einsum("uki,uie->uke", G_t, m)
+                dma2 = torch_mod.angle(
+                    torch_mod.exp(1j * (dma - fit.permute(2, 0, 1).contiguous()))
+                )
+                bw2 = dma2.permute(1, 2, 0) * Wsqrt_t.unsqueeze(2)
+                rhs2 = torch_mod.einsum("uik,uke->uie", GwT_t, bw2)
+                m2 = torch_mod.linalg.solve(GwTGw_t, rhs2)
+                sm = dmean * torch_mod.exp(1j * (m[:, 0, :] + m2[:, 0, :]).T)
+                dph_smooth[e0:e1, :] = sm.detach().cpu().numpy()
+        except RuntimeError:
+            cuda_ok = False
+            if torch_mod.cuda.is_available():
+                torch_mod.cuda.empty_cache()
+            dph_smooth.fill(0)
+        if cuda_ok:
+            return dph_smooth, dph_smooth2
+
+    for e0 in range(0, n_edge, chunk):
+        e1 = min(e0 + chunk, n_edge)
+        ds = dph_space[e0:e1]
+        dmean = ds @ W_mat.T
+        dma = np.angle(ds[:, np.newaxis, :] * np.conj(dmean)[:, :, np.newaxis])
+        bw = dma.transpose(1, 2, 0) * W_sqrt_all[:, :, np.newaxis]
+        rhs = np.einsum("uik,uke->uie", GwT_all, bw)
+        m = np.linalg.solve(GwTGw_all, rhs)
+        fit = np.einsum("uki,uie->uke", G_all, m)
+        dma2 = np.angle(np.exp(1j * (dma - np.transpose(fit, (2, 0, 1)))))
+        bw2 = dma2.transpose(1, 2, 0) * W_sqrt_all[:, :, np.newaxis]
+        rhs2 = np.einsum("uik,uke->uie", GwT_all, bw2)
+        m2 = np.linalg.solve(GwTGw_all, rhs2)
+        dph_smooth[e0:e1, :] = dmean * np.exp(1j * (m[:, 0, :] + m2[:, 0, :]).T)
+
+    return dph_smooth, dph_smooth2
 
 
 def _matlab_polyfit_polyval_deg3(x, y, x_eval):
@@ -138,7 +517,12 @@ class StaMPSStep:
         self.parms = parms
         self.config_parser = ConfigParser(os.path.join(project_path, 'config', 'config.json'))
         self.config = self.config_parser.get_project_config(self.parms.project_name)
-        self.config["processing_parameters"]["current_result"] = os.path.join(self.config["processing_parameters"]["current_result"], "process")
+        # Config must point at the orbit/result folder (…/INSAR_*), not …/process — we append process here.
+        _cr = self.config["processing_parameters"]["current_result"]
+        _cr = os.path.normpath(_cr)
+        if os.path.basename(_cr.rstrip(os.sep)).lower() == "process":
+            _cr = os.path.dirname(_cr)
+        self.config["processing_parameters"]["current_result"] = os.path.join(_cr, "process")
         self.current_result = self.config["processing_parameters"]["current_result"]
         self._load_rslcpar()
 
@@ -507,8 +891,38 @@ class StaMPSStep:
         else:
             forced_tag = np.zeros((n_ps, 1), dtype=np.uint8)
 
+        # Survey lon/lat from points.csv (forced_survey.ll from mt_extract_cands). PSLonLat fills
+        # pscands.1.ll with the geocoded radar pixel centre, which is often offset from the true CR/GPS.
+        survey_path = os.path.join(self.current_result, self.patch_dir, 'forced_survey.ll')
+        if os.path.exists(survey_path):
+            try:
+                surv = pd.read_csv(
+                    survey_path, sep=r'\s+', header=None, dtype=np.float64, engine='c'
+                ).values
+                ix = np.where(forced_tag.flatten() == 1)[0]
+                if surv.shape[0] == len(ix) and surv.shape[1] >= 2:
+                    lonlat = lonlat.copy()
+                    lonlat[ix, 0] = surv[:, 0].astype(np.float32, copy=False)
+                    lonlat[ix, 1] = surv[:, 1].astype(np.float32, copy=False)
+                    print(
+                        f"   -> Forced PS: {len(ix)} point(s) use survey lon/lat from points.csv "
+                        f"(forced_survey.ll), not PSLonLat pixel centres"
+                    )
+                elif len(ix) > 0:
+                    print(
+                        f"   -> Warning: forced_survey.ll rows ({surv.shape[0]}) != forced PS count "
+                        f"({len(ix)}); survey coordinates not applied"
+                    )
+            except Exception as _e:
+                print(f"   -> Warning: could not apply forced_survey.ll: {_e}")
+
         # ── Filter 1: lonlat NaN (boolean indexing — no array copy overhead) ──
         valid_ll = ~np.isnan(lonlat).any(axis=1)
+        # Keep forced (points.csv) candidates with valid coordinates for downstream GIS
+        if forced_tag.shape[0] == valid_ll.shape[0]:
+            valid_ll = valid_ll | (
+                (forced_tag.flatten() == 1) & np.isfinite(lonlat).all(axis=1)
+            )
         if not valid_ll.all():
             lonlat     = lonlat[valid_ll]
             ij         = ij[valid_ll]
@@ -538,11 +952,11 @@ class StaMPSStep:
             xy = xynew
             print(f"   -> Rotating by {theta * 180 / np.pi:.2f} degrees")
 
-        xy = np.array(xy, dtype=np.float32)
         sort_ix = np.lexsort((xy[:, 0], xy[:, 1]))
         xy = xy[sort_ix]
         xy = np.column_stack([np.arange(n_ps), xy])
         xy[:, 1:3] = np.round(xy[:, 1:] * 1000) / 1000
+        xy = xy.astype(np.float32)
 
         # ── Apply sort to ALL arrays at once (single indexing per array) ──────
         ph         = ph[sort_ix]
@@ -554,6 +968,8 @@ class StaMPSStep:
 
         # ── Filter 2: combined (ph NaN + lon==0) in a single boolean pass ─────
         valid_final = ~np.isnan(ph).any(axis=1) & (lonlat[:, 0] != 0)
+        if forced_tag.shape[0] == valid_final.shape[0]:
+            valid_final = valid_final | (forced_tag.flatten() == 1)
         if not valid_final.all():
             ph         = ph[valid_final]
             lonlat     = lonlat[valid_final]
@@ -613,10 +1029,57 @@ class StaMPSStep:
         if os.path.exists(hgtname):
             hgt = np.fromfile(hgtname, dtype='>f4').reshape(-1, 1)
             hgt = hgt[valid_ll][sort_ix][valid_final]
+            if self.parms.get('dem_vertical_datum', 'orthometric') == 'ellipsoidal':
+                print("   -> Applying geoid correction (ellipsoidal → orthometric)...")
+                hgt = self._apply_geoid_correction(hgt, lonlat)
             sio.savemat(os.path.join(self.current_result, self.patch_dir, f'step1/hgt{self.psver}.mat'), {'hgt': hgt})
 
+    def _apply_geoid_correction(self, hgt, lonlat):
+        """Convert ellipsoidal heights to orthometric heights via pyproj vertical CRS.
+
+        Args:
+            hgt: (n_ps, 1) float32 array of ellipsoidal heights in metres
+            lonlat: (n_ps, 2) float32 array of [longitude, latitude]
+        Returns:
+            (n_ps, 1) float32 array of orthometric heights in metres
+        """
+        try:
+            from pyproj import Transformer
+        except ImportError:
+            print("   -> Warning: pyproj not available, skipping geoid correction")
+            return hgt
+
+        model = self.parms.get('geoid_model', 'EGM2008')
+        crs_out = "EPSG:4326+3855" if model == 'EGM2008' else "EPSG:4326+5773"
+
+        def _make_transformer():
+            return Transformer.from_crs("EPSG:4979", crs_out, always_xy=True)
+
+        try:
+            transformer = _make_transformer()
+        except Exception:
+            try:
+                import pyproj
+                pyproj.network.set_network_enabled(True)
+                transformer = _make_transformer()
+            except Exception as e:
+                print(f"   -> Warning: Geoid correction failed ({e}), keeping original heights")
+                return hgt
+
+        lon = lonlat[:, 0].astype(np.float64)
+        lat = lonlat[:, 1].astype(np.float64)
+        h_ell = hgt.ravel().astype(np.float64)
+        try:
+            _, _, h_ortho = transformer.transform(lon, lat, h_ell)
+            print(f"   -> Geoid correction applied ({model}): "
+                  f"mean undulation N = {float(np.mean(h_ell - h_ortho)):.2f} m")
+            return h_ortho.astype(np.float32).reshape(-1, 1)
+        except Exception as e:
+            print(f"   -> Warning: Geoid correction transform failed ({e}), keeping original heights")
+            return hgt
+
     ########## Estimate PS coherence, phase, and range error ##########
-    
+
     def _ps_topofit(self, cpxphase, bperp, n_trial_wraps, plotflag=False, asym=None):
         """Find best-fitting range error
         Args:
@@ -1195,7 +1658,7 @@ class StaMPSStep:
             n_win:        window size
             alpha, beta:  CLAP parameters
             low_pass:     (n_win, n_win) float32 low-pass filter
-            gauss_kern_2d:(n_win, n_win) float32 circular Gaussian kernel
+            gauss_kern_2d:(7, 7) float32 Gaussian kernel matching MATLAB gausswin(7)*gausswin(7)'
             device:       torch.device
             osf_r:        oversampling radius (pixels to zero around center)
             mini_batch:   pixels per GPU mini-batch (None = auto from free VRAM)
@@ -1233,10 +1696,17 @@ class StaMPSStep:
 
         # Pre-compute constant GPU tensors
         low_pass_t = torch.from_numpy(low_pass.astype(np.float32)).to(device)
-        gk_rfft    = torch.fft.rfft2(
-            torch.from_numpy(gauss_kern_2d.astype(np.float32)).to(device))
-        gk_rfft_b  = gk_rfft[None, None]           # (1, 1, nw, nw//2+1)
-        lp_b       = low_pass_t[None, None]         # (1, 1, nw, nw)
+        lp_b       = low_pass_t[None, None]          # (1, 1, nw, nw)
+
+        # FFT-based linear convolution (same approach as CPU path) — avoids conv2d/fftshift edge cases.
+        # Full conv output = n_win + kh - 1; 'same' crop starts at kh//2.
+        kh_g      = gauss_kern_2d.shape[0]           # 7
+        nw_full_g = n_win + kh_g - 1                 # e.g. 38
+        crop_s_g  = kh_g // 2                        # 3
+        B_full_g  = np.zeros((nw_full_g, nw_full_g), dtype=np.float32)
+        B_full_g[:kh_g, :kh_g] = gauss_kern_2d
+        gk_full_rfft_t = torch.fft.rfft2(
+            torch.from_numpy(B_full_g).to(device))[None, None]  # (1,1,nw_full,nw_full//2+1)
 
         # GPU index offsets (used in primary path)
         row_off_t  = torch.arange(n_win, device=device, dtype=torch.long)
@@ -1257,7 +1727,7 @@ class StaMPSStep:
             jb_ = j_mins[bs:be].astype(np.int64)
             ri_ = ib_[:, None, None] + row_off_np[None, :, None]
             ci_ = jb_[:, None, None] + col_off_np[None, None, :]
-            w_  = ph_pad_np[ri_, ci_, :]                          # (nb, nw, nw, n_ifg)
+            w_  = np.nan_to_num(ph_pad_np[ri_, ci_, :], nan=0.0)  # MATLAB: ph(isnan(ph))=0
             bs_ = (ps_ij_all[bs:be, 0] - ib_).clip(0, n_win - 1).astype(np.int32)
             bsj_= (ps_ij_all[bs:be, 1] - jb_).clip(0, n_win - 1).astype(np.int32)
             idx_ = np.arange(nb_)
@@ -1273,8 +1743,17 @@ class StaMPSStep:
         def _gpu_compute(wins_t, nb):
             fft_t   = torch.fft.fft2(wins_t)                        # (nb*n_ifg, nw, nw)
             H       = torch.abs(fft_t).reshape(nb, n_ifg, n_win, n_win)
-            H       = torch.fft.irfft2(torch.fft.rfft2(H) * gk_rfft_b, s=(n_win, n_win))
-            H       = torch.clamp(H, min=0.0)
+            # MATLAB: H = ifftshift(filter2(B, fftshift(H))) — linear conv via FFT with zero-padding
+            # Same approach as CPU path: fftshift H, zero-pad, rfft2 multiply, crop, ifftshift.
+            H_shifted = torch.fft.fftshift(H, dim=(-2, -1))
+            H_pad = torch.zeros(nb, n_ifg, nw_full_g, nw_full_g, device=device)
+            H_pad[:, :, :n_win, :n_win] = H_shifted
+            H_conv = torch.fft.irfft2(
+                torch.fft.rfft2(H_pad) * gk_full_rfft_t, s=(nw_full_g, nw_full_g))
+            H = torch.fft.ifftshift(
+                H_conv[:, :, crop_s_g:crop_s_g + n_win, crop_s_g:crop_s_g + n_win].contiguous(),
+                dim=(-2, -1))
+            H = torch.clamp(H, min=0.0)   # guard float32 rounding negatives → NaN on H**alpha
             # Median over spatial dims per (batch, ifg) — matches clap_filt_patch.m (median(H(:)))
             H_flat  = H.reshape(nb, n_ifg, -1)
             medianH = torch.median(H_flat, dim=-1, keepdim=False).values[..., None, None]
@@ -1317,6 +1796,7 @@ class StaMPSStep:
                                (bsi_t + di).clamp(0, n_win - 1),
                                (bsj_t + dj).clamp(0, n_win - 1), :] = 0
 
+                wins_t = wins_t.nan_to_num(0.0)   # MATLAB: ph(isnan(ph))=0 in clap_filt_patch
                 wins_t = wins_t.permute(0, 3, 1, 2).contiguous().reshape(nb * n_ifg, n_win, n_win)
                 ph_filt = _gpu_compute(wins_t, nb)
 
@@ -1380,7 +1860,7 @@ class StaMPSStep:
             n_win:         window size
             alpha, beta:   CLAP parameters
             low_pass:      (n_win, n_win) float32 low-pass filter
-            gauss_kern_2d: (n_win, n_win) float32 circular Gaussian kernel
+            gauss_kern_2d: (7, 7) float32 Gaussian kernel matching MATLAB gausswin(7)*gausswin(7)'
             osf_r:         oversampling radius (pixels to zero around centre)
             mini_batch:    pixels per batch
         Returns:
@@ -1394,9 +1874,16 @@ class StaMPSStep:
 
         ph_out = np.zeros((n_ps, n_ifg), dtype=np.complex64)
 
-        gk_rfft = srfft2(gauss_kern_2d, workers=-1)
-        lp_b    = np.asarray(low_pass, dtype=np.float32)[None, None, :, :]   # (1,1,nw,nw)
-        gk_b    = gk_rfft[None, None, :, :]                                   # (1,1,nw,nw//2+1)
+        lp_b = np.asarray(low_pass, dtype=np.float32)[None, None, :, :]   # (1,1,nw,nw)
+
+        # FFT-based linear convolution matching MATLAB filter2(B, fftshift(H)) with zero-padding.
+        # Full conv output size = n_win + kh - 1; 'same' crop starts at kh//2.
+        kh      = gauss_kern_2d.shape[0]        # 7
+        nw_full = n_win + kh - 1                # e.g. 38 for n_win=32
+        crop_s  = kh // 2                       # 3
+        B_full  = np.zeros((nw_full, nw_full), dtype=np.float32)
+        B_full[:kh, :kh] = gauss_kern_2d        # kernel at top-left for FFT conv
+        gk_full_rfft = srfft2(B_full, workers=-1)[None, None, :, :]  # (1,1,nw_full,nw_full//2+1)
 
         ph_pad  = np.pad(ph_grid, ((0, n_win), (0, n_win), (0, 0)), mode='constant')
 
@@ -1411,7 +1898,7 @@ class StaMPSStep:
             jb_ = j_mins[bs:be].astype(np.int64)
             ri_ = ib_[:, None, None] + row_off[None, :, None]
             ci_ = jb_[:, None, None] + col_off[None, None, :]
-            w_  = ph_pad[ri_, ci_, :]                              # (nb, nw, nw, n_ifg)
+            w_  = np.nan_to_num(ph_pad[ri_, ci_, :], nan=0.0)     # MATLAB: ph(isnan(ph))=0
             bs_ = (ps_ij_all[bs:be, 0] - ib_).clip(0, n_win - 1).astype(np.int32)
             bj_ = (ps_ij_all[bs:be, 1] - jb_).clip(0, n_win - 1).astype(np.int32)
             idx_ = np.arange(nb_)
@@ -1442,9 +1929,18 @@ class StaMPSStep:
                 fft_b  = sfft2(wins_r, workers=-1)                  # (nb*n_ifg, nw, nw)
 
                 H = np.abs(fft_b).reshape(nb, n_ifg, n_win, n_win).astype(np.float32)
-                H = sirfft2(srfft2(H, axes=(-2,-1), workers=-1) * gk_b,
-                            s=(n_win, n_win), axes=(-2,-1), workers=-1)
-                np.maximum(H, 0.0, out=H)
+                # MATLAB: H = ifftshift(filter2(B, fftshift(H)))
+                # Linear convolution via FFT with zero-padding — fast (multi-threaded)
+                # and accurate (matches MATLAB filter2, no circular wrap-around).
+                H_shifted = np.fft.fftshift(H, axes=(-2, -1))
+                H_pad = np.zeros((nb, n_ifg, nw_full, nw_full), dtype=np.float32)
+                H_pad[:, :, :n_win, :n_win] = H_shifted
+                H_conv = sirfft2(srfft2(H_pad, axes=(-2, -1), workers=-1) * gk_full_rfft,
+                                  s=(nw_full, nw_full), axes=(-2, -1), workers=-1)
+                H = np.fft.ifftshift(
+                    H_conv[:, :, crop_s:crop_s + n_win, crop_s:crop_s + n_win],
+                    axes=(-2, -1))
+                np.maximum(H, 0.0, out=H)   # guard float32 rounding negatives → NaN on H**alpha
 
                 # Median over spatial dims per (batch, ifg) — matches clap_filt_patch.m (median(H(:)))
                 medianH = np.median(H.reshape(nb, n_ifg, -1), axis=-1, keepdims=True)[
@@ -2239,15 +2735,10 @@ class StaMPSStep:
                     j_maxs = np.minimum(j_mins + self.n_win - 1, self.n_j - 1)
                     j_mins = np.maximum(j_mins - np.maximum(j_maxs - (self.n_j - 1), 0), 0)
 
-                    # Pre-compute 2D Gaussian kernel
+                    # Pre-compute 2D Gaussian kernel — plain 7x7 outer product matching
+                    # MATLAB gausswin(7)*gausswin(7)' used in clap_filt_patch.m
                     gausswin_7 = windows.gaussian(7, std=1.2)
-                    _g7 = (gausswin_7 / gausswin_7.sum()).astype(np.float32)
-                    _r7 = len(gausswin_7) // 2
-                    _gauss_kern_2d = np.zeros((self.n_win, self.n_win), dtype=np.float32)
-                    _gauss_kern_2d[:_r7+1, :_r7+1] = np.outer(_g7[_r7:], _g7[_r7:])
-                    _gauss_kern_2d[:_r7+1, -_r7:]  = np.outer(_g7[_r7:], _g7[:_r7])
-                    _gauss_kern_2d[-_r7:,  :_r7+1] = np.outer(_g7[:_r7], _g7[_r7:])
-                    _gauss_kern_2d[-_r7:,  -_r7:]  = np.outer(_g7[:_r7], _g7[:_r7])
+                    _gauss_kern_2d = np.outer(gausswin_7, gausswin_7).astype(np.float32)
 
                     _ph_grid = pm['ph_grid']
                     _nw      = self.n_win
@@ -2537,8 +3028,8 @@ class StaMPSStep:
         day = ps['day'][0]
         bperp = ps['bperp'][0]
 
-        keep_ix = sl['keep_ix'].astype(bool)
         if 'keep_ix' in sl:
+            keep_ix = sl['keep_ix'].astype(bool)
             ix2 = sl['ix'][0][keep_ix.flatten()]
             K_ps2 = sl['K_ps2'][:, 0][keep_ix.flatten()]
             C_ps2 = sl['C_ps2'][:, 0][keep_ix.flatten()]
@@ -2617,6 +3108,12 @@ class StaMPSStep:
 
         if n_ps < 4:
             print(f"      -> Warning: Only {n_ps} PS. Skipping weeding (need at least 4 points for triangulation).")
+            _nf = int(np.sum(forced_tag2.flatten() == 1))
+            if _nf > 0:
+                print(
+                    f"      [DEBUG] step4 forced_tag: {_nf}/{_nf} survived (weeding skipped, n_ps={n_ps}; "
+                    f"patch {self.patch_dir})"
+                )
             # Save minimal ps_weed.mat to allow Step 5+ to run
             save_dict = {
                 'ph_patch2': ph_patch2, 'ph_res2': ph_res2, 'coh_ps2': coh_ps2,
@@ -2656,9 +3153,9 @@ class StaMPSStep:
                         neigh_ps[ps_i] = []
                         i2 += 1
                     
-                    same_ps = np.unique(same_ps)
+                    same_ps = np.sort(np.unique(same_ps))
                     # Protect forced points: if any in group is forced, prioritize it
-                    forced_in_group = forced_tag2[same_ps] == 1
+                    forced_in_group = forced_tag2[same_ps].flatten() != 0
                     if np.any(forced_in_group):
                         # Keep the first forced point found (or keep all forced if preferred, but usually we just want to protect the CR)
                         # To be safe, let's keep all forced points in the group and only weed non-forced ones
@@ -2666,7 +3163,10 @@ class StaMPSStep:
                         # Let's mark all non-forced ones in this group for weeding
                         ix_weed[same_ps[~forced_in_group]] = False
                     else:
-                        high_coh_idx = np.argmax(coh_ps2[same_ps])
+                        # Neighbours in a blob often share nearly the same coherence; argmax alone is
+                        # order-dependent. Prefer max coh, then smallest PS index (stable, reproducible).
+                        coh_s = coh_ps2[same_ps].reshape(-1)
+                        high_coh_idx = int(np.lexsort((same_ps, -coh_s))[0])
                         low_coh_idx = np.ones(same_ps.shape[0], dtype=bool)
                         low_coh_idx[high_coh_idx] = False
                         ix_weed[same_ps[low_coh_idx]] = False
@@ -2674,39 +3174,106 @@ class StaMPSStep:
             print(f'         -> {np.sum(ix_weed)} PS kept after dropping adjacent pixels')
 
         if weed_zero_elevation == 'y' and hgt in locals():
-            sea_ix = hgt < 1e-6
-            ix_weed[sea_ix] = False
+            sea_ix = np.asarray(hgt < 1e-6).reshape(-1)
+            forced_f = (forced_tag2.flatten() != 0)
+            # Do not drop forced (points.csv) PS for zero elevation / sea mask
+            sea_drop = sea_ix & (~forced_f)
+            ix_weed_flat = ix_weed.flatten()
+            ix_weed_flat[sea_drop] = False
+            ix_weed = ix_weed_flat.reshape(-1, 1)
             print(f'      -> {np.sum(ix_weed)} PS kept after weeding zero elevation')
-        
+
+        # Forced PS must remain in the triangulation / noise set (survive step 4)
+        ix_weed = (ix_weed.flatten() | (forced_tag2.flatten() != 0)).reshape(-1, 1)
+
         xy_weed = xy2[ix_weed.flatten(), :]
-        n_ps = np.sum(ix_weed)
-        
-        # Find unique coordinates and their indices
-        ix_weed_num = np.where(ix_weed)[0]
-        _, group_labels, group_sizes_all = np.unique(
-            xy_weed[:, 1:3], axis=0, return_inverse=True, return_counts=True)
-        unique_indices = np.flatnonzero(group_sizes_all[group_labels] == 1)  # single-member groups
-        dups = np.flatnonzero(group_sizes_all[group_labels] > 1)
-
-        if dups.size > 0:
-            # Vectorized duplicate removal: sort-based groupby-argmax, no Python loop
-            # Forced PS get a +2 bonus so they are always preferred over non-forced (coh ∈ [0,1])
-            forced_local = forced_tag2[ix_weed_num] == 1
-            eff_coh = coh_ps2[ix_weed_num].astype(np.float32) + forced_local.astype(np.float32) * 2.0
-
-            # Sort by (group ASC, eff_coh DESC) → keeper is first element of each group
-            sort_order = np.lexsort((-eff_coh, group_labels))
-            ranks = np.empty(len(sort_order), dtype=np.int64)
-            ranks[sort_order] = np.arange(len(sort_order), dtype=np.int64)
-
+        # Match StaMPS ps_weed.m / TSX port: drop non-adjacent PS that share identical xy
+        # columns (geocode duplicates); keep highest coherence, unless forced (then drop non-forced only).
+        if xy_weed.shape[0] > 0:
+            ix_weed_num = np.flatnonzero(ix_weed.flatten())
+            _, group_labels = np.unique(xy_weed[:, 1:3], axis=0, return_inverse=True)
             group_sizes = np.bincount(group_labels)
-            group_starts = np.concatenate([[0], np.cumsum(group_sizes[:-1])])
-            is_keeper = ranks == group_starts[group_labels]
+            dup_group_ids = np.flatnonzero(group_sizes > 1)
+            n_removed_dup = 0
+            if dup_group_ids.size > 0:
+                coh_flat = coh_ps2.flatten()
+                forced_flat = forced_tag2.flatten()
+                for g in tqdm(dup_group_ids, desc='      -> Removing duplicate PS', unit=' grp'):
+                    in_group = np.flatnonzero(group_labels == g)
+                    glob = ix_weed_num[in_group]
+                    forced_g = forced_flat[glob] != 0
+                    if np.any(forced_g):
+                        to_drop = glob[~forced_g]
+                    else:
+                        # Same coh on duplicate xy is common; pick max coh then min PS index (stable).
+                        gsort = np.sort(glob)
+                        cg = coh_flat[gsort]
+                        best = int(gsort[np.lexsort((gsort, -cg))[0]])
+                        to_drop = glob[glob != best]
+                    if to_drop.size > 0:
+                        ix_weed[to_drop] = False
+                        n_removed_dup += int(to_drop.size)
+            if n_removed_dup > 0:
+                print(f'         -> {n_removed_dup} PS with duplicate coordinates removed')
+                xy_weed = xy2[ix_weed.flatten(), :]
 
-            removed_global = ix_weed_num[~is_keeper]
-            ix_weed[removed_global] = False
+        # Near-duplicate xy (~0.5–1 m): exact match above misses slightly different local coords with same coh.
+        # Local xy columns 1:2 are km; optional single-linkage merge within weed_proximity_m (meters).
+        weed_proximity_m = float(self.parms.get('weed_proximity_m', 0) or 0)
+        if weed_proximity_m > 0:
             xy_weed = xy2[ix_weed.flatten(), :]
-            print(f'         -> {(~is_keeper).sum()} PS with duplicate coordinates removed')
+            if xy_weed.shape[0] > 1:
+                ix_weed_num = np.flatnonzero(ix_weed.flatten())
+                pts = np.ascontiguousarray(xy_weed[:, 1:3], dtype=np.float64)
+                r_km = weed_proximity_m / 1000.0
+                tree = cKDTree(pts)
+                pairs = tree.query_pairs(r=r_km, p=2, output_type='ndarray')
+                nloc = pts.shape[0]
+                if pairs.size > 0:
+                    parent = np.arange(nloc, dtype=np.int32)
+
+                    def uf_find(x):
+                        while parent[x] != x:
+                            parent[x] = parent[parent[x]]
+                            x = parent[x]
+                        return int(x)
+
+                    def uf_union(a, b):
+                        ra, rb = uf_find(a), uf_find(b)
+                        if ra != rb:
+                            parent[ra] = rb
+
+                    for a, b in pairs:
+                        uf_union(int(a), int(b))
+                    root = np.array([uf_find(i) for i in range(nloc)], dtype=np.int32)
+                    buckets = {}
+                    for i in range(nloc):
+                        r = int(root[i])
+                        buckets.setdefault(r, []).append(i)
+                    coh_flat = coh_ps2.flatten()
+                    forced_flat = forced_tag2.flatten()
+                    n_removed_prox = 0
+                    for members in buckets.values():
+                        if len(members) < 2:
+                            continue
+                        locs = np.array(members, dtype=np.int64)
+                        glob = ix_weed_num[locs]
+                        forced_g = forced_flat[glob] != 0
+                        if np.any(forced_g):
+                            to_drop = glob[~forced_g]
+                        else:
+                            gsort = np.sort(glob)
+                            cg = coh_flat[gsort]
+                            best = int(gsort[np.lexsort((gsort, -cg))[0]])
+                            to_drop = glob[glob != best]
+                        if to_drop.size > 0:
+                            ix_weed[to_drop] = False
+                            n_removed_prox += int(to_drop.size)
+                    if n_removed_prox > 0:
+                        print(
+                            f'         -> {n_removed_prox} PS removed (proximity ≤ {weed_proximity_m:g} m, local xy)'
+                        )
+                    xy_weed = xy2[ix_weed.flatten(), :]
 
         n_ps = len(xy_weed)
         ix_weed2 = np.ones((n_ps, 1), dtype=bool)
@@ -2729,8 +3296,7 @@ class StaMPSStep:
                         fid.write(f"{i} {xy_weed[i, 1]:.7f} {xy_weed[i, 2]:.7f}\n")
                 # Call triangle; save log in triangle_weed.log (match ps_weed.m logic)
                 triangle_log = os.path.join(base_dir, self.patch_dir, 'step4', 'triangle_weed.log')
-                os.chdir(os.path.join(project_path, "modules", "triangle"))
-                ret = os.system(f"{self.triangle_path} -e {nodename} > {triangle_log}")
+                ret = _triangle_run_exe(self.triangle_path, nodename, triangle_log)
                 if ret != 0:
                     raise RuntimeError("triangle command failed")
                 os.chdir(self.config["processing_parameters"]["current_result"])
@@ -2751,17 +3317,12 @@ class StaMPSStep:
                 n_edge = edgs.shape[0]
                 if n_edge != N:
                     raise RuntimeError('missing lines in psweed.2.edge')
-            except:
-                pass
-                # Assume xy_weed is a NumPy array of shape (n_points, 3)
-                # xy_weed is a (n, 3) numpy array; use columns 1 and 2 like MATLAB
-                points = xy_weed[:, 1:3]  # corresponds to xy_weed(:,2:3) in MATLAB
-
-                # Perform Delaunay triangulation using scipy (triangle package doesn't directly expose delaunay)
+            except Exception as _tri_e:
+                print(f"      -> triangle edge read failed ({_tri_e}); using scipy Delaunay for weeding graph")
+                # xy_weed is (n, 3); columns 1:2 match MATLAB xy(:,2:3)
+                points = xy_weed[:, 1:3]
                 delaunay = Delaunay(points)
-                triangles = delaunay.simplices  # shape (n_tri, 3), indices of triangle vertices
-
-                # Now extract edges from triangles
+                triangles = delaunay.simplices
                 edges = set()
                 for tri in triangles:
                     edges.update([
@@ -2769,8 +3330,7 @@ class StaMPSStep:
                         tuple(sorted((tri[1], tri[2]))),
                         tuple(sorted((tri[2], tri[0])))
                     ])
-
-                edgs = np.array(list(edges))  # convert set to numpy array
+                edgs = np.array(list(edges))
 
             n_edge = edgs.shape[0]
             # Calculate phase for weeded points with proper array shapes
@@ -2793,64 +3353,34 @@ class StaMPSStep:
 
             if small_baseline_flag != 'y':
                 print("      -> Estimating noise for all arcs...")
-                dph_smooth = np.zeros((n_edge, n_use), dtype=np.complex64)
-
-                # ------------------------------------------------------------------
-                # Vectorized noise estimation — precompute all per-epoch quantities
-                # outside the Python loop to avoid redundant work each iteration.
-                # ------------------------------------------------------------------
-
                 # (n_use, n_use) Gaussian weight matrix, normalized per row
-                days_use = day[ifg_index].astype(np.float64)               # (n_use,)
-                time_diff_mat = days_use[:, None] - days_use[None, :]      # (n_use, n_use)
-                W_mat = np.exp(-(time_diff_mat**2) / (2.0 * time_win**2))  # (n_use, n_use)
+                days_use = day[ifg_index].astype(np.float64)
+                time_diff_mat = days_use[:, None] - days_use[None, :]
+                W_mat = np.exp(-(time_diff_mat**2) / (2.0 * time_win**2))
                 W_mat /= W_mat.sum(axis=1, keepdims=True)
 
-                # All weighted-mean phasors in one matmul  (n_edge, n_use)
-                dph_mean_all = dph_space @ W_mat.T
+                G_all = np.concatenate(
+                    [
+                        np.ones((n_use, n_use, 1), dtype=np.float64),
+                        time_diff_mat[:, :, np.newaxis],
+                    ],
+                    axis=2,
+                )
+                W_sqrt_all = np.sqrt(W_mat)
+                G_w_all = G_all * W_sqrt_all[:, :, None]
+                GwTGw_all = np.einsum('ijk,ijl->ikl', G_w_all, G_w_all)
+                GwT_all = G_w_all.transpose(0, 2, 1)
 
-                # Precompute G, W_sqrt, G_w, GwTGw, GwT for every target epoch
-                ones_col = np.ones(n_use, dtype=np.float64)
-                G_all = np.stack(
-                    [np.column_stack((ones_col, time_diff_mat[i1])) for i1 in range(n_use)]
-                )                                                           # (n_use, n_use, 2)
-                W_sqrt_all = np.sqrt(W_mat)                                 # (n_use, n_use)
-                G_w_all = G_all * W_sqrt_all[:, :, None]                   # (n_use, n_use, 2)
-                GwTGw_all = np.einsum('ijk,ijl->ikl', G_w_all, G_w_all)    # (n_use, 2, 2)
-                GwT_all = G_w_all.transpose(0, 2, 1)                       # (n_use, 2, n_use)
-
-                # Leave-one-out smoothed phase — computed entirely outside the loop
                 W_loo = W_mat.copy()
                 np.fill_diagonal(W_loo, 0.0)
                 row_sums_loo = W_loo.sum(axis=1, keepdims=True)
                 nz = row_sums_loo.flatten() > 0
                 W_loo[nz] /= row_sums_loo[nz]
-                W_loo[~nz] = W_mat[~nz]                                    # fallback: use full weights
-                dph_smooth2 = (dph_space @ W_loo.T).astype(np.complex64)   # (n_edge, n_use)
+                W_loo[~nz] = W_mat[~nz]
 
-                for i1 in range(n_use):
-                    dph_mean = dph_mean_all[:, i1]                          # (n_edge,)
-                    dph_mean_adj = np.angle(
-                        dph_space * np.conj(dph_mean)[:, None]
-                    )                                                       # (n_edge, n_use)
-
-                    GwTGw = GwTGw_all[i1]                                   # (2, 2)
-                    GwT   = GwT_all[i1]                                     # (2, n_use)
-                    W_sqrt = W_sqrt_all[i1]                                 # (n_use,)
-
-                    # First weighted LS
-                    b_w = dph_mean_adj.T * W_sqrt[:, None]                  # (n_use, n_edge)
-                    m = np.linalg.solve(GwTGw, GwT @ b_w)                  # (2, n_edge)
-
-                    # Subtract first estimate and rewrap
-                    fit1 = (G_all[i1] @ m).T                                # (n_edge, n_use)
-                    dph_mean_adj = np.angle(np.exp(1j * (dph_mean_adj - fit1)))
-
-                    # Second weighted LS
-                    b_w2 = dph_mean_adj.T * W_sqrt[:, None]
-                    m2 = np.linalg.solve(GwTGw, GwT @ b_w2)                # (2, n_edge)
-
-                    dph_smooth[:, i1] = dph_mean * np.exp(1j * (m[0, :] + m2[0, :]))
+                dph_smooth, dph_smooth2 = _ps_weed_arc_noise_smooth(
+                    dph_space, W_mat, W_loo, G_all, W_sqrt_all, GwTGw_all, GwT_all
+                )
                 dph_noise = np.angle(dph_space * np.conj(dph_smooth))
                 dph_noise2 = np.angle(dph_space * np.conj(dph_smooth2))
                 ifg_var = np.var(dph_noise2, axis=0, ddof=0)
@@ -2900,8 +3430,26 @@ class StaMPSStep:
             ix_weed2 = ix_weed2 | forced_in_ix_weed
             
             ix_weed[ix_weed.flatten()] = ix_weed2.reshape(-1, 1)
+            # Belt-and-suspenders: forced points always survive noisy-pixel weeding
+            ix_weed = (ix_weed.flatten() | (forced_tag2.flatten() != 0)).reshape(-1, 1)
             n_ps = np.sum(ix_weed)
             print(f"      -> {n_ps} PS kept after dropping noisy pixels (protected points exempt)")
+
+        n_forced_in = int(np.sum(forced_tag2.flatten() == 1))
+        if n_forced_in > 0:
+            n_forced_kept = int(np.sum(forced_tag2[ix_weed.flatten()].flatten() == 1))
+            _nps = int(np.sum(ix_weed))
+            if n_forced_kept < n_forced_in:
+                print(
+                    f"      [DEBUG] step4 forced_tag: {n_forced_kept}/{n_forced_in} survived after weeding "
+                    f"(patch {self.patch_dir}; n_ps={_nps}); "
+                    f"{n_forced_in - n_forced_kept} removed (adjacent / zero-elevation / noise)"
+                )
+            else:
+                print(
+                    f"      [DEBUG] step4 forced_tag: {n_forced_kept}/{n_forced_in} survived after weeding "
+                    f"(patch {self.patch_dir}; n_ps={_nps}) — all forced retained"
+                )
 
         if not os.path.exists(os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, 'no_ps_info.mat')):
             self.stamps_step_no_ps = np.zeros((5, 1))
@@ -2950,15 +3498,17 @@ class StaMPSStep:
         ij2 = ij2[ix_weed.flatten(), :]
         lonlat2 = lonlat2[ix_weed.flatten(), :]
         psname = f'{self.current_result}/{self.patch_dir}/step4/ps{self.psver+1}.mat'
+        forced_tag_weeded = forced_tag2[ix_weed.flatten()].reshape(-1, 1)
         save_dict = {
             'xy': xy2,
             'ij': ij2,
             'lonlat': lonlat2,
-            'n_ps': ph2.shape[0]
+            'n_ps': ph2.shape[0],
+            'forced_tag': forced_tag_weeded,
         }
-        # Add remaining keys from ps
+        # Add remaining keys from ps (forced_tag must match weeded n_ps)
         for key in ps.keys():
-            if key not in ['xy', 'ij', 'lonlat', 'n_ps']:
+            if key not in ('xy', 'ij', 'lonlat', 'n_ps', 'forced_tag'):
                 save_dict[key] = ps[key]
         sio.savemat(psname, save_dict)
         del ps
@@ -3133,11 +3683,22 @@ class StaMPSStep:
 
         n_patch = len(dirname)
         remove_ix = np.array([], dtype=np.bool_)
+        forced_merged = None
 
         for i in tqdm(range(n_patch), desc="      -> Processing patches"):    
             if not os.path.exists(f"{self.current_result}/{dirname[i]}"):
                 continue
             self.ps = sio.loadmat(f"{self.current_result}/{dirname[i]}/{psname}")
+            n_ps_patch = int(self.ps['n_ps'][0][0])
+            if 'forced_tag' in self.ps:
+                _ft = np.asarray(self.ps['forced_tag']).reshape(-1)
+                forced_ps = (
+                    _ft.astype(np.uint8)
+                    if _ft.size == n_ps_patch
+                    else np.zeros(n_ps_patch, dtype=np.uint8)
+                )
+            else:
+                forced_ps = np.zeros(n_ps_patch, dtype=np.uint8)
             n_ifg = self.ps['n_ifg'][0][0]
             if 'n_image' in self.ps:
                 n_image = self.ps['n_image'][0][0]
@@ -3152,6 +3713,7 @@ class StaMPSStep:
                 (self.ps['ij'][:, 2] >= patch_ij[0] - 1) &
                 (self.ps['ij'][:, 2] <= patch_ij[1] - 1)
             )
+            ix = ix | (forced_ps == 1)
             if np.sum(ix) == 0:
                 ix_no_ps = True
             else:
@@ -3192,6 +3754,7 @@ class StaMPSStep:
                     C_ps = pm['C_ps'].T[ix,:]
                 if 'coh_ps' in pm:
                     coh_ps = pm['coh_ps'].T[ix,:]
+                forced_merged = forced_ps[ix].reshape(-1, 1)
                 bp = sio.loadmat(f"{self.config['processing_parameters']['current_result']}/{dirname[i]}/{bpname}")
                 bperp_mat = bp['bperp_mat'][ix,:]
                 if os.path.exists(f"{self.config['processing_parameters']['current_result']}/{dirname[i]}/{laname}"):
@@ -3282,6 +3845,7 @@ class StaMPSStep:
 
                 ps_weight = 1.0 / sigsq_noise[ix]
                 ps_snr = 1.0 / (1.0 / coh_ps_all[ix]**2 - 1.0)
+                forced_in_sub = forced_ps[ix].astype(np.uint8)
 
                 # Grid filtering
                 l_ix = np.append(np.where(np.diff(g_ix))[0], len(g_ix))
@@ -3294,19 +3858,28 @@ class StaMPSStep:
                     weightsum = np.sum(weights)
                     weightsave[k] = weightsum
                     if weightsum < min_weight:
-                        ix[f_ix[k]:l_ix[k] + 1] = 0
+                        sl = slice(f_ix[k], l_ix[k] + 1)
+                        if not np.any(forced_in_sub[sl]):
+                            ix[sl] = 0
 
                 # Final filtering
-                g_ix = g_ix[ix > 0]
+                _nz = ix > 0
+                g_ix = g_ix[_nz]
                 if len(g_ix) == 0:
                     ix_no_ps = True  # All PS rejected due to low weight
 
                 l_ix = np.append(np.where(np.diff(g_ix))[0], len(g_ix) - 1)
                 f_ix = np.append([0], l_ix[:-1] + 1)
-                ps_weight = ps_weight[ix > 0]
-                ps_snr = ps_snr[ix > 0]
-                ix = ix[ix > 0]
+                ps_weight = ps_weight[_nz]
+                ps_snr = ps_snr[_nz]
+                forced_in_sub = forced_in_sub[_nz]
+                ix = ix[_nz]
                 n_ps_g = len(f_ix)
+
+                forced_merged = np.zeros((n_ps_g, 1), dtype=np.uint8)
+                for _kk in range(n_ps_g):
+                    _sl = slice(f_ix[_kk], l_ix[_kk] + 1)
+                    forced_merged[_kk, 0] = int(np.any(forced_in_sub[_sl]))
 
                 # Update coordinates
                 ij_g = np.zeros((n_ps_g, 2))
@@ -3491,8 +4064,12 @@ class StaMPSStep:
                         
         ps_new = self.ps
         n_ps_orig = ij.shape[0]
+        if forced_merged is None or int(forced_merged.shape[0]) != n_ps_orig:
+            forced_merged = np.zeros((n_ps_orig, 1), dtype=np.uint8)
+        forced_ft = np.asarray(forced_merged, dtype=np.uint8).reshape(-1)
         keep_ix = np.ones(n_ps_orig, dtype=np.bool_)
         keep_ix[remove_ix] = False
+        keep_ix |= (forced_ft == 1)
         lonlat_save = lonlat
         coh_ps_weed = coh_ps[keep_ix]
         lonlat = lonlat[keep_ix, :]
@@ -3503,13 +4080,16 @@ class StaMPSStep:
         dups_exist = np.any(group_sizes_ll > 1)
 
         if dups_exist:
+            forced_surv = forced_ft[keep_ix]
             # Vectorized: sort by (group ASC, coh DESC), keeper = first per group
             sort_order_ll = np.lexsort((-coh_ps_weed, group_labels_ll))
             ranks_ll = np.empty(len(sort_order_ll), dtype=np.int64)
             ranks_ll[sort_order_ll] = np.arange(len(sort_order_ll), dtype=np.int64)
 
             group_starts_ll = np.concatenate([[0], np.cumsum(group_sizes_ll[:-1])])
-            is_keeper_ll = ranks_ll == group_starts_ll[group_labels_ll]
+            is_keeper_ll = (ranks_ll == group_starts_ll[group_labels_ll]) | (
+                forced_surv.astype(bool)
+            )
 
             removed_global_ll = keep_ix_num[~is_keeper_ll]
             keep_ix[removed_global_ll] = False
@@ -3670,6 +4250,7 @@ class StaMPSStep:
         ps_new['ij'] = np.hstack([np.arange(0, self.n_ps).reshape(-1, 1), ij])
         ps_new['xy'] = xy[sort_ix, :]
         ps_new['lonlat'] = lonlat[sort_ix, :]
+        ps_new['forced_tag'] = forced_ft[sort_ix].reshape(-1, 1)
         ps_dict = {}
         for key, value in ps_new.items():
             ps_dict[key] = value
@@ -4290,10 +4871,9 @@ class StaMPSStep:
             options['grid_size'] = 200
         if not 'prefilt_win' in options:
             options['prefilt_win'] = 32
-        in_json_path = os.path.join(project_path, 'in.json')
-        with open(in_json_path, 'r') as f:
-            in_json = _flatten_in_json(json.load(f))
-        options['goldfilt_flag'] = 'y' if in_json['goldfilt_flag'] else 'n'
+        # Use only options['goldfilt_flag'] from parms (unwrap_prefilter_flag) via _ps._ps_unwrap;
+        # do not re-read in.json here (avoids conflicting duplicate keys in stamps.ps_parms).
+        options['goldfilt_flag'] = _unwrap_prefilter_yn(options.get('goldfilt_flag', 'n'))
         if options['goldfilt_flag'] == 'y':
             options['lowfilt_flag'] = 'y'
             options['wavelet_filt_flag'] = 'n'
@@ -4488,7 +5068,10 @@ class StaMPSStep:
                 for row in xy:
                     fid.write(f"{row[0]} {row[1]} {row[2]}\n")
 
-            os.system(f"{self.triangle_path} -e {nodename} > {nodename.replace('unwrap.1.node', 'triangle.log')}")
+            _tri_log = os.path.join(base_dir, self.patch_dir, 'step6', 'triangle.log')
+            ret = _triangle_run_exe(self.triangle_path, nodename, _tri_log)
+            if ret != 0:
+                raise RuntimeError("triangle command failed (unwrap mesh)")
 
             # Read edges
             with open(os.path.join(base_dir, self.patch_dir, 'step6', 'unwrap.2.edge'), 'r') as fid:
@@ -4968,6 +5551,8 @@ class StaMPSStep:
         nzix = uw['nzix']
         ij = uw['ij']
 
+        ph_grid = _unwrap_ph_grid_2d(uw['ph'], n_ps, n_ifg)
+
         if uw['ph_uw_predef'].shape[0] == 0:
             predef_flag = False
         else:
@@ -4977,7 +5562,7 @@ class StaMPSStep:
         nrow, ncol = ui['Z'].shape
 
         day_pos_ix = np.where(day.flatten() != 0)[0]
-        dph_space = uw['ph'][ui['edgs'][:, 2], :] * np.conj(uw['ph'][ui['edgs'][:, 1], :])
+        dph_space = ph_grid[ui['edgs'][:, 2], :] * np.conj(ph_grid[ui['edgs'][:, 1], :])
         dph_space = dph_space.astype(np.complex128)
         if predef_flag:
             dph_space_uw = uw['ph_uw_predef'][ui['edgs'][:, 2]] - uw['ph_uw_predef'][ui['edgs'][:, 1]]
@@ -5067,13 +5652,13 @@ class StaMPSStep:
 
             # Process edges if checkpoint not loaded
             if not checkpoint_loaded:
-                bperp_range = np.amax(bperp) - np.amin(bperp)
+                bperp_range = _unwrap_safe_bperp_range(bperp)
                 ix = np.where(np.abs(np.diff(ifgday_ix, axis=1)) == 1)[0]
                 if len(ix) >= len(day) - 1:
                     print('         -> Single image sequential daisy chain of interferograms')
                     dph_sub = dph_space[:, ix]
                     bperp_sub = bperp[ix]
-                    bperp_range_sub = np.amax(bperp_sub) - np.amin(bperp_sub)
+                    bperp_range_sub = _unwrap_safe_bperp_range(bperp_sub)
                     n_trial_wraps = options['n_trial_wraps'] * (bperp_range_sub / bperp_range)
                 else:
                     ifgs_per_image = np.sum(np.abs(G), axis=0)
@@ -5114,7 +5699,7 @@ class StaMPSStep:
                         bperp_sub = bperp_sub[sort_ix]
                         # Compute perpendicular baseline differences between sequential image pairs
                         bperp_sub = np.diff(bperp_sub, axis=0)
-                        bperp_range_sub = np.amax(bperp_sub) - np.amin(bperp_sub)
+                        bperp_range_sub = _unwrap_safe_bperp_range(bperp_sub)
                         n_trial_wraps = options['n_trial_wraps'] * (bperp_range_sub / bperp_range)
                         n_sub = len(day_sub)
 
@@ -5128,10 +5713,17 @@ class StaMPSStep:
                         dph_sub = dph_space
                         bperp_sub = bperp
                         bperp_range_sub = bperp_range
-                        
+                        n_trial_wraps = options['n_trial_wraps'] * (bperp_range_sub / bperp_range)
+
+                n_trial_wraps = float(np.asarray(n_trial_wraps).reshape(-1)[0])
+                if not np.isfinite(n_trial_wraps) or n_trial_wraps <= 0:
+                    n_trial_wraps = float(options['n_trial_wraps'])
+
                 trial_mult = np.arange(-int(np.ceil(8 * n_trial_wraps).item()), int(np.ceil(8 * n_trial_wraps).item()))
                 n_trials = len(trial_mult)
-                trial_phase = bperp_sub / bperp_range_sub * np.pi / 4
+                trial_phase = np.atleast_1d(
+                    np.asarray(bperp_sub, dtype=np.float64) / float(bperp_range_sub) * (np.pi / 4)
+                )
                 trial_phase_mat = np.exp(-1j * trial_phase[:, np.newaxis] * trial_mult[np.newaxis, :])
                 K = np.zeros(ui['n_edge'], dtype=np.float32)
                 coh = np.zeros(ui['n_edge'], dtype=np.float32)
@@ -5355,11 +5947,13 @@ class StaMPSStep:
                     
                 else: # 3D (including SNAPHU and IRLS_REFINED)
                     uw = sio.loadmat(f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/step6/uw_grid.mat')
+                    phg = _unwrap_ph_grid_2d(uw['ph'], n_ps, n_ifg)
                     # Use ph_lowpass if available, otherwise fallback to phase itself for noise estimation
                     if 'ph_lowpass' in uw and uw['ph_lowpass'].size > 0:
-                        ph_noise = np.angle(uw['ph'] * np.conj(uw['ph_lowpass']))
+                        plp = _unwrap_ph_grid_2d(uw['ph_lowpass'], n_ps, n_ifg)
+                        ph_noise = np.angle(phg * np.conj(plp))
                     else:
-                        ph_noise = np.angle(uw['ph']) # Local phase as fallback
+                        ph_noise = np.angle(phg)  # Local phase as fallback
                     del uw
                     
                     dph_noise_sf = ph_noise[ui['edgs'][:,2].astype(int),:] - ph_noise[ui['edgs'][:,1].astype(int),:]
@@ -5463,15 +6057,16 @@ class StaMPSStep:
                 ifreq_ij = np.full((n_ps, n_ifg), np.nan, dtype=np.float32)
                 jfreq_ij = np.full((n_ps, n_ifg), np.nan, dtype=np.float32)
                 uw = sio.loadmat(f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/step6/uw_grid.mat')
+                ph_scf = _unwrap_ph_grid_2d(uw['ph'], n_ps, n_ifg)
                 Z = ui['Z']  # Grid to PS mapping matrix
                 
                 # Pre-compute valid mask and Z indices for faster indexing
-                valid_mask = (Z >= 0) & (Z < uw['ph'].shape[0])
+                valid_mask = (Z >= 0) & (Z < ph_scf.shape[0])
                 Z_valid = Z[valid_mask]  # Flattened valid Z indices
                 valid_mask_flat = valid_mask.flatten()
                 
                 # Pre-extract phase angles for all IFGs (vectorized)
-                ph_angle = np.angle(uw['ph'])  # Shape: (n_ps, n_ifg)
+                ph_angle = np.angle(ph_scf)  # Shape: (n_ps, n_ifg)
 
                 # Parallel processing function for gradient calculation
                 def _process_gradient(i):
@@ -5650,12 +6245,12 @@ class StaMPSStep:
             raise RuntimeError(f"Failed to load required MAT files: {e}")
         ps2 = sio.loadmat(os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, 'step4/ps2.mat'))
 
-        ph = uw['ph']
+        n_ps = ps2['n_ps'][0][0]
+        n_ifg = uw['n_ifg'][0][0]
+        ph = _unwrap_ph_grid_2d(uw['ph'], n_ps, n_ifg)
         grid_ij = uw['grid_ij']
         nzix = uw['nzix'].astype(bool)
         pix_size = uw['pix_size'][0][0]
-        n_ps = ps2['n_ps'][0][0]
-        n_ifg = uw['n_ifg'][0][0]
         diff_folder = os.path.join(self.config["processing_parameters"]["current_result"].replace("process", "raw"), 'diff0')
         diff_files = [f for f in os.listdir(diff_folder) if f.endswith('.base')]
         days = [f'D{f.split(".")[0]}' for f in sorted(diff_files)]
@@ -5663,13 +6258,17 @@ class StaMPSStep:
         if subset_ifg_index is None:
             subset_ifg_index = list([int(i) for i in range(ph.shape[1])])
 
+        _ifg_idx_list = list(subset_ifg_index)
+        # Refined IRLS always runs IFGs sequentially (single GPU solver + CPU prefetch). Parallel IFGs
+        # oversubscribe GPU and are typically slower than this staged pipeline.
+
         # Convert sparse matrices from COO to CSC format if needed (scipy.io.loadmat may load as sparse COO)
         # CSC format supports efficient column slicing ([:, i1])
         from scipy.sparse import issparse, csc_matrix
         if issparse(ut['dph_space_uw']):
             dph_space_uw_dense = csc_matrix(ut['dph_space_uw'])
         else:
-            dph_space_uw_dense = np.asarray(ut['dph_space_uw'])
+            dph_space_uw_dense = _unwrap_edge_ifg_2d_dense(ut['dph_space_uw'], n_ifg)
         
         predef_flag = False
         predef_ix_dense = None
@@ -5707,7 +6306,7 @@ class StaMPSStep:
             dph_smooth = dph_space_uw_dense
         else:
             with np.errstate(divide='ignore', invalid='ignore'):
-                dph_noise = ut['dph_noise']  # (nedges, nifg)
+                dph_noise = _unwrap_edge_ifg_2d_dense(ut['dph_noise'], n_ifg)  # (nedges, nifg)
 
                 # Robust per-edge noise variance using MAD + shrinkage
                 finite = np.isfinite(dph_noise)
@@ -5745,11 +6344,11 @@ class StaMPSStep:
                 sigsq_noise[nan_edges] = global_med
                 sigsq_noise = alpha * sigsq_noise + (1.0 - alpha) * global_med
                 sigsq_noise = np.maximum(sigsq_noise, 1e-3)
-            # Convert dph_noise from COO to CSC if needed
+            # Convert dph_noise from COO to CSC if needed (dph_noise already 2D dense above)
             if issparse(ut['dph_noise']):
-                dph_noise_dense = csc_matrix(ut['dph_noise'])
+                dph_noise_dense = csc_matrix(dph_noise)
             else:
-                dph_noise_dense = np.asarray(ut['dph_noise'])
+                dph_noise_dense = dph_noise
             dph_smooth = dph_space_uw_dense - dph_noise_dense
 
         # Clean up memory
@@ -5828,317 +6427,474 @@ class StaMPSStep:
 
         # Initialize output arrays
         ph_uw = np.zeros((n_ps, n_ifg), dtype=np.float32)
-        msd = np.zeros((n_ifg, 1))
+        msd = np.zeros((n_ifg, 1), dtype=np.float32)
 
-        # Pre-create IRLS engine once (avoid re-initializing CUDA context each IFG)
-        if unwrap_method.upper() == 'IRLS_REFINED':
-            from modules.snaphu.py.snaphu import SNAPHU
-            from modules.snaphu.py.config import SNAPHUConfig, IRLSINIT, DEFO, FLOAT_DATA
-            from modules.snaphu.py.irls_solver import RefinedIRLSSolver
-            from concurrent.futures import ThreadPoolExecutor as _ThreadPoolExecutor
-            _irls_config = SNAPHUConfig()
-            _irls_config.initmethod = IRLSINIT
-            _irls_config.costmode = DEFO
-            _irls_config.infileformat = FLOAT_DATA
-            _irls_config.outfileformat = FLOAT_DATA
-            _irls_config.verbose = False
-            _irls_config.irls_iter = int(self.parms.get('unwrap_irls_iter', 50))
-            _irls_config.irls_target_rms = float(self.parms.get('unwrap_irls_target_rms', 0.01))
-            _irls_config.irls_epsilon = float(self.parms.get('unwrap_irls_epsilon', 0.001))
-
-            # Direct solver (bypasses file I/O)
-            _direct_solver = RefinedIRLSSolver()
-
-            # Convert spread to CSC once for efficient column slicing in background threads
-            _spread_csc = csc_matrix(ut['spread']) if issparse(ut['spread']) else None
-
-            def _cpu_prepare_ifg(i1):
-                """CPU: compute costs + MCF init for one IFG (runs in background thread)."""
-                # Spread / sigsqtot
-                if _spread_csc is not None:
-                    sr = _spread_csc[:, i1].toarray()
-                else:
-                    sr = ut['spread'][:, i1:i1+1]
-                if sr.ndim == 1:
-                    sr = sr[:, np.newaxis]
-                spread_i = np.round(
-                    (np.abs(sr) * (nshortcycle**2)) / (6 * costscale) * n_edges[:, None]
-                ).astype(np.int16).ravel()
-                sigsqtot_i = (sigsq + spread_i).astype(np.float32)
-
-                if predef_flag:
-                    pc = predef_ix_dense[:, i1]
-                    if issparse(pc):
-                        pc = pc.toarray().flatten().astype(bool)
-                    else:
-                        pc = np.asarray(pc).flatten().astype(bool)
-                    sigsqtot_i[pc] = 1.0
-
-                # Row / col cost grids (variance-based weights for IRLS)
-                row_c = np.ones(rowix.shape, dtype=np.float32)
-                col_c = np.ones(colix.shape, dtype=np.float32)
-                rf = np.isfinite(rowix); rb = np.zeros_like(rowix, dtype=bool)
-                cf = np.isfinite(colix); cb = np.zeros_like(colix, dtype=bool)
-                n_s = len(sigsqtot_i)
-                if rf.any(): rb[rf] = np.abs(rowix[rf]).astype(int) < n_s
-                if cf.any(): cb[cf] = np.abs(colix[cf]).astype(int) < n_s
-                vmr = nzrowix & rf & rb
-                vmc = nzcolix & cf & cb
-                row_c[vmr] = sigsqtot_i[np.abs(rowix[vmr]).astype(int)]
-                col_c[vmc] = sigsqtot_i[np.abs(colix[vmc]).astype(int)]
-                costs_i = {'row_costs': row_c, 'col_costs': col_c}
-
-                # Phase grid
-                ifgw = ph[Z, i1].reshape(nrow, ncol)
-                phase = np.where(np.abs(ifgw) > 0, np.angle(ifgw).astype(np.float32), np.nan)
-
-                # MCF init — CPU heavy work (numpy/scipy only)
-                jumps = _direct_solver._mcf_initialization(phase, costs=costs_i)
-
-                return i1, phase, ifgw, costs_i, jumps
-
-            _cpu_pool = _ThreadPoolExecutor(max_workers=1, thread_name_prefix='irls_cpu')
-            _cpu_futures = {}
-            # Pre-submit first 2 IFGs so GPU never waits idle
-            for _k in subset_ifg_index[:2]:
-                _cpu_futures[_k] = _cpu_pool.submit(_cpu_prepare_ifg, _k)
-
-        # Create SNAPHU configuration template (write once, reuse)
-        snaphu_config_template = (
-            f"INFILE  {self.config['processing_parameters']['current_result']}/{self.patch_dir}/step6/snaphu.in\n"
-            f"OUTFILE {self.config['processing_parameters']['current_result']}/{self.patch_dir}/step6/snaphu.out\n"
-            f"COSTINFILE {self.config['processing_parameters']['current_result']}/{self.patch_dir}/step6/snaphu.costinfile\n"
-            "INITMETHOD MCF\n"
-            "NTILEROW 10\n"
-            "NTILECOL 10\n"
-            "ROWOVRLP 500\n"
-            "COLOVRLP 500\n"
-            f"NPROC {self.config['computing_resources']['cpu']}\n"
-            "STATCOSTMODE  DEFO\n"
-            "INFILEFORMAT  FLOAT_DATA\n"
-            "OUTFILEFORMAT FLOAT_DATA\n"
-        )
-        
-        snaphu_config_path = f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/step6/snaphu.conf'
-        Path(snaphu_config_path).write_text(snaphu_config_template)
-        
-        def nearest_index(vals, grid):
-            idx_right = np.searchsorted(grid, vals, side='left')
-            idx_right = np.clip(idx_right, 1, grid.size - 1)
-            idx_left = idx_right - 1
-            take_right = (vals - grid[idx_left]) > (grid[idx_right] - vals)
-            return np.where(take_right, idx_right, idx_left)
-
-        # Get lat/lon from PS2
-        lons = ps2['lonlat'][:,0]
-        lats = ps2['lonlat'][:,1]
-
-        # For before unwrapping plot
-        lon_grid = np.zeros(Z.shape)
-        lat_grid = np.zeros(Z.shape)
-
-        # Fill grids with lat/lon values where we have data
-        for i in range(len(lons)):
-            row_idx_b = int(grid_ij[i,0] - 1)
-            col_idx_b = int(grid_ij[i,1] - 1)
-            # Only fill if indices are within bounds
-            if 0 <= row_idx_b < lon_grid.shape[0] and 0 <= col_idx_b < lon_grid.shape[1]:
-                lon_grid[row_idx_b, col_idx_b] = lons[i]
-                lat_grid[row_idx_b, col_idx_b] = lats[i]
-
-        # For after unwrapping plot
-        lon_min, lon_max = lons.min(), lons.max()
-        lat_min, lat_max = lats.min(), lats.max()
-
-        lon_reg = np.linspace(lon_min, lon_max, ncol)  # x/columns
-        lat_reg = np.linspace(lat_min, lat_max, nrow)  # y/rows
-        lon_mesh, lat_mesh = np.meshgrid(lon_reg, lat_reg)
-        
-        # Grid coordinates corresponding to PS
-        row_idx = nearest_index(lats, lat_reg)
-        col_idx = nearest_index(lons, lon_reg)
-        ps_lons_v = lon_mesh[row_idx, col_idx]
-        ps_lats_v = lat_mesh[row_idx, col_idx]
-        
-        # Enhanced progress monitoring and processing
-        print(f'         -> Processing {len(subset_ifg_index)} interferograms')
-        failed_ifgs = []
-        _ifg_idx_list = list(subset_ifg_index)  # for index-based prefetch lookup
-
-        with tqdm(_ifg_idx_list, desc='         -> Processing IFGs', unit='IFGs') as pbar:
-            for _loop_idx, i1 in enumerate(_ifg_idx_list):
-                try:
-                    if unwrap_method.upper() == 'IRLS_REFINED':
-                        # ── CPU data already prepared by background thread ──────────
-                        _, phase, ifgw, costs_i, jumps = _cpu_futures.pop(i1).result()
-
-                        # Submit prefetch 2 ahead so CPU+GPU overlap continues
-                        _nxt_idx = _loop_idx + 2
-                        if _nxt_idx < len(_ifg_idx_list):
-                            _ni = _ifg_idx_list[_nxt_idx]
-                            if _ni not in _cpu_futures:
-                                _cpu_futures[_ni] = _cpu_pool.submit(_cpu_prepare_ifg, _ni)
-
-                        # Before-unwrapping plot
-                        valid_mask_p = (Z >= 0) & (Z < ph.shape[0])
-                        phase_grid = np.full(Z.shape, np.nan, dtype=np.float32)
-                        phase_grid[valid_mask_p] = np.angle(ph[Z[valid_mask_p], i1]) * self.parms['lambda'] / 4 / np.pi * 1000
-                        plot_mask = (lon_grid != 0) & (lat_grid != 0) & (~np.isnan(phase_grid))
-                        plt.figure(figsize=(12, 6))
-                        plt.scatter(lon_grid[plot_mask], lat_grid[plot_mask], c=phase_grid[plot_mask], cmap='jet', s=0.5)
-                        plt.colorbar(label='Phase (mm)')
-                        plt.xlabel('Longitude'); plt.ylabel('Latitude')
-                        plt.title(f'[BU] {days[i1]}'); plt.grid(True); plt.tight_layout()
-                        plt.savefig(os.path.join(self.config["processing_parameters"]["current_result"],
-                                                self.patch_dir, f'img_results/6_{days[i1]}_bu.png'),
-                                dpi=150, bbox_inches='tight')
-                        plt.close()
-
-                        # ── GPU: integrate + IRLS PCG (no file I/O) ────────────────
-                        init_guess = _direct_solver._integrate_phase(phase, jumps)
-                        unwrapped, _ = _direct_solver._irls_core(
-                            phase, weights=costs_i, init_guess=init_guess,
-                            max_iter=_irls_config.irls_iter,
-                            target_rms=_irls_config.irls_target_rms,
-                            epsilon=_irls_config.irls_epsilon
-                        )
-                        ifguw = unwrapped.reshape(nrow, ncol)
-
-                    else:
-                        # ── Standard SNAPHU binary path ─────────────────────────────
-                        if issparse(ut['spread']):
-                            spread_csc = csc_matrix(ut['spread'])
-                            spread_raw = spread_csc[:, i1].toarray()
+        self.parms.load()
+        cur_subtr_stat = _unwrap_norm_subtr(self.parms.get('subtr_tropo', 'n'))
+        cur_backend_stat = _unwrap_stat_backend_key(unwrap_method)
+        step6_stat_dir = os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, 'step6')
+        os.makedirs(step6_stat_dir, exist_ok=True)
+        ck_stat_path = os.path.join(step6_stat_dir, UNWRAP_IFG_CHECKPOINT_FILE)
+        final_stat_path = os.path.join(step6_stat_dir, 'uw_phaseuw.mat')
+        inp_stat_paths = [
+            os.path.join(step6_stat_dir, 'uw_grid.mat'),
+            os.path.join(step6_stat_dir, 'uw_interp.mat'),
+            os.path.join(step6_stat_dir, 'uw_space_time.mat'),
+        ]
+        input_mod_stat = False
+        if os.path.exists(final_stat_path):
+            omt = os.path.getmtime(final_stat_path)
+            for _ip in inp_stat_paths:
+                if os.path.exists(_ip) and os.path.getmtime(_ip) > omt:
+                    input_mod_stat = True
+                    print(f"         -> STAT unwrap reset: {os.path.basename(_ip)} newer than uw_phaseuw.mat")
+                    break
+        ph_hash_stat = _unwrap_phase_hash(ph)
+        stat_skip_all = False
+        stat_start_ifg = 0
+        if not input_mod_stat and os.path.exists(final_stat_path):
+            try:
+                fd = sio.loadmat(final_stat_path, squeeze_me=True)
+                if _unwrap_final_skip_ok(fd, n_ps, n_ifg, cur_subtr_stat, cur_backend_stat, ph_hash_stat):
+                    ph_uw = fd['ph_uw'].astype(np.float32)
+                    if 'msd' in fd:
+                        _ms = np.asarray(fd['msd'], dtype=np.float32)
+                        if _ms.ndim == 2 and _ms.shape[0] == n_ifg:
+                            msd = _ms
                         else:
-                            spread_raw = ut['spread'][:, i1:i1+1]
-                        if spread_raw.ndim == 1:
-                            spread_raw = spread_raw[:, np.newaxis]
+                            msd = np.zeros((n_ifg, 1), dtype=np.float32)
+                    stat_skip_all = True
+                    print(f"         -> STAT unwrap ({unwrap_method}) already complete; skip (subtr_tropo={cur_subtr_stat}).")
+            except Exception as _e:
+                print(f"         -> Warning: STAT fast-skip check failed: {_e}")
+        if input_mod_stat and os.path.exists(ck_stat_path):
+            try:
+                os.remove(ck_stat_path)
+            except OSError:
+                pass
+        if not stat_skip_all:
+            _scd = _unwrap_ckpt_load_valid(
+                ck_stat_path, n_ps, n_ifg, cur_subtr_stat, cur_backend_stat, ph_hash_stat, require_backend=True,
+            )
+            if _scd is not None:
+                ph_uw = np.asarray(_scd['ph_uw_all'], dtype=np.float32)
+                stat_start_ifg = min(int(_scd['start_ifg']), n_ifg)
+                if 'msd' in _scd:
+                    _ms = np.asarray(_scd['msd'], dtype=np.float32)
+                    if _ms.ndim == 2 and _ms.shape[0] >= n_ifg and _ms.shape[1] >= 1:
+                        msd[:, 0] = _ms[:n_ifg, 0]
+                print(f"         -> STAT IFG checkpoint: resume from IFG {stat_start_ifg}/{n_ifg} (subtr_tropo={cur_subtr_stat}).")
 
-                        spread = np.round(
-                            (np.abs(spread_raw) * (nshortcycle**2)) / (6 * costscale) * n_edges[:, None]
-                        ).astype(np.int16).ravel()
-                        sigsqtot = sigsq + spread
+        failed_ifgs = []
+        # IRLS_REFINED: collect final PCG RMS (rad) per IFG for irls_refined_rms_residual_report.txt
+        irls_refined_rms_residuals = []
 
-                        if predef_flag:
-                            predef_col = predef_ix_dense[:, i1]
-                            if issparse(predef_col):
-                                predef_col = predef_col.toarray().flatten().astype(bool)
+        if not stat_skip_all:
+            loop_list = [k for k in _ifg_idx_list if k >= stat_start_ifg]
+            # Pre-create IRLS engine once for sequential refined IRLS (parallel uses one solver per IFG)
+            _cpu_pool = None
+            if unwrap_method.upper() == 'IRLS_REFINED':
+                from modules.snaphu.py.snaphu import SNAPHU
+                from modules.snaphu.py.config import SNAPHUConfig, IRLSINIT, DEFO, FLOAT_DATA
+                from modules.snaphu.py.irls_solver import RefinedIRLSSolver
+                from concurrent.futures import ThreadPoolExecutor as _ThreadPoolExecutor
+                _irls_config = SNAPHUConfig()
+                _irls_config.initmethod = IRLSINIT
+                _irls_config.costmode = DEFO
+                _irls_config.infileformat = FLOAT_DATA
+                _irls_config.outfileformat = FLOAT_DATA
+                _irls_config.verbose = False
+                _irls_config.irls_iter = int(self.parms.get('unwrap_irls_iter', 50))
+                _irls_config.irls_target_rms = float(self.parms.get('unwrap_irls_target_rms', 0.01))
+                _irls_config.irls_epsilon = float(self.parms.get('unwrap_irls_epsilon', 0.001))
+
+                # Convert spread to CSC once for efficient column slicing in background threads
+                _spread_csc = csc_matrix(ut['spread']) if issparse(ut['spread']) else None
+
+                def _prepare_irls_refined_phase(i1, solver):
+                    """CPU: costs + MCF init for one IFG; solver is a RefinedIRLSSolver instance."""
+                    if _spread_csc is not None:
+                        sr = _spread_csc[:, i1].toarray()
+                    else:
+                        sr = ut['spread'][:, i1:i1+1]
+                    if sr.ndim == 1:
+                        sr = sr[:, np.newaxis]
+                    spread_i = np.round(
+                        (np.abs(sr) * (nshortcycle**2)) / (6 * costscale) * n_edges[:, None]
+                    ).astype(np.int16).ravel()
+                    sigsqtot_i = (sigsq + spread_i).astype(np.float32)
+
+                    if predef_flag:
+                        pc = predef_ix_dense[:, i1]
+                        if issparse(pc):
+                            pc = pc.toarray().flatten().astype(bool)
+                        else:
+                            pc = np.asarray(pc).flatten().astype(bool)
+                        sigsqtot_i[pc] = 1.0
+
+                    row_c = np.ones(rowix.shape, dtype=np.float32)
+                    col_c = np.ones(colix.shape, dtype=np.float32)
+                    rf = np.isfinite(rowix); rb = np.zeros_like(rowix, dtype=bool)
+                    cf = np.isfinite(colix); cb = np.zeros_like(colix, dtype=bool)
+                    n_s = len(sigsqtot_i)
+                    if rf.any(): rb[rf] = np.abs(rowix[rf]).astype(int) < n_s
+                    if cf.any(): cb[cf] = np.abs(colix[cf]).astype(int) < n_s
+                    vmr = nzrowix & rf & rb
+                    vmc = nzcolix & cf & cb
+                    row_c[vmr] = sigsqtot_i[np.abs(rowix[vmr]).astype(int)]
+                    col_c[vmc] = sigsqtot_i[np.abs(colix[vmc]).astype(int)]
+                    costs_i = {'row_costs': row_c, 'col_costs': col_c}
+
+                    ifgw = ph[Z, i1].reshape(nrow, ncol)
+                    phase = np.where(np.abs(ifgw) > 0, np.angle(ifgw).astype(np.float32), np.nan)
+                    jumps = solver._mcf_initialization(phase, costs=costs_i)
+                    return phase, ifgw, costs_i, jumps
+
+                _direct_solver = RefinedIRLSSolver()
+
+                def _cpu_prepare_ifg(i1):
+                    phase, ifgw, costs_i, jumps = _prepare_irls_refined_phase(i1, _direct_solver)
+                    return i1, phase, ifgw, costs_i, jumps
+
+                _cpu_pool = _ThreadPoolExecutor(max_workers=1, thread_name_prefix='irls_cpu')
+                _cpu_futures = {}
+                for _k in loop_list[:2]:
+                    _cpu_futures[_k] = _cpu_pool.submit(_cpu_prepare_ifg, _k)
+
+            # Create SNAPHU configuration template (write once, reuse)
+            snaphu_config_template = (
+                f"INFILE  {self.config['processing_parameters']['current_result']}/{self.patch_dir}/step6/snaphu.in\n"
+                f"OUTFILE {self.config['processing_parameters']['current_result']}/{self.patch_dir}/step6/snaphu.out\n"
+                f"COSTINFILE {self.config['processing_parameters']['current_result']}/{self.patch_dir}/step6/snaphu.costinfile\n"
+                "INITMETHOD MCF\n"
+                "NTILEROW 10\n"
+                "NTILECOL 10\n"
+                "ROWOVRLP 500\n"
+                "COLOVRLP 500\n"
+                f"NPROC {self.config['computing_resources']['cpu']}\n"
+                "STATCOSTMODE  DEFO\n"
+                "INFILEFORMAT  FLOAT_DATA\n"
+                "OUTFILEFORMAT FLOAT_DATA\n"
+            )
+        
+            snaphu_config_path = f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/step6/snaphu.conf'
+            Path(snaphu_config_path).write_text(snaphu_config_template)
+        
+            def nearest_index(vals, grid):
+                idx_right = np.searchsorted(grid, vals, side='left')
+                idx_right = np.clip(idx_right, 1, grid.size - 1)
+                idx_left = idx_right - 1
+                take_right = (vals - grid[idx_left]) > (grid[idx_right] - vals)
+                return np.where(take_right, idx_right, idx_left)
+
+            # Get lat/lon from PS2
+            lons = ps2['lonlat'][:,0]
+            lats = ps2['lonlat'][:,1]
+
+            # For before unwrapping plot
+            lon_grid = np.zeros(Z.shape)
+            lat_grid = np.zeros(Z.shape)
+
+            # Fill grids with lat/lon values where we have data
+            for i in range(len(lons)):
+                row_idx_b = int(grid_ij[i,0] - 1)
+                col_idx_b = int(grid_ij[i,1] - 1)
+                # Only fill if indices are within bounds
+                if 0 <= row_idx_b < lon_grid.shape[0] and 0 <= col_idx_b < lon_grid.shape[1]:
+                    lon_grid[row_idx_b, col_idx_b] = lons[i]
+                    lat_grid[row_idx_b, col_idx_b] = lats[i]
+
+            # For after unwrapping plot
+            lon_min, lon_max = lons.min(), lons.max()
+            lat_min, lat_max = lats.min(), lats.max()
+
+            lon_reg = np.linspace(lon_min, lon_max, ncol)  # x/columns
+            lat_reg = np.linspace(lat_min, lat_max, nrow)  # y/rows
+            lon_mesh, lat_mesh = np.meshgrid(lon_reg, lat_reg)
+        
+            # Grid coordinates corresponding to PS
+            row_idx = nearest_index(lats, lat_reg)
+            col_idx = nearest_index(lons, lon_reg)
+            ps_lons_v = lon_mesh[row_idx, col_idx]
+            ps_lats_v = lat_mesh[row_idx, col_idx]
+        
+            # Enhanced progress monitoring and processing
+            print(f'         -> Processing {len(loop_list)} interferograms (subtr_tropo={cur_subtr_stat})')
+
+            def _compute_msd_grid(grid):
+                d1 = grid[:-1, :] - grid[1:, :]; d1 = d1[d1 != 0]
+                d2 = grid[:, :-1] - grid[:, 1:]; d2 = d2[d2 != 0]
+                return (np.sum(d1**2) + np.sum(d2**2)) / (d1.size + d2.size) if d1.size + d2.size > 0 else np.nan
+
+            with tqdm(loop_list, desc='         -> Processing IFGs', unit='IFGs') as pbar:
+                for _loop_idx, i1 in enumerate(loop_list):
+                    try:
+                        irls_pcg_rms = np.nan  # IRLS_REFINED: last PCG inner RMS from _irls_core (rad)
+                        if unwrap_method.upper() == 'IRLS_REFINED':
+                            # ── CPU data already prepared by background thread ──────────
+                            _, phase, ifgw, costs_i, jumps = _cpu_futures.pop(i1).result()
+
+                            # Submit prefetch 2 ahead so CPU+GPU overlap continues
+                            _nxt_idx = _loop_idx + 2
+                            if _nxt_idx < len(loop_list):
+                                _ni = loop_list[_nxt_idx]
+                                if _ni not in _cpu_futures:
+                                    _cpu_futures[_ni] = _cpu_pool.submit(_cpu_prepare_ifg, _ni)
+
+                            # Before-unwrapping plot
+                            valid_mask_p = (Z >= 0) & (Z < ph.shape[0])
+                            phase_grid = np.full(Z.shape, np.nan, dtype=np.float32)
+                            phase_grid[valid_mask_p] = np.angle(ph[Z[valid_mask_p], i1]) * self.parms['lambda'] / 4 / np.pi * 1000
+                            plot_mask = (lon_grid != 0) & (lat_grid != 0) & (~np.isnan(phase_grid))
+                            plt.figure(figsize=(12, 6))
+                            plt.scatter(lon_grid[plot_mask], lat_grid[plot_mask], c=phase_grid[plot_mask], cmap='jet', s=0.5)
+                            plt.colorbar(label='Phase (mm)')
+                            plt.xlabel('Longitude'); plt.ylabel('Latitude')
+                            plt.title(f'[BU] {days[i1]}'); plt.grid(True); plt.tight_layout()
+                            plt.savefig(os.path.join(self.config["processing_parameters"]["current_result"],
+                                                    self.patch_dir, f'img_results/6_{days[i1]}_bu.png'),
+                                    dpi=150, bbox_inches='tight')
+                            plt.close()
+
+                            # ── GPU: integrate + IRLS PCG (no file I/O) ────────────────
+                            init_guess = _direct_solver._integrate_phase(phase, jumps)
+                            unwrapped, rms_pcg = _direct_solver._irls_core(
+                                phase, weights=costs_i, init_guess=init_guess,
+                                max_iter=_irls_config.irls_iter,
+                                target_rms=_irls_config.irls_target_rms,
+                                epsilon=_irls_config.irls_epsilon
+                            )
+                            irls_pcg_rms = float(rms_pcg) if np.isfinite(rms_pcg) else np.nan
+                            ifguw = unwrapped.reshape(nrow, ncol)
+                            # Fix residual 2π streak artifacts from MCF branch-cuts.
+                            # Only keep if MSD improves — large phase gradients can fool
+                            # the row/col median heuristic and create new artifacts.
+                            _ifguw_fixed = RefinedIRLSSolver._fix_streak_artifacts(phase, ifguw)
+                            _msd_before_fix = _compute_msd_grid(ifguw)
+                            _msd_after_fix  = _compute_msd_grid(_ifguw_fixed)
+                            if not np.isnan(_msd_after_fix) and _msd_after_fix < _msd_before_fix:
+                                ifguw = _ifguw_fixed
+
+                        else:
+                            # ── Standard SNAPHU binary path ─────────────────────────────
+                            if issparse(ut['spread']):
+                                spread_csc = csc_matrix(ut['spread'])
+                                spread_raw = spread_csc[:, i1].toarray()
                             else:
-                                predef_col = np.asarray(predef_col).flatten().astype(bool)
-                            sigsqtot[predef_col] = 1
+                                spread_raw = ut['spread'][:, i1:i1+1]
+                            if spread_raw.ndim == 1:
+                                spread_raw = spread_raw[:, np.newaxis]
 
-                        row_finite_mask = np.isfinite(rowix); col_finite_mask = np.isfinite(colix)
-                        row_bounds_ok = np.zeros_like(rowix, dtype=bool); col_bounds_ok = np.zeros_like(colix, dtype=bool)
-                        if np.any(row_finite_mask):
-                            row_bounds_ok[row_finite_mask] = np.abs(rowix[row_finite_mask]).astype(int) < len(sigsqtot)
-                        if np.any(col_finite_mask):
-                            col_bounds_ok[col_finite_mask] = np.abs(colix[col_finite_mask]).astype(int) < len(sigsqtot)
-                        valid_row_mask = nzrowix & row_finite_mask & row_bounds_ok
-                        valid_col_mask = nzcolix & col_finite_mask & col_bounds_ok
+                            spread = np.round(
+                                (np.abs(spread_raw) * (nshortcycle**2)) / (6 * costscale) * n_edges[:, None]
+                            ).astype(np.int16).ravel()
+                            sigsqtot = sigsq + spread
 
-                        rowstdgrid[valid_row_mask] = sigsqtot[np.abs(rowix[valid_row_mask].astype(int))]
-                        rowcost[:, 1::4] = rowstdgrid
-                        colstdgrid[valid_col_mask] = sigsqtot[np.abs(colix[valid_col_mask].astype(int))]
-                        colcost[:, 1::4] = colstdgrid
+                            if predef_flag:
+                                predef_col = predef_ix_dense[:, i1]
+                                if issparse(predef_col):
+                                    predef_col = predef_col.toarray().flatten().astype(bool)
+                                else:
+                                    predef_col = np.asarray(predef_col).flatten().astype(bool)
+                                sigsqtot[predef_col] = 1
 
-                        dph_col = dph_space_uw_dense[:, i1]
-                        if issparse(dph_col): dph_col = dph_col.toarray().flatten()
-                        else: dph_col = np.asarray(dph_col).flatten()
-                        dph_smooth_col = dph_smooth[:, i1]
-                        if issparse(dph_smooth_col): dph_smooth_col = dph_smooth_col.toarray().flatten()
-                        else: dph_smooth_col = np.asarray(dph_smooth_col).flatten()
-                        offset_cycle = np.nan_to_num((dph_col - dph_smooth_col) / (2 * np.pi))
+                            row_finite_mask = np.isfinite(rowix); col_finite_mask = np.isfinite(colix)
+                            row_bounds_ok = np.zeros_like(rowix, dtype=bool); col_bounds_ok = np.zeros_like(colix, dtype=bool)
+                            if np.any(row_finite_mask):
+                                row_bounds_ok[row_finite_mask] = np.abs(rowix[row_finite_mask]).astype(int) < len(sigsqtot)
+                            if np.any(col_finite_mask):
+                                col_bounds_ok[col_finite_mask] = np.abs(colix[col_finite_mask]).astype(int) < len(sigsqtot)
+                            valid_row_mask = nzrowix & row_finite_mask & row_bounds_ok
+                            valid_col_mask = nzcolix & col_finite_mask & col_bounds_ok
 
-                        offgrid_row = np.zeros(rowix.shape, dtype=np.int16)
-                        with np.errstate(divide='ignore', invalid='ignore'):
-                            offgrid_row[valid_row_mask] = np.round(
-                                offset_cycle[np.abs(rowix[valid_row_mask].astype(int))] *
-                                np.sign(rowix[valid_row_mask]) * nshortcycle).astype(np.int16)
-                        rowcost[:, 0::4] = -offgrid_row
+                            rowstdgrid[valid_row_mask] = sigsqtot[np.abs(rowix[valid_row_mask].astype(int))]
+                            rowcost[:, 1::4] = rowstdgrid
+                            colstdgrid[valid_col_mask] = sigsqtot[np.abs(colix[valid_col_mask].astype(int))]
+                            colcost[:, 1::4] = colstdgrid
 
-                        offgrid_col = np.zeros(colix.shape, dtype=np.int16)
-                        with np.errstate(divide='ignore', invalid='ignore'):
-                            offgrid_col[valid_col_mask] = np.round(
-                                offset_cycle[np.abs(colix[valid_col_mask].astype(int))] *
-                                np.sign(colix[valid_col_mask]) * nshortcycle).astype(np.int16)
-                        colcost[:, 0::4] = offgrid_col
+                            dph_col = dph_space_uw_dense[:, i1]
+                            if issparse(dph_col): dph_col = dph_col.toarray().flatten()
+                            else: dph_col = np.asarray(dph_col).flatten()
+                            dph_smooth_col = dph_smooth[:, i1]
+                            if issparse(dph_smooth_col): dph_smooth_col = dph_smooth_col.toarray().flatten()
+                            else: dph_smooth_col = np.asarray(dph_smooth_col).flatten()
+                            offset_cycle = np.nan_to_num((dph_col - dph_smooth_col) / (2 * np.pi))
 
-                        with open(f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/step6/snaphu.costinfile', 'wb') as fid:
-                            fid.write(rowcost.astype(np.int16).tobytes())
-                            fid.write(colcost.astype(np.int16).tobytes())
+                            offgrid_row = np.zeros(rowix.shape, dtype=np.int16)
+                            with np.errstate(divide='ignore', invalid='ignore'):
+                                offgrid_row[valid_row_mask] = np.round(
+                                    offset_cycle[np.abs(rowix[valid_row_mask].astype(int))] *
+                                    np.sign(rowix[valid_row_mask]) * nshortcycle).astype(np.int16)
+                            rowcost[:, 0::4] = -offgrid_row
 
-                        ifgw = ph[Z, i1].reshape(nrow, ncol)
-                        valid_mask_p = (Z >= 0) & (Z < ph.shape[0])
-                        phase_grid = np.full(Z.shape, np.nan, dtype=np.float32)
-                        phase_grid[valid_mask_p] = np.angle(ph[Z[valid_mask_p], i1]) * self.parms['lambda'] / 4 / np.pi * 1000
-                        plot_mask = (lon_grid != 0) & (lat_grid != 0) & (~np.isnan(phase_grid))
+                            offgrid_col = np.zeros(colix.shape, dtype=np.int16)
+                            with np.errstate(divide='ignore', invalid='ignore'):
+                                offgrid_col[valid_col_mask] = np.round(
+                                    offset_cycle[np.abs(colix[valid_col_mask].astype(int))] *
+                                    np.sign(colix[valid_col_mask]) * nshortcycle).astype(np.int16)
+                            colcost[:, 0::4] = offgrid_col
+
+                            with open(f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/step6/snaphu.costinfile', 'wb') as fid:
+                                fid.write(rowcost.astype(np.int16).tobytes())
+                                fid.write(colcost.astype(np.int16).tobytes())
+
+                            ifgw = ph[Z, i1].reshape(nrow, ncol)
+                            valid_mask_p = (Z >= 0) & (Z < ph.shape[0])
+                            phase_grid = np.full(Z.shape, np.nan, dtype=np.float32)
+                            phase_grid[valid_mask_p] = np.angle(ph[Z[valid_mask_p], i1]) * self.parms['lambda'] / 4 / np.pi * 1000
+                            plot_mask = (lon_grid != 0) & (lat_grid != 0) & (~np.isnan(phase_grid))
+                            plt.figure(figsize=(12, 6))
+                            plt.scatter(lon_grid[plot_mask], lat_grid[plot_mask], c=phase_grid[plot_mask], cmap='jet', s=0.5)
+                            plt.colorbar(label='Phase (mm)'); plt.xlabel('Longitude'); plt.ylabel('Latitude')
+                            plt.title(f'[BU] {days[i1]}'); plt.grid(True); plt.tight_layout()
+                            plt.savefig(os.path.join(self.config["processing_parameters"]["current_result"],
+                                                    self.patch_dir, f'img_results/6_{days[i1]}_bu.png'),
+                                    dpi=150, bbox_inches='tight')
+                            plt.close()
+
+                            self._writefloat(f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/step6/snaphu.in', np.angle(ifgw))
+                            output_file = f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/step6/snaphu.out'
+                            _step6_dir = os.path.normpath(os.path.join(
+                                self.config["processing_parameters"]["current_result"], self.patch_dir, "step6"
+                            ))
+                            snaphu_log = os.path.abspath(os.path.join(_step6_dir, "snaphu.log"))
+                            snaphu_config_abs = os.path.abspath(snaphu_config_path)
+                            _snaphu_bin = os.path.normpath(os.path.join(project_path, "modules", "snaphu", "bin"))
+                            _snaphu_name = "snaphu.exe" if platform.system() == "Windows" else "snaphu"
+                            _snaphu_cmd = os.path.join(_snaphu_bin, _snaphu_name)
+                            if not os.path.isfile(_snaphu_cmd):
+                                _snaphu_cmd = _snaphu_name
+                            try:
+                                with open(snaphu_log, "wb") as logf:
+                                    result = subprocess.run(
+                                        [_snaphu_cmd, "-f", snaphu_config_abs, str(ncol)],
+                                        cwd=_snaphu_bin,
+                                        stdout=logf,
+                                        stderr=subprocess.STDOUT,
+                                    )
+                                if result.returncode != 0:
+                                    raise RuntimeError(f"SNAPHU failed with return code {result.returncode}")
+                            finally:
+                                if os.path.isdir(_step6_dir):
+                                    for file in os.listdir(_step6_dir):
+                                        if file.startswith("snaphu_tiles_"):
+                                            shutil.rmtree(os.path.join(_step6_dir, file))
+
+                            if not os.path.exists(output_file):
+                                raise FileNotFoundError(f"SNAPHU output file not found: {output_file}")
+                            ifguw = np.fromfile(output_file, dtype=np.float32).reshape((nrow, ncol))
+
+                        # ── Common: MSD, optional retry, extract PS, after-plot, store ──
+                        msd[i1] = _compute_msd_grid(ifguw)
+
+                        # Retry IRLS with tighter convergence for high-MSD interferograms
+                        _msd_retry_thresh = float(self.parms.get('unwrap_msd_retry_thresh', 0.6))
+                        if (unwrap_method.upper() == 'IRLS_REFINED'
+                                and not np.isnan(msd[i1, 0])
+                                and float(msd[i1, 0]) > _msd_retry_thresh):
+                            _retry_unwrapped, rms_retry = _direct_solver._irls_core(
+                                phase, weights=costs_i,
+                                init_guess=ifguw.ravel(),
+                                max_iter=_irls_config.irls_iter * 3,
+                                target_rms=_irls_config.irls_target_rms * 0.1,
+                                epsilon=_irls_config.irls_epsilon * 0.1,
+                            )
+                            _retry_ifguw = RefinedIRLSSolver._fix_streak_artifacts(
+                                phase, _retry_unwrapped.reshape(nrow, ncol)
+                            )
+                            _msd_after = _compute_msd_grid(_retry_ifguw)
+                            if not np.isnan(_msd_after) and _msd_after < float(msd[i1, 0]):
+                                pbar.write(
+                                    f'         -> IFG {days[i1]}: MSD retry '
+                                    f'{float(msd[i1, 0]):.4f} → {_msd_after:.4f} rad²  '
+                                    f'({float(np.sqrt(msd[i1, 0]) * self.parms["lambda"] / (4 * np.pi) * 1000):.2f}'
+                                    f' → {float(np.sqrt(_msd_after) * self.parms["lambda"] / (4 * np.pi) * 1000):.2f} mm)'
+                                )
+                                ifguw = _retry_ifguw
+                                msd[i1] = _msd_after
+                                if np.isfinite(rms_retry):
+                                    irls_pcg_rms = float(rms_retry)
+
+                        ps_ifguw = ifguw[row_idx, col_idx].ravel()
+
+                        ifg_std_val = ifgstd['ifg_std'].flatten()[i1] * self.parms['lambda'] / 4 / 180.0 * 1000
                         plt.figure(figsize=(12, 6))
-                        plt.scatter(lon_grid[plot_mask], lat_grid[plot_mask], c=phase_grid[plot_mask], cmap='jet', s=0.5)
-                        plt.colorbar(label='Phase (mm)'); plt.xlabel('Longitude'); plt.ylabel('Latitude')
-                        plt.title(f'[BU] {days[i1]}'); plt.grid(True); plt.tight_layout()
+                        plot_mask = (lon_grid != 0) & (lat_grid != 0) & (~np.isnan(ifguw))
+                        plt.scatter(lon_grid[plot_mask], lat_grid[plot_mask], c=ifguw[plot_mask] * self.parms['lambda'] / 4 / np.pi * 1000, cmap='jet_r', s=0.5)
+                        plt.colorbar(label='Unwrapped Phase (mm)'); plt.xlabel('Longitude'); plt.ylabel('Latitude')
+                        plt.title(f'[AU] {days[i1]} - Std: {float(ifg_std_val):.2f} mm, MSD: {float(np.sqrt(msd[i1, 0]) * self.parms["lambda"] / (4 * np.pi) * 1000):.2f} mm')
+                        plt.grid(True); plt.tight_layout()
                         plt.savefig(os.path.join(self.config["processing_parameters"]["current_result"],
-                                                self.patch_dir, f'img_results/6_{days[i1]}_bu.png'),
+                                                self.patch_dir, f'img_results/6_{days[i1]}_au.png'),
                                 dpi=150, bbox_inches='tight')
                         plt.close()
 
-                        self._writefloat(f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/step6/snaphu.in', np.angle(ifgw))
-                        output_file = f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/step6/snaphu.out'
-                        original_dir = os.getcwd()
+                        ph_uw[:, i1] = ps_ifguw.ravel()
+                        if unwrap_method.upper() == 'IRLS_REFINED':
+                            irls_refined_rms_residuals.append((str(days[i1]), float(irls_pcg_rms)))
+                        pbar.set_postfix({'MSD': f'{np.sqrt(msd[i1, 0]):.4f}', 'Failed': len(failed_ifgs)})
+                        pbar.update(1)
                         try:
-                            os.chdir(f'{self.config["project_definition"]["project_folder"]}/modules/snaphu/bin/')
-                            cmdstr = f'snaphu -f {snaphu_config_path} {ncol} > {self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/step6/snaphu.log'
-                            result = subprocess.run(cmdstr, shell=True, capture_output=False, text=True,
-                                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                            if result.returncode != 0:
-                                raise RuntimeError(f"SNAPHU failed with return code {result.returncode}")
-                        finally:
-                            for file in os.listdir(f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/step6'):
-                                if file.startswith('snaphu_tiles_'):
-                                    shutil.rmtree(os.path.join(f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/step6', file))
-                            os.chdir(original_dir)
+                            sio.savemat(
+                                ck_stat_path,
+                                _unwrap_ckpt_pack(
+                                    ph_uw, n_ps, n_ifg, i1 + 1,
+                                    cur_subtr_stat, cur_backend_stat, ph_hash_stat,
+                                    msd=msd,
+                                ),
+                                do_compression=True,
+                            )
+                        except Exception as _ck_e:
+                            print(f'            Warning: STAT IFG checkpoint save failed: {_ck_e}')
 
-                        if not os.path.exists(output_file):
-                            raise FileNotFoundError(f"SNAPHU output file not found: {output_file}")
-                        ifguw = np.fromfile(output_file, dtype=np.float32).reshape((nrow, ncol))
+                    except Exception as e:
+                        import traceback
+                        error_details = traceback.format_exc()
+                        failed_ifgs.append((i1, str(e)))
+                        pbar.set_postfix({'Failed': len(failed_ifgs), 'Last_Error': str(e)[:30]})
+                        pbar.update(1)
+                        print(f'\n         -> Warning: IFG {i1} failed: {e}')
+                        print(f'         -> Error traceback:\n{error_details}')
+                        continue
 
-                    # ── Common: extract PS, MSD, after-plot, store ──────────────
-                    ps_ifguw = ifguw[row_idx, col_idx].ravel()
-                    ifg_diff1 = ifguw[:-1, :] - ifguw[1:, :]; ifg_diff1 = ifg_diff1[ifg_diff1 != 0]
-                    ifg_diff2 = ifguw[:, :-1] - ifguw[:, 1:]; ifg_diff2 = ifg_diff2[ifg_diff2 != 0]
-                    if ifg_diff1.size + ifg_diff2.size > 0:
-                        msd[i1] = (np.sum(ifg_diff1**2) + np.sum(ifg_diff2**2)) / (ifg_diff1.size + ifg_diff2.size)
-                    else:
-                        msd[i1] = np.nan
+            # IRLS_REFINED: write PCG RMS report (same rad unit as irls_rms_residual_report.txt for grid IRLS)
+            if unwrap_method.upper() == 'IRLS_REFINED' and irls_refined_rms_residuals:
+                _step6_rpt = os.path.join(
+                    self.config["processing_parameters"]["current_result"], self.patch_dir, "step6"
+                )
+                os.makedirs(_step6_rpt, exist_ok=True)
+                _rpt_path = os.path.join(_step6_rpt, "irls_refined_rms_residual_report.txt")
+                with open(_rpt_path, "w", encoding="utf-8") as _rf:
+                    _rf.write("IRLS_REFINED — PCG residual RMS (last inner PCG iteration), per IFG\n")
+                    _rf.write("(Comparable to irls_rms_residual_report.txt from grid IRLS; units: rad)\n")
+                    _rf.write("=" * 60 + "\n")
+                    _rf.write(f"Total IFGs recorded: {len(irls_refined_rms_residuals)}\n")
+                    _rf.write("=" * 60 + "\n\n")
+                    _rf.write(f"{'IFG ID':<30} {'PCG RMS residual (rad)':<24}\n")
+                    _rf.write("-" * 60 + "\n")
+                    _rms_vals = []
+                    for _lbl, _rv in irls_refined_rms_residuals:
+                        try:
+                            _fv = float(_rv)
+                            if np.isfinite(_fv):
+                                _rms_vals.append(_fv)
+                            _rf.write(f"{_lbl:<30} {_fv:<24.6e}\n")
+                        except (TypeError, ValueError):
+                            _rf.write(f"{_lbl:<30} {'NaN':<24}\n")
+                    _rf.write("-" * 60 + "\n")
+                    if _rms_vals:
+                        _rf.write("\nStatistics:\n")
+                        _rf.write(f"  Mean PCG RMS: {np.mean(_rms_vals):.6e} rad\n")
+                        _rf.write(f"  Median PCG RMS: {np.median(_rms_vals):.6e} rad\n")
+                        _rf.write(f"  Min PCG RMS: {np.min(_rms_vals):.6e} rad\n")
+                        _rf.write(f"  Max PCG RMS: {np.max(_rms_vals):.6e} rad\n")
+                        _rf.write(f"  Std PCG RMS: {np.std(_rms_vals):.6e} rad\n")
+                        _rf.write("\n")
+                print(f"         -> Wrote {_rpt_path}")
 
-                    ifg_std_val = ifgstd['ifg_std'].flatten()[i1] * self.parms['lambda'] / 4 / 180.0 * 1000
-                    plt.figure(figsize=(12, 6))
-                    plot_mask = (lon_grid != 0) & (lat_grid != 0) & (~np.isnan(ifguw))
-                    plt.scatter(lon_grid[plot_mask], lat_grid[plot_mask], c=ifguw[plot_mask] * self.parms['lambda'] / 4 / np.pi * 1000, cmap='jet_r', s=0.5)
-                    plt.colorbar(label='Unwrapped Phase (mm)'); plt.xlabel('Longitude'); plt.ylabel('Latitude')
-                    plt.title(f'[AU] {days[i1]} - Std: {float(ifg_std_val):.2f} mm, MSD: {float(msd[i1][0] * self.parms["lambda"] / 4 / 180.0 * 1000):.2f} mm')
-                    plt.grid(True); plt.tight_layout()
-                    plt.savefig(os.path.join(self.config["processing_parameters"]["current_result"],
-                                            self.patch_dir, f'img_results/6_{days[i1]}_au.png'),
-                            dpi=150, bbox_inches='tight')
-                    plt.close()
-
-                    ph_uw[:, i1] = ps_ifguw.ravel()
-                    pbar.set_postfix({'MSD': f'{msd[i1][0]:.4f}', 'Failed': len(failed_ifgs)})
-                    pbar.update(1)
-
-                except Exception as e:
-                    import traceback
-                    error_details = traceback.format_exc()
-                    failed_ifgs.append((i1, str(e)))
-                    pbar.set_postfix({'Failed': len(failed_ifgs), 'Last_Error': str(e)[:30]})
-                    pbar.update(1)
-                    print(f'\n         -> Warning: IFG {i1} failed: {e}')
-                    print(f'         -> Error traceback:\n{error_details}')
-                    continue
-
-        # Shutdown CPU thread pool
-        if unwrap_method.upper() == 'IRLS_REFINED':
-            _cpu_pool.shutdown(wait=False)
+            # Shutdown sequential prefetch pool (Refined IRLS sequential path only)
+            if unwrap_method.upper() == 'IRLS_REFINED' and _cpu_pool is not None:
+                _cpu_pool.shutdown(wait=False)
                     
         if failed_ifgs:
             print(f'         -> Warning: {len(failed_ifgs)} interferograms failed to process')
@@ -6151,7 +6907,32 @@ class StaMPSStep:
             uw['ph_in_predef'] = uw['ph_in_predef'] + np.tile(meandiff, (n_ps, 1))
             ph_uw[predef_ix] = uw['ph_in_predef'][predef_ix]
 
-        sio.savemat(f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/step6/uw_phaseuw.mat', {'ph_uw': ph_uw, 'msd': msd, 'lonlat': np.column_stack([ps_lons_v, ps_lats_v])})
+        _lonlat_out = ps2['lonlat'] if stat_skip_all else np.column_stack([ps_lons_v, ps_lats_v])
+        if not stat_skip_all:
+            _uw_mat = {
+                'ph_uw': ph_uw,
+                'msd': msd,
+                'lonlat': _lonlat_out,
+                'subtr_tropo': cur_subtr_stat,
+                'unwrap_backend': cur_backend_stat,
+                'phase_hash': ph_hash_stat if ph_hash_stat else '',
+            }
+            if unwrap_method.upper() == 'IRLS_REFINED' and irls_refined_rms_residuals:
+                _uw_mat['irls_refined_ifg_labels'] = np.array(
+                    [x[0] for x in irls_refined_rms_residuals], dtype=object
+                )
+                _uw_mat['irls_refined_pcg_rms_rad'] = np.array(
+                    [x[1] for x in irls_refined_rms_residuals], dtype=np.float64
+                )
+            sio.savemat(
+                f'{self.config["processing_parameters"]["current_result"]}/{self.patch_dir}/step6/uw_phaseuw.mat',
+                _uw_mat,
+            )
+            if os.path.exists(ck_stat_path):
+                try:
+                    os.remove(ck_stat_path)
+                except OSError:
+                    pass
 
         return ph_uw, msd
     
@@ -6168,7 +6949,7 @@ class StaMPSStep:
         else:
             single_master_flag = True
             
-        valid_options = ['la_flag', 'scf_flag', 'master_day', 'grid_size', 'prefilt_win', 'time_win', 'unwrap_method', 'temporal_irls_lambda', 'temporal_irls_max_iter', 'temporal_irls_tol', 'goldfilt_flag', 'lowfilt_flag', 'gold_alpha', 'n_trial_wraps', 'temp', 'n_temp_wraps', 'max_bperp_for_temp_est', 'variance', 'ph_uw_predef']
+        valid_options = ['la_flag', 'scf_flag', 'master_day', 'grid_size', 'prefilt_win', 'time_win', 'unwrap_method', 'temporal_irls_lambda', 'temporal_irls_max_iter', 'temporal_irls_tol', 'goldfilt_flag', 'lowfilt_flag', 'gold_alpha', 'n_trial_wraps', 'temp', 'n_temp_wraps', 'max_bperp_for_temp_est', 'variance', 'ph_uw_predef', 'unwrap_parallel']
         invalid_options = set(options.keys()) - set(valid_options)
         if len(invalid_options) > 0:
             raise ValueError(f"Invalid options: {invalid_options}")
@@ -6956,12 +7737,12 @@ class StaMPSStep:
         except Exception as e:
             raise RuntimeError(f"Failed to load required MAT files: {e}")
         ps2 = sio.loadmat(os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, 'step4/ps2.mat'))
-        
-        ph = uw['ph']  # Gridded phase data
-        grid_ij = uw['grid_ij']
-        nzix = uw['nzix'].astype(bool)
+
         n_ps = ps2['n_ps'][0][0]
         n_ifg = uw['n_ifg'][0][0]
+        ph = _unwrap_ph_grid_2d(uw['ph'], n_ps, n_ifg)  # Gridded phase data
+        grid_ij = uw['grid_ij']
+        nzix = uw['nzix'].astype(bool)
         Z = ui['Z']  # Grid to PS mapping
         
         # Get IFG names
@@ -6984,11 +7765,15 @@ class StaMPSStep:
         lons_plot = ps2['lonlat'][:, 0]
         lats_plot = ps2['lonlat'][:, 1]
         
-        # Checkpoint file for unwrapping progress
+        # Checkpoint file for unwrapping progress (IFG-level resume; invalidated on subtr_tropo / backend / phase change)
         step6_dir = os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, 'step6')
         os.makedirs(step6_dir, exist_ok=True)
-        checkpoint_file = os.path.join(step6_dir, 'uw_irls_checkpoint.mat')
+        checkpoint_file = os.path.join(step6_dir, UNWRAP_IFG_CHECKPOINT_FILE)
+        legacy_checkpoint_file = os.path.join(step6_dir, UNWRAP_LEGACY_IRLS_CHECKPOINT_FILE)
         final_output_file = os.path.join(step6_dir, 'uw_phaseuw.mat')
+        self.parms.load()
+        cur_subtr_unwrap = _unwrap_norm_subtr(self.parms.get('subtr_tropo', 'n'))
+        cur_backend_irls = UNWRAP_BACKEND_IRLS_GRID
         
         # Input files that determine if unwrapping should be reset
         input_files = [
@@ -7026,106 +7811,87 @@ class StaMPSStep:
         if os.path.exists(final_output_file) and not input_modified:
             try:
                 final_data = sio.loadmat(final_output_file, squeeze_me=True)
-                if 'ph_uw' in final_data:
-                    final_ph_uw = final_data['ph_uw']
-                    # Check if dimensions match and all IFGs are unwrapped
-                    if final_ph_uw.shape == (n_ps, n_ifg):
-                        # Check if all IFGs have been unwrapped (non-zero values)
-                        unwrapped_ifgs = np.sum(np.any(final_ph_uw != 0, axis=0))
-                        if unwrapped_ifgs == n_ifg:
-                            # Check if phase hash matches (if available)
-                            if phase_hash is not None and 'phase_hash' in final_data:
-                                saved_hash = str(final_data['phase_hash'])
-                                if saved_hash == phase_hash:
-                                    unwrapping_complete = True
-                                    print(f"         -> Unwrapping already complete ({unwrapped_ifgs}/{n_ifg} IFGs unwrapped)")
-                                    print(f"         -> Skipping unwrapping, loading existing results...")
-                                    ph_uw_all = final_ph_uw.astype(np.float32)
-                                    # Load RMS residuals if available
-                                    rms_residuals = []
-                                    if 'rms_residuals' in final_data:
-                                        rms_data = final_data['rms_residuals']
-                                        # Handle different formats from .mat file
-                                        if isinstance(rms_data, np.ndarray):
-                                            if rms_data.dtype.names:  # Structured array
-                                                rms_residuals = [(str(row[0]), float(row[1])) for row in rms_data]
-                                            elif rms_data.ndim == 0:  # Scalar
-                                                rms_residuals = []
-                                            else:
-                                                # Try to convert to list of tuples
-                                                try:
-                                                    rms_residuals = rms_data.tolist()
-                                                    # Ensure it's a list of tuples
-                                                    if rms_residuals and not isinstance(rms_residuals[0], tuple):
-                                                        rms_residuals = []
-                                                except:
-                                                    rms_residuals = []
-                                        elif isinstance(rms_data, list):
-                                            # Ensure it's a list of tuples
-                                            if rms_data and isinstance(rms_data[0], (tuple, list)):
-                                                rms_residuals = [(str(t[0]), float(t[1])) if len(t) >= 2 else (str(t[0]), np.nan) for t in rms_data]
-                                            else:
-                                                rms_residuals = []
-                                else:
-                                    print(f"         -> Phase data hash mismatch, resetting unwrapping...")
-                            elif phase_hash is None:
-                                # If we can't compute hash, trust timestamp check
-                                unwrapping_complete = True
-                                print(f"         -> Unwrapping already complete ({unwrapped_ifgs}/{n_ifg} IFGs unwrapped)")
-                                print(f"         -> Skipping unwrapping, loading existing results...")
-                                ph_uw_all = final_ph_uw.astype(np.float32)
+                if _unwrap_final_skip_ok(
+                    final_data, n_ps, n_ifg, cur_subtr_unwrap, cur_backend_irls, phase_hash,
+                ):
+                    ph_uw_all = final_data['ph_uw'].astype(np.float32)
+                    rms_residuals = []
+                    if 'rms_residuals' in final_data:
+                        rms_data = final_data['rms_residuals']
+                        if isinstance(rms_data, np.ndarray):
+                            if rms_data.dtype.names:
+                                rms_residuals = [(str(row[0]), float(row[1])) for row in rms_data]
+                            elif rms_data.ndim == 0:
                                 rms_residuals = []
+                            else:
+                                try:
+                                    rms_residuals = rms_data.tolist()
+                                    if rms_residuals and not isinstance(rms_residuals[0], tuple):
+                                        rms_residuals = []
+                                except Exception:
+                                    rms_residuals = []
+                        elif isinstance(rms_data, list):
+                            if rms_data and isinstance(rms_data[0], (tuple, list)):
+                                rms_residuals = [(str(t[0]), float(t[1])) if len(t) >= 2 else (str(t[0]), np.nan) for t in rms_data]
+                            else:
+                                rms_residuals = []
+                    unwrapping_complete = True
+                    print(f"         -> IRLS grid unwrapping already complete ({n_ifg}/{n_ifg} IFGs), subtr_tropo={cur_subtr_unwrap}; skipping.")
+                elif phase_hash is not None and 'phase_hash' in final_data:
+                    if str(final_data['phase_hash']) != str(phase_hash):
+                        print(f"         -> Phase data hash mismatch, resetting unwrapping...")
             except Exception as e:
                 print(f"         -> Warning: Could not verify final output ({e}), will check checkpoint...")
         
         # If input was modified, remove old checkpoint and output to force fresh unwrapping
         if input_modified:
-            if os.path.exists(checkpoint_file):
-                try:
-                    os.remove(checkpoint_file)
-                    print(f"         -> Removed old checkpoint file (input data changed)")
-                except Exception as e:
-                    print(f"         -> Warning: Could not remove checkpoint file: {e}")
+            for _ck in (checkpoint_file, legacy_checkpoint_file):
+                if os.path.exists(_ck):
+                    try:
+                        os.remove(_ck)
+                        print(f"         -> Removed checkpoint {os.path.basename(_ck)} (input data changed)")
+                    except Exception as e:
+                        print(f"         -> Warning: Could not remove checkpoint file: {e}")
         
         # If not complete, try to load checkpoint
         if not unwrapping_complete:
             checkpoint_loaded = False
-            if os.path.exists(checkpoint_file):
+            for _ck_path, _req_b in (
+                (checkpoint_file, True),
+                (legacy_checkpoint_file, False),
+            ):
+                checkpoint_data = _unwrap_ckpt_load_valid(
+                    _ck_path, n_ps, n_ifg, cur_subtr_unwrap, cur_backend_irls, phase_hash, require_backend=_req_b
+                )
+                if checkpoint_data is None:
+                    continue
+                if _ck_path == legacy_checkpoint_file:
+                    lb = _unwrap_mat_get_str(checkpoint_data, 'unwrap_backend', None)
+                    if lb is not None and str(lb) != UNWRAP_BACKEND_IRLS_GRID:
+                        continue
+                    if str(cur_backend_irls) != UNWRAP_BACKEND_IRLS_GRID:
+                        continue
                 try:
-                    checkpoint_data = sio.loadmat(checkpoint_file, squeeze_me=True)
-                    # Validate checkpoint data
-                    if ('ph_uw_all' in checkpoint_data and 'n_ps' in checkpoint_data and 
-                        'n_ifg' in checkpoint_data and 'start_ifg' in checkpoint_data):
-                        checkpoint_n_ps = int(checkpoint_data['n_ps'])
-                        checkpoint_n_ifg = int(checkpoint_data['n_ifg'])
-                        checkpoint_start_ifg = int(checkpoint_data['start_ifg'])
-                        
-                        # Verify dimensions match
-                        if checkpoint_n_ps == n_ps and checkpoint_n_ifg == n_ifg:
-                            ph_uw_all = checkpoint_data['ph_uw_all'].astype(np.float32)
-                            if 'rms_residuals' in checkpoint_data:
-                                rms_data = checkpoint_data['rms_residuals']
-                                # Handle different formats (list, array, etc.)
-                                if isinstance(rms_data, np.ndarray):
-                                    if rms_data.dtype.names:  # Structured array
-                                        rms_residuals = [(str(row[0]), float(row[1])) for row in rms_data]
-                                    else:
-                                        rms_residuals = rms_data.tolist()
-                                elif isinstance(rms_data, list):
-                                    rms_residuals = rms_data
-                                else:
-                                    rms_residuals = []
+                    ph_uw_all = checkpoint_data['ph_uw_all'].astype(np.float32)
+                    if 'rms_residuals' in checkpoint_data:
+                        rms_data = checkpoint_data['rms_residuals']
+                        if isinstance(rms_data, np.ndarray):
+                            if rms_data.dtype.names:
+                                rms_residuals = [(str(row[0]), float(row[1])) for row in rms_data]
                             else:
-                                rms_residuals = []
-                            start_ifg = checkpoint_start_ifg
-                            checkpoint_loaded = True
-                            print(f"         -> Loaded unwrapping checkpoint (resuming from IFG {start_ifg}/{n_ifg})")
+                                rms_residuals = rms_data.tolist()
+                        elif isinstance(rms_data, list):
+                            rms_residuals = rms_data
                         else:
-                            print(f"         -> Warning: Checkpoint dimensions mismatch (PS: {checkpoint_n_ps} vs {n_ps}, IFG: {checkpoint_n_ifg} vs {n_ifg}), starting fresh...")
+                            rms_residuals = []
                     else:
-                        print(f"         -> Warning: Checkpoint file missing required fields, starting fresh...")
+                        rms_residuals = []
+                    start_ifg = int(checkpoint_data['start_ifg'])
+                    checkpoint_loaded = True
+                    print(f"         -> Loaded unwrapping checkpoint (resuming from IFG {start_ifg}/{n_ifg}, subtr_tropo={cur_subtr_unwrap})")
+                    break
                 except Exception as e:
-                    print(f"         -> Warning: Failed to load checkpoint ({e}), starting fresh...")
+                    print(f"         -> Warning: Failed to apply checkpoint ({e}), trying next...")
             
             # Initialize arrays if checkpoint not loaded
             if not checkpoint_loaded:
@@ -7192,7 +7958,7 @@ class StaMPSStep:
                 return i, ifg_id, ps_unwrapped_col, rms_residual
             
             # Determine if we should use parallel processing
-            unwrap_parallel = options.get('unwrap_parallel', True)
+            unwrap_parallel = _unwrap_parallel_bool(options.get('unwrap_parallel', True))
             n_ifgs_to_process = n_ifg - start_ifg
             
             if unwrap_parallel and n_ifgs_to_process > 1:
@@ -7232,13 +7998,16 @@ class StaMPSStep:
                             
                             # Save checkpoint after each batch
                             try:
-                                sio.savemat(checkpoint_file, {
-                                    'ph_uw_all': ph_uw_all,
-                                    'rms_residuals': rms_residuals,
-                                    'n_ps': n_ps,
-                                    'n_ifg': n_ifg,
-                                    'start_ifg': batch_indices[-1] + 1  # Next IFG to process
-                                }, do_compression=True)
+                                sio.savemat(
+                                    checkpoint_file,
+                                    _unwrap_ckpt_pack(
+                                        ph_uw_all, n_ps, n_ifg,
+                                        batch_indices[-1] + 1,
+                                        cur_subtr_unwrap, cur_backend_irls, phase_hash,
+                                        rms_residuals=rms_residuals,
+                                    ),
+                                    do_compression=True,
+                                )
                             except Exception as e:
                                 print(f"            Warning: Failed to save checkpoint: {e}")
             else:
@@ -7257,13 +8026,15 @@ class StaMPSStep:
                     
                     # Save checkpoint after each IFG
                     try:
-                        sio.savemat(checkpoint_file, {
-                            'ph_uw_all': ph_uw_all,
-                            'rms_residuals': rms_residuals,
-                            'n_ps': n_ps,
-                            'n_ifg': n_ifg,
-                            'start_ifg': i + 1
-                        }, do_compression=True)
+                        sio.savemat(
+                            checkpoint_file,
+                            _unwrap_ckpt_pack(
+                                ph_uw_all, n_ps, n_ifg, i + 1,
+                                cur_subtr_unwrap, cur_backend_irls, phase_hash,
+                                rms_residuals=rms_residuals,
+                            ),
+                            do_compression=True,
+                        )
                     except Exception as e:
                         print(f"            Warning: Failed to save checkpoint: {e}")
         
@@ -7332,15 +8103,17 @@ class StaMPSStep:
                     'lonlat': lonlat,
                     'rms_residuals': rms_residuals,
                     'unwrapping_complete': True,
-                    'phase_hash': phase_hash if phase_hash else ''
+                    'phase_hash': phase_hash if phase_hash else '',
+                    'subtr_tropo': cur_subtr_unwrap,
+                    'unwrap_backend': cur_backend_irls,
                 }, do_compression=True)
                 
-                # Remove checkpoint file since unwrapping is complete
-                if os.path.exists(checkpoint_file):
-                    try:
-                        os.remove(checkpoint_file)
-                    except Exception as e:
-                        print(f"         -> Warning: Could not remove checkpoint file: {e}")
+                for _rm in (checkpoint_file, legacy_checkpoint_file):
+                    if os.path.exists(_rm):
+                        try:
+                            os.remove(_rm)
+                        except Exception as e:
+                            print(f"         -> Warning: Could not remove checkpoint file: {e}")
             except Exception as e:
                 print(f"         -> Warning: Failed to save final output: {e}")
         
@@ -7454,9 +8227,10 @@ class StaMPSStep:
             # print(f"            -> Saved corrected unwrapped phase to: {corrected_filename}")
         
         return ph_uw_all, np.zeros((n_ifg, 1))
-    
+
     def _ps_unwrap(self):
         print("   -> Unwrapping...")
+        self.parms.load()
         small_baseline_flag = self.parms.get('small_baseline_flag')
         unwrap_patch_phase = self.parms.get('unwrap_patch_phase')
         scla_deramp = self.parms.get('scla_deramp')
@@ -7479,14 +8253,14 @@ class StaMPSStep:
         ps = sio.loadmat(psname)
 
         # Get drop_ifg_index and unwrap_ifg_index
-        drop_ifg_index = self.parms.get('drop_ifg_index')
+        # drop_ifg_index is 1-based (MATLAB convention): IFG columns to exclude from unwrap
+        drop_ifg_index = self.parms.get('drop_ifg_index') or []
+        n_ifg_ps = int(ps['n_ifg'][0][0])
         if len(list(drop_ifg_index)) > 0:
-            unwrap_ifg_index = []
-            for idx in drop_ifg_index:
-                if not idx - 1 in np.arange(ps['n_ifg'][0][0]):
-                    unwrap_ifg_index.append(idx - 1)
+            drop_ix = np.asarray(drop_ifg_index, dtype=int).ravel() - 1
+            unwrap_ifg_index = list(np.setdiff1d(np.arange(n_ifg_ps), drop_ix))
         else:
-            unwrap_ifg_index = list(np.arange(ps['n_ifg'][0][0]))
+            unwrap_ifg_index = list(np.arange(n_ifg_ps))
 
         # Load baseline data
         if os.path.exists(bpname):
@@ -7575,9 +8349,9 @@ class StaMPSStep:
         # Handle slave APS subtraction (ONLY in step6(y), i.e., when subtr_tropo='y')
         # Subtract slave APS after SCLA and master AOE have been subtracted
         if os.path.exists(f'{os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, apsname)}') and subtr_tropo == 'y':
-            print('      -> Subtracting Slave APS...')
             aps = sio.loadmat(f'{os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, apsname)}')
-            aps_corr = self._ps_plot_tca(aps, aps_name)[0]
+            aps_corr, fig_name_tca, _ = self._ps_plot_tca(aps, aps_name)
+            print(f'      -> Subtracting Slave APS{fig_name_tca}...')
             ph_w = ph_w * np.exp(-1j * aps_corr)
             self.aps_subtracted_in_unwrap = True  # Mark that APS was subtracted
 
@@ -7593,7 +8367,8 @@ class StaMPSStep:
             'goldfilt_flag': self.parms['unwrap_prefilter_flag'],
             'gold_alpha': self.parms['unwrap_gold_alpha'],
             'la_flag': self.parms['unwrap_la_error_flag'],
-            'scf_flag': self.parms['unwrap_spatial_cost_func_flag']
+            'scf_flag': self.parms['unwrap_spatial_cost_func_flag'],
+            'unwrap_parallel': _unwrap_parallel_bool(self.parms.get('unwrap_parallel', True)),
         })
 
         # Calculate max K
@@ -7640,8 +8415,10 @@ class StaMPSStep:
             n_cols = int(np.ceil((ps['xy'][:, 1].max() - min_x + 1e-3) / grid_size))
         
         # Handle user's unwrap_method setting - prioritize user's choice first
-        user_method = options.get('unwrap_method', '').upper()
-        
+        um = options.get('unwrap_method', '3D')
+        user_method = str(um).upper() if um is not None else '3D'
+        allow_grid_auto = _unwrap_grid_auto_enabled(self.parms)
+
         # Priority 1: If user explicitly set a method, use it (ignore grid size)
         if user_method == 'IRLS':
             # User explicitly chose IRLS - respect their choice regardless of grid size
@@ -7658,24 +8435,31 @@ class StaMPSStep:
             else:
                 options['unwrap_method'] = '3D'
             print(f"      -> Using SNAPHU unwrapping as specified by user (grid size: {n_rows} x {n_cols})")
+        elif not allow_grid_auto:
+            # unwrap_snaphu=false: keep parms unwrap_method (IRLS vs IRLS_REFINED vs 3D/3D_QUICK, etc.)
+            options['unwrap_method'] = self.parms.get('unwrap_method', um)
+            print(
+                f"      -> unwrap_snaphu=false: using unwrap_method={options['unwrap_method']} "
+                f"(grid {n_rows} x {n_cols}; no grid-based IRLS/SNAPHU auto-select)"
+            )
         else:
-            # Priority 2: If no explicit method set, auto-select based on grid size
+            # Priority 2: unwrap_snaphu=true — auto-select based on grid size when method is generic
             auto_select_irls = (n_rows >= 1000) and (n_cols >= 1000)
-            
+
             if auto_select_irls:
-                # Grid is large, auto-select IRLS
                 print(f"      -> Auto-selecting IRLS unwrapping (grid size: {n_rows} x {n_cols} >= 1000)")
                 options['unwrap_method'] = 'IRLS'
             else:
-                # Grid is small, use SNAPHU
                 print(f"      -> Auto-selecting SNAPHU unwrapping (grid size: {n_rows} x {n_cols} < 1000)")
                 if small_baseline_flag != 'y':
                     options['unwrap_method'] = '3D_FULL'
                 else:
                     options['unwrap_method'] = '3D'
 
+        ph_w_in = ph_w[:, unwrap_ifg_index]
+
         # Perform unwrapping (IRLS/SNAPHU selection is handled in _uw_3d)
-        ph_uw_some, msd_some = self._uw_3d(ph_w[:, unwrap_ifg_index], ps['xy'], day,
+        ph_uw_some, msd_some = self._uw_3d(ph_w_in, ps['xy'], day,
                                             ifgday_ix[unwrap_ifg_index, :],
                                             ps['bperp'][:, unwrap_ifg_index][0], options)
 
@@ -7797,6 +8581,12 @@ class StaMPSStep:
             # ERA parameters
             'era_datapath': None,
             'era_data_type': 'ECMWF',
+            # ERA5 via Copernicus CDS (see stamps.aps_ecmwf in in.json; merged into this file)
+            'UTC_sat': '06:00:00',
+            'region_buffer_deg': 2.0,
+            'cds_auto_download': False,
+            'cds_dataset': 'reanalysis-era5-pressure-levels',
+            'cds_pressure_levels': None,
             
             # GACOS parameters
             'gacos_datapath': None,
@@ -7973,6 +8763,52 @@ class StaMPSStep:
         # Save the results
         save_name = os.path.join(save_path, f'step6/tca{psver}.mat' if small_baseline_flag != 'y' else f'step6/tca_sb{psver}.mat')
         sio.savemat(save_name, {'ph_tropo_linear': ph_tropo_linear})
+
+    def _ensure_tca_for_tropo_method(self, apsname):
+        """Ensure ``tca*.mat`` exists: linear APS, or ERA5+linear when ``tropo_method`` requests ERA5 (PS mode only)."""
+        self.parms.load()
+        small_baseline_flag = self.parms.get('small_baseline_flag', 'n')
+        if small_baseline_flag == 'y':
+            if not os.path.exists(apsname):
+                print(f"         -> TCA ({apsname}) not found, computing linear APS...")
+                self._aps_linear()
+            return
+
+        tropo_method = self.parms.get('tropo_method', 'a_l')
+        need_era5 = _tropo_method_uses_era5(tropo_method)
+        has_file = os.path.exists(apsname)
+        era5_ok = False
+        if has_file and need_era5:
+            try:
+                _a = sio.loadmat(apsname)
+                era5_ok = 'ph_tropo_era5' in _a
+            except Exception:
+                era5_ok = False
+
+        if has_file and need_era5 and era5_ok:
+            return
+        if has_file and not need_era5:
+            return
+
+        if need_era5:
+            print(f"         -> ERA5 TCA ({apsname}) missing or incomplete; computing (linear + ERA5)...")
+            self._aps_linear()
+            try:
+                from modules.meteo.aps_era5.pipeline import compute_era5_tca_from_step
+                compute_era5_tca_from_step(self)
+                if os.path.exists(apsname):
+                    print(f"         -> ERA5 TCA written to {apsname}")
+            except Exception as _e:
+                print(f"         -> ERA5 APS failed ({_e}); using linear APS only.")
+                self._aps_linear()
+        else:
+            if not has_file:
+                print(f"         -> APS linear correction file ({apsname}) not found, computing it now...")
+                self._aps_linear()
+                if os.path.exists(apsname):
+                    print(f"         -> APS linear correction file created successfully")
+                else:
+                    print(f"         -> Warning: APS linear correction file was not created at {apsname}")
             
     def _ps_deramp(self, ps, ph_all, degree=1):
         """
@@ -8137,25 +8973,25 @@ class StaMPSStep:
         # So we skip APS subtraction for the corrected version
         if subtr_tropo == 'y' and not use_corrected:
             if os.path.exists(apsname):
-                # Check if old APS file exists - this indicates APS might have been subtracted before
                 if os.path.exists(apsname_old):
-                    print(f"         -> Warning: Old APS file ({apsname_old}) exists.")
-                    print(f"         -> If APS was already subtracted in a previous step 7 run, this will cause double subtraction.")
-                    print(f"         -> Consider removing old APS file or setting subtr_tropo='n' to avoid double subtraction.")
-                
+                    print(
+                        f"         -> Note: legacy APS file ({apsname_old}) also present; "
+                        f"using TCA ({apsname}) only — not applying both (avoids double subtraction)."
+                    )
+
                 aps = sio.loadmat(apsname)
                 aps_corr, fig_name_tca, tropo_method = self._ps_plot_tca(aps, tropo_method)
-                
+
                 # Align master column between uw["ph_uw"] and aps_corr
                 # IRLS removes master column before saving, SNAPHU keeps it
                 # aps_corr typically has n_ifg columns (includes master)
                 n_ifg_total = ps['n_ifg'][0][0]
                 master_ix = ps['master_ix'][0][0]
-                
+
                 # Check if uw["ph_uw"] has master column
                 uw_has_master = uw["ph_uw"].shape[1] == n_ifg_total
                 aps_has_master = aps_corr.shape[1] == n_ifg_total
-                
+
                 if uw_has_master and not aps_has_master:
                     # uw has master but aps doesn't - add zero column to aps at master position
                     aps_corr = np.hstack([aps_corr[:, :master_ix],
@@ -8167,10 +9003,15 @@ class StaMPSStep:
                 elif uw["ph_uw"].shape[1] != aps_corr.shape[1]:
                     # Shape mismatch that we can't resolve
                     raise ValueError(f"Cannot align APS correction: uw['ph_uw'] has {uw['ph_uw'].shape[1]} columns, aps_corr has {aps_corr.shape[1]} columns")
-                
+
                 uw["ph_uw"] = uw["ph_uw"] - aps_corr
+            elif os.path.exists(apsname_old):
+                # Legacy aps*.mat only (no tca)
+                print(f"         -> TCA not found; using legacy APS file ({apsname_old}) for subtraction.")
+                aps = sio.loadmat(apsname_old)
+                uw["ph_uw"] = uw["ph_uw"] - aps["ph_aps_slave"]
             else:
-                print('         -> Warning: APS file not found, skipping APS subtraction')
+                print('         -> Warning: APS file not found (no tca or legacy aps), skipping APS subtraction')
         else:
             ph_ramp = np.array([])
 
@@ -8184,14 +9025,8 @@ class StaMPSStep:
         unwrap_ifg_index = np.setdiff1d(np.arange(ps['n_ifg'][0][0]), drop_ifg_index)
         unwrap_ifg_index = np.setdiff1d(unwrap_ifg_index, scla_drop_index)
 
-        # Skip old APS subtraction for corrected version (it should not have APS corrections)
+        # Legacy aps*.mat was handled above with tca (prefer one source only). Reference mean on PS.
         if not use_corrected:
-            if os.path.exists(apsname_old):
-                if subtr_tropo == 'y':
-                    print(f"         -> You are removing atmosphere twice. Do not do this, either do:\n         use {apsname_old} with subtr_tropo='n'\n         remove {apsname_old} use subtr_tropo='y'\n")
-                aps = sio.loadmat(apsname_old)
-                uw["ph_uw"] = uw["ph_uw"] - aps["ph_aps_slave"]
-
             ref_ps = self._ps_setref()
             uw["ph_uw"] = uw["ph_uw"] - np.tile(np.nanmean(uw["ph_uw"][ref_ps,:], axis=0), (ps["n_ps"][0][0], 1))
 
@@ -8354,7 +9189,10 @@ class StaMPSStep:
                     fid.write(f"{int(row[0])} {row[1]:.7f} {row[2]:.7f}\n")
 
             # Call triangle to generate edges
-            os.system(f"{self.triangle_path} -e {nodename} > {os.path.join(base_dir, self.patch_dir, 'step7', 'triangle_scla.log')}")
+            _tri_scla_log = os.path.join(base_dir, self.patch_dir, 'step7', 'triangle_scla.log')
+            ret = _triangle_run_exe(self.triangle_path, nodename, _tri_scla_log)
+            if ret != 0:
+                raise RuntimeError("triangle command failed (SCLA)")
 
             # Read edges back
             with open(os.path.join(base_dir, self.patch_dir, 'step7', 'scla.2.edge'), 'r') as fid:
@@ -8858,31 +9696,25 @@ class StaMPSStep:
 
             # Do NOT remove scla_smooth2.mat here - it's needed for step6(y) to subtract SCLA
             # The smoothed SCLA file from step7(n) should be kept for step6(y) to use
-            self._ps_unwrap()
 
-            # Do NOT call _aps_linear() here - it's called after step6(n) in run_normal()
-            
-            # For step6(y), check if tca2.mat exists, if not, trigger _aps_linear()
+            # Before unwrap with APS subtraction, ensure tca*.mat matches tropo_method (a_l vs a_era5, etc.).
+            # Must run before _ps_unwrap — unwrap loads tca and calls _ps_plot_tca (needs ph_tropo_era5 when a_era5).
             if subtr_tropo == 'y':
                 small_baseline_flag = self.parms.get('small_baseline_flag', 'n')
+                self.psver = 2
                 if small_baseline_flag != 'y':
                     tca_file = os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'step6/tca{self.psver}.mat')
                 else:
                     tca_file = os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'step6/tca_sb{self.psver}.mat')
-                
-                if not os.path.exists(tca_file):
-                    print(f"   -> APS linear correction file ({tca_file}) not found, computing it now...")
-                    self._aps_linear()
-                    if os.path.exists(tca_file):
-                        print(f"   -> APS linear correction file created successfully")
-                    else:
-                        print(f"   -> Warning: APS linear correction file was not created at {tca_file}")
+                self._ensure_tca_for_tropo_method(tca_file)
+
+            self._ps_unwrap()
 
     def _stamps_7(self):
         if self.start_step <= 7 and self.end_step >= 7:
             # Check subtr_tropo from parms
             self.parms.load()
-            
+
             if self.small_baseline_flag == 'y':
                 self._ps_calc_scla(True, True)
                 self._ps_smooth_scla(True)
@@ -8891,9 +9723,26 @@ class StaMPSStep:
                 self._ps_calc_scla(False, True)
                 self._ps_smooth_scla()
 
+        # Ensure tca*.mat contains the fields required by tropo_method before _ps_plot_v_dao.
+        # This is needed when step6 ran without APS subtraction (subtr_tropo=n) but
+        # tropo_method is a_era5 — tca2.mat exists but lacks ph_tropo_era5.
+        self.parms.load()
         psver = 2
+        small_baseline_flag = self.parms.get('small_baseline_flag', 'n')
+        if small_baseline_flag != 'y':
+            _tca7 = os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'step6/tca{psver}.mat')
+        else:
+            _tca7 = os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'step6/tca_sb{psver}.mat')
+        self._ensure_tca_for_tropo_method(_tca7)
+
         uw = sio.loadmat(os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'step6/phuw{psver}.mat'))
         ps = sio.loadmat(os.path.join(self.config["processing_parameters"]["current_result"], self.patch_dir, f'step4/ps{psver}.mat'))
+        if 'forced_tag' in ps:
+            ft = np.asarray(ps['forced_tag']).reshape(-1)
+            n_forced = int(np.sum(ft != 0))
+            if n_forced:
+                n_ps_ll = int(ps['lonlat'].shape[0]) if 'lonlat' in ps else 0
+                print(f"   [QA] step7: {n_forced} forced PS in step4/ps{psver}.mat (n_ps={n_ps_ll}); v_dao & GIS CSV align to this stack")
 
         v_dao, fig_name = self._ps_plot_v_dao(uw['ph_uw'])
 
@@ -8979,6 +9828,24 @@ class StaMPSStep:
             # Windows doesn't support SIGTERM, use SIGINT only
             signal.signal(signal.SIGINT, signal_handler)
 
+    def _ensure_console_tee(self):
+        """Mirror stdout/stderr to ``<orbit>/logs/stamps_console.log`` (sibling of ``process/``); pointer under each patch ``step6/logs``."""
+        orbit_root = os.path.dirname(self.current_result)
+        log_root = os.path.join(orbit_root, "logs")
+        os.makedirs(log_root, exist_ok=True)
+        main_log = os.path.join(log_root, "stamps_console.log")
+        install_stamps_console_tee(main_log)
+        for pd in getattr(self, "patch_dirs", None) or []:
+            if pd == self.current_result:
+                continue
+            s6_logs = os.path.join(self.current_result, pd, "step6", "logs")
+            try:
+                os.makedirs(s6_logs, exist_ok=True)
+                with open(os.path.join(s6_logs, "console_log.txt"), "w", encoding="utf-8") as f:
+                    f.write(os.path.abspath(main_log) + "\n")
+            except OSError:
+                pass
+
     ##################### RUN #####################    
     def run(self, start_step=None, end_step=None, patches_flag=False, plot_flag=False, aps_flag=False):
         if start_step is None:
@@ -8998,6 +9865,7 @@ class StaMPSStep:
 
         # Get patch directories
         self.patch_dirs, patches_flag = self._handle_patches(patches_flag)
+        self._ensure_console_tee()
 
         # Process each patch
         if self.stamps_PART1_flag:
@@ -9082,8 +9950,13 @@ class StaMPSStep:
                     current_subtr_tropo = str(current_subtr_tropo).lower()
                     
                     if current_subtr_tropo == 'n':
-                        # This is step7(n) - don't clear left-off.txt, need to continue with second pass
-                        should_clear_left_off = False
+                        self.parms.load()
+                        u2 = self.parms.get('unwrap_needs_aps_pass2', 'n')
+                        if isinstance(u2, np.ndarray):
+                            u2 = u2.item()
+                        if _subtr_tropo_yes(u2):
+                            # step7(n) with a planned APS pass — keep left-off for pass 2
+                            should_clear_left_off = False
                 
                 if should_clear_left_off:
                     # Clear left-off.txt when patch completes successfully (both passes done)
@@ -9162,8 +10035,12 @@ class StaMPSStep:
                         current_subtr_tropo = str(current_subtr_tropo).lower()
                         
                         if current_subtr_tropo == 'n':
-                            # This is step7(n) - don't clear left-off.txt, need to continue with second pass
-                            should_clear_left_off = False
+                            self.parms.load()
+                            u2 = self.parms.get('unwrap_needs_aps_pass2', 'n')
+                            if isinstance(u2, np.ndarray):
+                                u2 = u2.item()
+                            if _subtr_tropo_yes(u2):
+                                should_clear_left_off = False
                     
                     if should_clear_left_off:
                         # Clear left-off.txt when patch completes successfully (both passes done)
@@ -9252,8 +10129,12 @@ class StaMPSStep:
                     current_subtr_tropo = str(current_subtr_tropo).lower()
                     
                     if current_subtr_tropo == 'n':
-                        # This is step7(n) - don't clear left-off.txt, need to continue with second pass
-                        should_clear_left_off = False
+                        self.parms.load()
+                        u2 = self.parms.get('unwrap_needs_aps_pass2', 'n')
+                        if isinstance(u2, np.ndarray):
+                            u2 = u2.item()
+                        if _subtr_tropo_yes(u2):
+                            should_clear_left_off = False
 
                 
                 if should_clear_left_off:
@@ -9268,10 +10149,11 @@ def run_normal(project_name=None):
     If project_name is None, determines it from the config file by finding which project
     has the current_result that matches the updated config from stamps_py.py.
     """
-    # Read in.json for parameters
+    # Read in.json for parameters (keep raw for nested stamps.aps_ecmwf)
     in_json_path = os.path.join(project_path, 'in.json')
-    with open(in_json_path, "r") as f:
-        in_json = _flatten_in_json(json.load(f))
+    with open(in_json_path, "r", encoding="utf-8") as f:
+        _raw_in_json = json.load(f)
+    in_json = _flatten_in_json(_raw_in_json)
 
     # Determine project_name from config if not provided
     if project_name is None:
@@ -9374,17 +10256,30 @@ def run_normal(project_name=None):
     
     # Unwrapping parameters
     parms.set('unwrap_method', in_json['unwrap_method'])
-    # goldfilt_flag and unwrap_prefilter_flag are the same - use goldfilt_flag if available
-    if 'goldfilt_flag' in in_json:
-        # Convert boolean to 'y'/'n' format
-        parms.set('unwrap_prefilter_flag', 'y' if in_json['goldfilt_flag'] else 'n')
-    elif 'unwrap_prefilter_flag' in in_json:
-        parms.set('unwrap_prefilter_flag', in_json['unwrap_prefilter_flag'])
+    has_gf = 'goldfilt_flag' in in_json
+    has_up = 'unwrap_prefilter_flag' in in_json
+    if has_gf and has_up:
+        g_yn = _unwrap_prefilter_yn(in_json['goldfilt_flag'])
+        u_yn = _unwrap_prefilter_yn(in_json['unwrap_prefilter_flag'])
+        if g_yn != u_yn:
+            print(
+                '   -> Warning: stamps.ps_parms defines both goldfilt_flag and unwrap_prefilter_flag '
+                f'({g_yn} vs {u_yn}); goldfilt_flag is ignored. Use unwrap_prefilter_flag only.'
+            )
+        parms.set('unwrap_prefilter_flag', u_yn)
+    elif has_up:
+        parms.set('unwrap_prefilter_flag', _unwrap_prefilter_yn(in_json['unwrap_prefilter_flag']))
+    elif has_gf:
+        print(
+            '   -> Warning: goldfilt_flag in stamps.ps_parms is deprecated; use unwrap_prefilter_flag instead.'
+        )
+        parms.set('unwrap_prefilter_flag', _unwrap_prefilter_yn(in_json['goldfilt_flag']))
     if 'unwrap_lowfilt_flag' in in_json:
         parms.set('unwrap_lowfilt_flag', in_json['unwrap_lowfilt_flag'])
     parms.set('unwrap_grid_size', in_json['unwrap_grid_size'])
     parms.set('unwrap_time_win', in_json['unwrap_time_win'])
     parms.set('unwrap_gold_n_win', in_json['unwrap_gold_n_win'])
+    parms.set('unwrap_parallel', bool(in_json.get('unwrap_parallel', True)))
     parms.set('unwrap_spatial_cost_func_flag', "n")
     if 'unwrap_patch_phase' in in_json:
         parms.set('unwrap_patch_phase', in_json['unwrap_patch_phase'])
@@ -9398,6 +10293,28 @@ def run_normal(project_name=None):
     parms.set('temporal_irls_lambda', in_json.get('temporal_irls_lambda', 1.0))
     parms.set('temporal_irls_max_iter', int(in_json.get('temporal_irls_max_iter', 10)))
     parms.set('temporal_irls_tol', in_json.get('temporal_irls_tol', 0.001))
+
+    if 'ts_smooth_yearly' in in_json:
+        _tsy = in_json['ts_smooth_yearly']
+        _yn = (
+            'y'
+            if (
+                _tsy is True
+                or (isinstance(_tsy, str) and _tsy.strip().lower() in ('y', 'yes', '1', 'true'))
+            )
+            else 'n'
+        )
+        parms.set('ts_smooth_yearly', _yn)
+    if 'ts_smooth_sigma_days' in in_json:
+        parms.set('ts_smooth_sigma_days', float(in_json['ts_smooth_sigma_days']))
+    if 'ts_smooth_mode' in in_json:
+        parms.set('ts_smooth_mode', str(in_json['ts_smooth_mode']).strip().lower())
+    if 'ts_smooth_residual_sigma_days' in in_json:
+        parms.set('ts_smooth_residual_sigma_days', float(in_json['ts_smooth_residual_sigma_days']))
+    if 'ts_smooth_auto_target_mm_yr' in in_json:
+        parms.set('ts_smooth_auto_target_mm_yr', float(in_json['ts_smooth_auto_target_mm_yr']))
+    if 'ts_smooth_auto_max_rows' in in_json:
+        parms.set('ts_smooth_auto_max_rows', int(in_json['ts_smooth_auto_max_rows']))
     
     # SCLA parameters
     parms.set('scla_deramp', in_json['scla_deramp'])
@@ -9405,7 +10322,24 @@ def run_normal(project_name=None):
     # APS/Tropospheric parameters
     if 'subtr_tropo' in in_json:
         parms.set('subtr_tropo', in_json['subtr_tropo'])
+    # Second unwrap pass (step6/7 with subtr_tropo y) only if in.json requests APS subtraction
+    _st_pass2 = in_json.get('subtr_tropo', parms.get('subtr_tropo', 'n'))
+    parms.set('unwrap_needs_aps_pass2', 'y' if _subtr_tropo_yes(_st_pass2) else 'n')
     
+    # Troposphere / APS method (StaMPS tropo_method; aps_method is an alias)
+    _tm = in_json.get('aps_method') or in_json.get('tropo_method')
+    if _tm is not None:
+        parms.set('tropo_method', str(_tm).strip())
+
+    # Merge stamps.aps_ecmwf into process/parms_aps.json for ERA5/CDS + TRAIN-compatible keys
+    _aps_ecmwf = (_raw_in_json.get('stamps') or {}).get('aps_ecmwf') or {}
+    if _aps_ecmwf:
+        _aps_updates = {}
+        for _k, _v in _aps_ecmwf.items():
+            if _v is not None and _v != "":
+                _aps_updates[_k] = _v
+        _merge_parms_aps_json(current_result, _aps_updates)
+
     # SCN parameters
     parms.set('scn_time_win', in_json['scn_time_win'])
     
@@ -9552,8 +10486,8 @@ def run_normal(project_name=None):
                 step7_scla_sb = os.path.join(current_result, first_patch, f'step7/scla_sb{psver}.mat')
                 first_pass_complete = os.path.exists(step7_scla) or os.path.exists(step7_scla_sb)
         
-        # Run steps 6-7 in strict sequence: step6(n) -> step7(n) -> step6(y) -> step7(y)
-        # Simple sequential logic: check completion and run steps one by one
+        # Run steps 6-7: step6(n) -> step7(n), then step6(y) -> step7(y) only if
+        # unwrap_needs_aps_pass2 (from in.json subtr_tropo) is y
         
         if start_from_step <= 7:
             first_patch = patch_dirs[0] if patch_dirs else None
@@ -9594,8 +10528,9 @@ def run_normal(project_name=None):
                         # First pass not complete, start with step6(n) only
                         need_step6_n = True
                     else:
-                        # First pass complete, start with step6(y) only
-                        need_step6_y = True
+                        parms.load()
+                        if _subtr_tropo_yes(parms.get('unwrap_needs_aps_pass2', 'n')):
+                            need_step6_y = True
                 
                 # Track if we've completed the resume step (so we can continue with remaining steps)
                 resume_step_completed = False
@@ -9631,7 +10566,9 @@ def run_normal(project_name=None):
                             stamps_step._save_left_off(patch_dir, 7, subtr_tropo='n')
                         stamps_step.run(7, 7, False)
                         need_step7_n = False
-                        need_step6_y = True  # Next step
+                        parms.load()
+                        if _subtr_tropo_yes(parms.get('unwrap_needs_aps_pass2', 'n')):
+                            need_step6_y = True  # APS second pass
                         if resume_step == 7 and resume_subtr_tropo == 'n':
                             resume_step_completed = True
                         step_ran = True
@@ -9691,31 +10628,33 @@ def run_normal(project_name=None):
             first_patch = patch_dirs[0]
             psver = stamps_step.psver
             
-            # Re-check first pass completion (step7(n))
+            parms.load()
+            need_aps_pass2 = _subtr_tropo_yes(parms.get('unwrap_needs_aps_pass2', 'n'))
             step7_scla = os.path.join(current_result, first_patch, f'step7/scla{psver}.mat')
             step7_scla_sb = os.path.join(current_result, first_patch, f'step7/scla_sb{psver}.mat')
             first_pass_completed = os.path.exists(step7_scla) or os.path.exists(step7_scla_sb)
-            
-            # Check second pass completion (step7(y))
-            # Check if step7 output exists (could be from either pass, but if first pass is complete,
-            # we assume second pass also ran if left-off.txt doesn't exist)
             step7_scla_smooth = os.path.join(current_result, first_patch, f'step7/scla_smooth{psver}.mat')
             step7_scla_smooth_sb = os.path.join(current_result, first_patch, f'step7/scla_smooth_sb{psver}.mat')
-            second_pass_completed = (os.path.exists(step7_scla) or os.path.exists(step7_scla_sb) or
-                                    os.path.exists(step7_scla_smooth) or os.path.exists(step7_scla_smooth_sb))
-            
-            # Both passes are complete only if both completed
-            # Note: If left-off.txt doesn't exist and step7 files exist, assume both passes completed
-            both_passes_complete = first_pass_completed and second_pass_completed and not left_off_still_exists
+            second_pass_completed = (
+                os.path.exists(step7_scla_smooth) or os.path.exists(step7_scla_smooth_sb)
+            )
+            if need_aps_pass2:
+                both_passes_complete = (
+                    first_pass_completed and second_pass_completed and not left_off_still_exists
+                )
+            else:
+                both_passes_complete = first_pass_completed and not left_off_still_exists
             
             if both_passes_complete:
                 print("-> Export GIS can now proceed.")
             else:
                 if not first_pass_completed:
-                    print("-> Warning: First pass (step6(n)+step7(n)) not completed. Export GIS should wait.")
-                if not second_pass_completed:
-                    print("-> Warning: Second pass (step6(y)+step7(y)) not completed. Export GIS should wait.")
-                print("-> IMPORTANT: Export GIS should ONLY run after BOTH passes complete.")
+                    print("-> Warning: Unwrap (step6+step7) not completed. Export GIS should wait.")
+                elif need_aps_pass2 and not second_pass_completed:
+                    print("-> Warning: APS second pass (step6(y)+step7(y)) not completed. Export GIS should wait.")
+                if need_aps_pass2:
+                    print("-> IMPORTANT: With subtr_tropo=y, finish BOTH unwrap passes before export GIS.")
+                # single-pass: no extra message
         elif left_off_still_exists:
             # left-off.txt still exists, meaning processing is not fully complete yet
             # This happens when resuming or when processing was interrupted

@@ -92,7 +92,11 @@ class StaMPSStep:
         self.parms = parms
         self.config_parser = ConfigParser(os.path.join(project_path, 'config', 'config.json'))
         self.config = self.config_parser.get_project_config(self.parms.project_name)
-        self.config["processing_parameters"]["current_result"] = self.config["processing_parameters"]["current_result"] + "/process"
+        _cr = self.config["processing_parameters"]["current_result"]
+        _cr = os.path.normpath(_cr)
+        if os.path.basename(_cr.rstrip(os.sep)).lower() == "process":
+            _cr = os.path.dirname(_cr)
+        self.config["processing_parameters"]["current_result"] = os.path.join(_cr, "process")
         self.current_result = self.config["processing_parameters"]["current_result"]
         self._load_rslcpar()
 

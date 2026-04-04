@@ -309,6 +309,13 @@ class SlavesSplitter:
                         else:
                             print(f"-> Found no data. Re-downloading data for {acdatefolder}...")
                     
+                    # Always download to local slaves_folder — never directly to imagery_root.
+                    # Even when folder_path points into imagery_root (date discovered via
+                    # imagery_root scan), the raw ZIP must land in the fast local drive first.
+                    # folder_path is intentionally NOT changed here so that the copy-back
+                    # logic (_from_imagery_root) can still use it as the imagery_root destination.
+                    local_download_dir = os.path.join(slaves_folder, acdatefolder)
+                    os.makedirs(local_download_dir, exist_ok=True)
                     try:
                         product_date = datetime.strptime(acdatefolder, "%Y%m%d")
                         start = product_date - timedelta(days=2)
@@ -320,15 +327,15 @@ class SlavesSplitter:
                         print(f"-> Config check - direction: {config_direction}, frame: {config_frame}")
                         results = instance.search(start, end, config_direction)
                         if results:
-                            print(f"-> Found {len(results)} product(s) for {acdatefolder}. Downloading...")
-                            # download() method will auto-detect missing/incomplete files and re-download them
-                            instance.download(results, folder_path)
+                            print(f"-> Found {len(results)} product(s) for {acdatefolder}. Downloading to local storage...")
+                            # Always download to local slaves_folder, not imagery_root
+                            instance.download(results, local_download_dir)
                             # Verify download succeeded
-                            files_after = glob.glob(folder_path + '/*.zip')
+                            files_after = glob.glob(local_download_dir + '/*.zip')
                             if files_after:
                                 print(f"-> Successfully downloaded {len(files_after)} file(s) for {acdatefolder}")
                             else:
-                                print(f"-> WARNING: Download completed but no files found in {folder_path}")
+                                print(f"-> WARNING: Download completed but no files found in {local_download_dir}")
                         else:
                             print(f"-> No products found for {acdatefolder} in date range {start.date()} to {end.date()}")
                         time.sleep(1)
@@ -336,17 +343,22 @@ class SlavesSplitter:
                         print(f"-> Error re-downloading {acdatefolder}: {str(e)}")
                         import traceback
                         traceback.print_exc()
-                    
-                    # After download attempt, re-check for files
-                    files = glob.glob(os.path.join(folder_path, '*.zip'))
+
+                    # Re-check for files in local download dir.
+                    # Update files list only — folder_path stays unchanged so that
+                    # _from_imagery_root copy-back logic still writes to imagery_root.
+                    files = glob.glob(os.path.join(local_download_dir, '*.zip'))
                 
                 # Process files if we have any (either from initial check or after download)
                 if files:
                     print(f"-> Processing {len(files)} zip file(s) for {acdatefolder}...")
                     head, tail = os.path.split(files[0])
                     # Always auto-detect bursts based on BBOX - ignore IW1 from in.json
+                    # Use head (actual dir of the zip) so find_burst works after re-downloads
+                    # that redirected the zip to local storage while folder_path may still
+                    # point to imagery_root.
                     burst_detector = Burst(current_project_name)
-                    found_burst, subswath, first_burst, last_burst = burst_detector.find_burst(folder_path, return_burst_info=True)
+                    found_burst, subswath, first_burst, last_burst = burst_detector.find_burst(head, return_burst_info=True)
                     if not found_burst:
                         print(f"-> Could not detect bursts for slave {tail[17:25]}. Skipping...")
                         successful_splits += 1

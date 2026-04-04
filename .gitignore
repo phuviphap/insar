@@ -217,3 +217,23 @@ web/.env*
 web/*.log
 test.ipynb
 config/config.json
+
+# Stray no-extension files at repo root (legacy shell redirects / tooling noise on Windows)
+/Applying
+/Building
+/Cost
+/Estimating
+/Interpolating
+/Phase
+/Reestimating
+/Single
+/Skipping
+/Smoothing
+/Unwrapping
+/Warning
+
+# Accidental double ``process`` (wrong --orbit-root); real parms is ``orbit/process/parms_aps.json``
+**/process/process/
+
+# Jupyter
+notebooks/.ipynb_checkpoints/

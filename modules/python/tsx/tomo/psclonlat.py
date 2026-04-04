@@ -238,7 +238,7 @@ class PSLonLat:
             with open(self.ll_file, 'w') as f:
                 # Write each lon/lat pair on a new line
                 for lon, lat in lonlat_values:
-                    f.write(f"{lon} {lat}\n")
+                    f.write(f"{float(lon):.16f} {float(lat):.16f}\n")
             self._log(f"Successfully wrote lon/lat values to {self.ll_file}")
         except Exception as e:
             self._log(f"Error writing output file: {str(e)}", "ERROR")

@@ -129,8 +129,17 @@ class RefinedIRLSSolver:
         sink_idx = num_loops
         ncol1 = ncol - 1
 
-        row_c = costs['row_costs'] if costs is not None else np.ones((nrow-1, ncol))
-        col_c = costs['col_costs'] if costs is not None else np.ones((nrow, ncol1))
+        if costs is not None:
+            # StaMPS costs = variance (sigsq). High variance = noisy = low quality.
+            # MST minimizes total edge weight, so it prefers LOW-cost edges.
+            # We WANT branch cuts on high-variance (low-coherence) areas → invert so
+            # high-variance gets LOW cost and is preferred by the minimum spanning tree.
+            eps = np.float64(1e-6)
+            row_c = 1.0 / (costs['row_costs'].astype(np.float64) + eps)
+            col_c = 1.0 / (costs['col_costs'].astype(np.float64) + eps)
+        else:
+            row_c = np.ones((nrow-1, ncol))
+            col_c = np.ones((nrow, ncol1))
 
         # Primal vertical edges (row_costs) cross dual horizontal edges
         # For (i,j): u=loop(i,j-1), v=loop(i,j)
@@ -312,19 +321,20 @@ class RefinedIRLSSolver:
         else:
             u = torch.zeros_like(phi)
         
-        # Adaptive PCG iteration cap: large grids need fewer iterations because the DCT
-        # preconditioner is very effective when good init is provided via MCF.
+        # Adaptive PCG iteration cap: scale with grid size.
+        # More iterations needed for large grids where the preconditioner is less effective.
         n_pixels = h * w
         if n_pixels > 1_000_000:
-            max_pcg = 30   # large grid: good init → fast convergence
+            max_pcg = 200
         elif n_pixels > 100_000:
-            max_pcg = 50
+            max_pcg = 300
         else:
-            max_pcg = 100
+            max_pcg = 500
 
-        n_irls = min(max_iter, 10)
+        n_irls = max_iter
+        rms = float('inf')
 
-        # External IRLS loop
+        # External IRLS loop — stop early when PCG residual reaches target_rms
         for irls_step in range(n_irls):
             # 1. Update Weights
             if irls_step == 0:
@@ -363,6 +373,10 @@ class RefinedIRLSSolver:
                 rz_new = torch.sum(r * z_new)
                 p = z_new + (rz_new / rz) * p
                 rz = rz_new
+
+            # Stop IRLS early if PCG already converged to target
+            if rms < target_rms:
+                break
 
         # Final centering only if no init_guess was provided, otherwise respect the level
         if init_guess is None:
