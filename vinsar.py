@@ -72,7 +72,7 @@ if __name__ == "__main__":
         time.sleep(2)
 
     if control.get("water_mask_run") and config.get("water_mask", {}).get("enabled", False):
-        from modules.water_mask import WaterMaskProcessor
+        from modules.masking import WaterMaskProcessor
         from config.parser import ConfigParser
         _cfg_parser = ConfigParser(os.path.join(os.path.dirname(__file__), 'config', 'config.json'))
         _proj_cfg   = _cfg_parser.get_project_config(project_name)

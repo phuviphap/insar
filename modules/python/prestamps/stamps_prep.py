@@ -334,13 +334,238 @@ class StampsPrep:
                 f.write(f"{lat_file}\n")
         
                 
+    def _generate_water_mask(self):
+        """
+        Predict a water mask using either:
+          • SNAP ENVI coreg (``water_mask.snap_coreg_dir`` in project config), or
+          • GAMMA ``.slc`` stack via ``predict_prestamps`` (legacy).
+
+        Returns:
+            np.ndarray: Binary mask (length × width), uint8 — 1 = water, 0 = land.
+                        A copy is also saved to <work_dir>/input/water_mask.bin
+                        for inspection / debugging.
+            None: when no checkpoint or inputs are found, or on any error,
+                  so the pipeline continues unchanged.
+        """
+        try:
+            from modules.masking.processor import find_latest_checkpoint, predict_prestamps
+            from modules.masking.snap_coreg import (
+                is_snap_coreg_directory,
+                predict_water_mask_from_snap_coreg,
+            )
+        except ImportError as exc:
+            print(f"-> Water mask: module not available ({exc}), skipping.")
+            return None
+
+        ckpt_dir = Path(project_path) / 'modules' / 'masking' / 'checkpoint'
+        try:
+            find_latest_checkpoint(ckpt_dir)
+        except FileNotFoundError:
+            print("-> Water mask: no checkpoint found, skipping.")
+            return None
+
+        wm_cfg = self.config.get('water_mask', {}) if isinstance(self.config, dict) else {}
+        snap_raw = str(wm_cfg.get('snap_coreg_dir', '') or '').strip()
+        snap_dir = Path(snap_raw) if snap_raw else None
+        if snap_dir and not snap_dir.is_absolute():
+            snap_dir = Path(project_path) / snap_dir
+
+        if snap_dir and snap_dir.is_dir() and is_snap_coreg_directory(snap_dir):
+            print("-> Generating water mask from SNAP ENVI coreg (modules.masking.snap_coreg)...")
+            model_path = str(wm_cfg.get('model_path', '') or '').strip()
+            ckpt_path = model_path if model_path and os.path.isfile(model_path) else None
+            try:
+                water_mask = predict_water_mask_from_snap_coreg(
+                    snap_dir,
+                    checkpoint_path=ckpt_path,
+                    checkpoint_dir=ckpt_dir,
+                    threshold=float(wm_cfg.get('threshold', 0.5)),
+                    flip_range_axis=bool(wm_cfg.get('flip_range_axis', True)),
+                    combine='and',
+                    verify_shape=(self.length, self.width),
+                )
+            except Exception as exc:
+                print(f"-> Warning: SNAP coreg water mask failed: {exc}")
+                return None
+            mask_path = str(self.work_dir / 'input' / 'water_mask.bin')
+            water_mask.tofile(mask_path)
+            print(f"   Water mask saved: {mask_path}")
+            return water_mask
+
+        # Legacy: SLC amplitude stack
+        str_data_dir = str(self.data_dir).replace('\\', '/')
+        if str_data_dir.endswith('/raw') or "/raw/" in str_data_dir or "PART" in str_data_dir:
+            base_path  = self.data_dir
+            raw_prefix = ""
+        else:
+            base_path  = self.data_dir
+            raw_prefix = "raw/"
+
+        if self.sb_flag:
+            slc_pattern = f"{base_path}/{raw_prefix}SMALL_BASELINES/*/*.slc"
+        else:
+            slc_pattern = f"{base_path}/{raw_prefix}*slc/*.*slc"
+
+        slc_files = sorted(glob.glob(slc_pattern))
+        if not slc_files:
+            print("-> Water mask: no SLC files found and no snap_coreg_dir set; skipping.")
+            return None
+
+        print("-> Generating water mask from SLC stack (predict_prestamps)...")
+        try:
+            water_mask = predict_prestamps(
+                slc_files=slc_files,
+                width=self.width,
+                length=self.length,
+                checkpoint_dir=ckpt_dir,
+            )
+        except Exception as exc:
+            print(f"-> Warning: water mask prediction failed: {exc}")
+            return None
+
+        mask_path = str(self.work_dir / 'input' / 'water_mask.bin')
+        water_mask.tofile(mask_path)
+        print(f"   Water mask saved: {mask_path}")
+        return water_mask
+
+    def _apply_water_mask_subset(self, water_mask):
+        """
+        Subset PS candidates in every PATCH_* directory by removing points that
+        fall on water (water_mask == 1).
+
+        Files updated per patch (when present):
+          pscands.1.ij     – text  ID az rg  (re-numbered sequentially)
+          pscands.1.da     – text  one DA value per line
+          pscands.1.ll     – text  lon lat per line
+          pscands.1.hgt    – binary float32 per candidate
+          pscands.1.ph     – binary (N_ifg × N_cands) × 8 bytes
+          pscands.1.forced – text  flag per candidate (0/1)
+
+        Pixel coordinates in pscands.1.ij are looked up directly as 0-based
+        array indices into water_mask (matches the same convention used by
+        PSLonLat / PSCDEM).
+
+        Args:
+            water_mask (np.ndarray): shape (length, width), uint8.
+        """
+        patch_list_file = self.work_dir / 'input' / 'patch.list'
+        try:
+            with open(patch_list_file) as f:
+                patch_names = [l.strip() for l in f if l.strip()]
+        except FileNotFoundError:
+            print("-> Water mask subset: patch.list not found, skipping.")
+            return
+
+        total_before = 0
+        total_after  = 0
+
+        for patch_name in patch_names:
+            patch_dir = self.work_dir / 'process' / patch_name
+            ij_path   = patch_dir / 'pscands.1.ij'
+
+            if not ij_path.exists():
+                continue
+
+            # ── Read pscands.1.ij ─────────────────────────────────────────────
+            try:
+                ij_data = np.loadtxt(str(ij_path), dtype=int)
+                if ij_data.size == 0:
+                    continue
+                ij_data = np.atleast_2d(ij_data)
+            except Exception as exc:
+                print(f"   Warning: cannot read {ij_path}: {exc}")
+                continue
+
+            n_before    = len(ij_data)
+            total_before += n_before
+
+            # ── Build keep mask ───────────────────────────────────────────────
+            ys   = np.clip(ij_data[:, 1], 0, water_mask.shape[0] - 1)
+            xs   = np.clip(ij_data[:, 2], 0, water_mask.shape[1] - 1)
+            keep = water_mask[ys, xs] == 0      # True → land, keep it
+
+            n_after     = int(keep.sum())
+            total_after += n_after
+
+            if n_after == n_before:
+                continue   # no water candidates in this patch
+
+            # ── pscands.1.ij (re-number IDs) ─────────────────────────────────
+            filtered_ij          = ij_data[keep].copy()
+            filtered_ij[:, 0]    = np.arange(1, n_after + 1)
+            np.savetxt(str(ij_path), filtered_ij, fmt='%d %d %d')
+
+            # ── pscands.1.da (text, one float per line) ───────────────────────
+            da_path = patch_dir / 'pscands.1.da'
+            if da_path.exists():
+                try:
+                    da = np.atleast_1d(np.loadtxt(str(da_path)))
+                    if len(da) == n_before:
+                        np.savetxt(str(da_path), da[keep], fmt='%f')
+                except Exception:
+                    pass
+
+            # ── pscands.1.ll (text, "lon lat" per line) ───────────────────────
+            ll_path = patch_dir / 'pscands.1.ll'
+            if ll_path.exists():
+                try:
+                    ll = np.atleast_2d(np.loadtxt(str(ll_path)))
+                    if len(ll) == n_before:
+                        np.savetxt(str(ll_path), ll[keep], fmt='%g %g')
+                except Exception:
+                    pass
+
+            # ── pscands.1.hgt (binary float32, one value per candidate) ───────
+            hgt_path = patch_dir / 'pscands.1.hgt'
+            if hgt_path.exists():
+                try:
+                    hgt = np.fromfile(str(hgt_path), dtype=np.float32)
+                    if len(hgt) == n_before:
+                        hgt[keep].tofile(str(hgt_path))
+                except Exception:
+                    pass
+
+            # ── pscands.1.ph (binary, layout: N_ifg blocks × N_cands × 8 B) ──
+            ph_path = patch_dir / 'pscands.1.ph'
+            if ph_path.exists() and n_before > 0:
+                try:
+                    file_size = ph_path.stat().st_size
+                    bytes_per_block = n_before * 8
+                    if file_size > 0 and file_size % bytes_per_block == 0:
+                        n_ifg = file_size // bytes_per_block
+                        # Read as raw bytes to stay byte-order agnostic
+                        ph_bytes = np.fromfile(str(ph_path), dtype=np.uint8)
+                        ph_bytes = ph_bytes.reshape(n_ifg, n_before, 8)
+                        ph_bytes[:, keep, :].tofile(str(ph_path))
+                except Exception:
+                    pass
+
+            # ── pscands.1.forced (text, int flag per candidate) ───────────────
+            forced_path = patch_dir / 'pscands.1.forced'
+            if forced_path.exists():
+                try:
+                    forced = np.atleast_1d(np.loadtxt(str(forced_path), dtype=int))
+                    if len(forced) == n_before:
+                        np.savetxt(str(forced_path), forced[keep], fmt='%d')
+                except Exception:
+                    pass
+
+            print(f"   {patch_name}: {n_before} → {n_after} PS candidates "
+                  f"({n_before - n_after} water points removed)")
+
+        print(f"-> Water mask subset: {total_before} → {total_after} total PS candidates "
+              f"({total_before - total_after} water points removed)")
+
     def run(self):
         """Main execution method"""
         # try:
         start_time = time.time()
         self.find_rsc_file()
         self.get_dimensions()
-        
+
+        # Predict water mask early so it is ready for subsetting after extraction
+        water_mask = self._generate_water_mask()
+
         # Write processor type
         with open(self.work_dir / "input/processor.txt", 'w') as f:
             f.write("snap\n")
@@ -438,6 +663,10 @@ class StampsPrep:
         mt_extract_cands = MTExtractCands(self.project_name, str(self.work_dir), forced_points_dict=forced_points_dict)
         mt_extract_cands.maskfile = self.maskfile
         mt_extract_cands.run()
+
+        # Subset PS candidates: remove water points based on DL water mask
+        if water_mask is not None:
+            self._apply_water_mask_subset(water_mask)
 
         end_time = time.time()
         print(f"-> Total preparation time: {(end_time - start_time)/60:.2f} minutes")

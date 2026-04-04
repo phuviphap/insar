@@ -105,7 +105,15 @@
         "epochs": 50,
         "batch_size": 8,
         "lr": 0.0003,
-        "pos_weight": 5.0
+        "pos_weight": 5.0,
+        "mask_source": "predict",
+        "apply_static_mask": false,
+        "static_mask_source": "auto",
+        "static_mask_path": "",
+        "static_mask_folder": "data/mask",
+        "snap_coreg_dir": "",
+        "flip_range_axis": true,
+        "snap_combine": "any"
     },
     "crlink": {
         "n_rovers": 2

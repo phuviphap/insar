@@ -1230,6 +1230,50 @@ class StaMPSEXE:
         except (OSError, PermissionError):
             pass  # Directory not empty or permission issue, skip cleanup
     
+    def _load_static_water_mask_path(self):
+        """Return path to the static water mask GeoTIFF (``modules.masking.static_mask``).
+
+        Config (``water_mask`` in in.json):
+          apply_static_mask (bool)   : master switch for masking at CSV export
+          static_mask_source (str)   : ``auto`` (newest ``water_YYYYMMDD.tif`` in folder)
+                                       or ``path`` (use ``static_mask_path``)
+          static_mask_path   (str)   : explicit GeoTIFF when source is ``path``
+          static_mask_folder (str)    : folder for ``auto`` (default ``data/mask``)
+        """
+        _in_json = os.path.join(project_path, "in.json")
+        if not os.path.exists(_in_json):
+            return None
+        try:
+            with open(_in_json) as _f:
+                _cfg = json.load(_f)
+        except Exception:
+            return None
+
+        wm_cfg = _cfg.get("water_mask", {})
+        if not wm_cfg.get("apply_static_mask", False):
+            return None
+
+        try:
+            from modules.masking.static_mask import resolve_static_water_mask_path
+        except ImportError:
+            print("   -> Warning: modules.masking.static_mask not available, skipping static mask")
+            return None
+
+        return resolve_static_water_mask_path(project_path, wm_cfg, verbose=True)
+
+    def _apply_static_water_mask(self, csv_filename, mask_path):
+        """Apply water mask GeoTIFF to CSV, saving *_vlos_masked.csv.
+
+        Delegates to ``modules.masking.processor.apply_water_mask_to_csv``.
+        Returns the path to the masked CSV, or ``None`` on error.
+        """
+        try:
+            from modules.masking.processor import apply_water_mask_to_csv
+        except ImportError:
+            print("   -> Warning: modules.masking not available, skipping water mask")
+            return None
+        return apply_water_mask_to_csv(csv_filename, mask_path)
+
     def _is_stamps_complete(self, result_folder):
         """Check if StaMPS processing is already complete for this result folder."""
         import scipy.io as sio
@@ -2403,6 +2447,9 @@ class StaMPSEXE:
                 print(f"   -> Warning: No PATCH folders found in {process_dir}")
                 return
 
+            # Load static water mask path once (None if disabled or not found)
+            _static_wm_path = self._load_static_water_mask_path()
+
             for path, identity in zip(patch_paths, patch_identifier):
                 try:
                     # Create output folder inside main result folder
@@ -2425,6 +2472,11 @@ class StaMPSEXE:
                     self.ps_lonlat_err(identity)
                     self.ps_export_gis(csv_filename, shp_filename, None, None, 'ortho', identity)
                     print(f"   -> Successfully exported CSV for {identity}")
+                    # Apply static water mask if configured; downstream steps use masked CSV
+                    if _static_wm_path:
+                        _masked = self._apply_static_water_mask(csv_filename, _static_wm_path)
+                        if _masked:
+                            self.csv_files[-1] = _masked
                     # Write ISO 19115 metadata alongside the CSV
                     try:
                         import pandas as _pd

@@ -6,7 +6,7 @@
       "master_select_run": false,
       "coreg_ifg_run": false,
       "tiling_run": false,
-      "export_data": false,
+      "export_data": true,
       "prep_run": false
     },
     "stamps_run": true,
